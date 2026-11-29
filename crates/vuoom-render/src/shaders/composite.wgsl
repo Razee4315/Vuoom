@@ -21,7 +21,7 @@ struct Uniforms {
     bg_scale: vec2<f32>,   // the picture's visible UV extent, so it covers the frame
     shadow: vec4<f32>,     // the recording's shadow: offset x, y, blur (pixels), strength
     taps: vec2<f32>,       // samples across and down per output pixel (1 = a single sample)
-    _pad3: vec2<f32>,
+    src_dims: vec2<f32>,   // source texture width, height (0 on software adapter -> fast bilinear)
     mosaic: array<vec4<f32>, 8>, // rects where the picture shows as blocks: x, y, w, h (pixels)
     mosaic_count: f32,
     mosaic_px: f32,        // a block's side (pixels)
@@ -81,27 +81,142 @@ fn backdrop(uv: vec2<f32>) -> vec4<f32> {
     return mix(u.bg, u.bg2, t);
 }
 
-// The recording at `uv`, averaged over `span`: the stretch of it (in uv) that one output
-// pixel covers. Drawn smaller than it was recorded, a pixel covers several source pixels,
-// and a single sample would skip most of them (thin strokes of text flicker and break
-// up); a taps.x by taps.y grid of bilinear samples spread over the span takes them all in.
-// At 1:1 or magnified it is one sample.
+// Exact sRGB <-> linear transfer helpers so resampling blends in linear light rather than
+// gamma-encoded space (which otherwise cuts thin UI text stroke weight nearly in half).
+fn srgb_to_linear_c(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn linear_to_srgb_c(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn srgb_to_linear(c: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        srgb_to_linear_c(c.x),
+        srgb_to_linear_c(c.y),
+        srgb_to_linear_c(c.z),
+        c.w,
+    );
+}
+
+fn linear_to_srgb(c: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        linear_to_srgb_c(c.x),
+        linear_to_srgb_c(c.y),
+        linear_to_srgb_c(c.z),
+        clamp(c.w, 0.0, 1.0),
+    );
+}
+
+// Lanczos-2 kernel weight (normalized distance x in [0, 2)).
+fn lanczos2(x: f32) -> f32 {
+    let ax = abs(x);
+    if ax < 1e-4 {
+        return 1.0;
+    }
+    if ax >= 2.0 {
+        return 0.0;
+    }
+    let pix = 3.14159265 * ax;
+    return (sin(pix) / pix) * (sin(pix * 0.5) / (pix * 0.5));
+}
+
+// 9-tap exact 4x4 Catmull-Rom bicubic upsampler in linear light (replaces soft bilinear
+// when zoomed in so UI text and lines stay crisp).
+fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
+    let dims = u.src_dims;
+    let inv = vec2<f32>(1.0) / dims;
+    let tex_pos = uv * dims - vec2<f32>(0.5);
+    let f = fract(tex_pos);
+    let center = floor(tex_pos) + vec2<f32>(0.5);
+
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = f * (-0.5) + f2 - f3 * 0.5;
+    let w1 = vec2<f32>(1.0) - f2 * 2.5 + f3 * 1.5;
+    let w2 = f * 0.5 + f2 * 2.0 - f3 * 1.5;
+    let w3 = f2 * (-0.5) + f3 * 0.5;
+
+    let w12 = w1 + w2;
+    let off12 = w2 / max(w12, vec2<f32>(1e-5));
+
+    let tc0 = (center - vec2<f32>(1.0)) * inv;
+    let tc12 = (center + off12) * inv;
+    let tc3 = (center + vec2<f32>(2.0)) * inv;
+
+    let r0 = w0.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc0.y), 0.0))
+        + w12.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc0.y), 0.0))
+        + w3.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc0.y), 0.0));
+    let r1 = w0.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc12.y), 0.0))
+        + w12.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc12.y), 0.0))
+        + w3.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc12.y), 0.0));
+    let r2 = w0.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc3.y), 0.0))
+        + w12.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc3.y), 0.0))
+        + w3.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc3.y), 0.0));
+
+    return linear_to_srgb(w0.y * r0 + w12.y * r1 + w3.y * r2);
+}
+
+// High-acuity source sampler:
+// - 1:1 unmodified pixels: exact single tap (bit-exact identity, zero transfer round-trip).
+// - Zoomed in (upscaling): 9-tap linear-light Catmull-Rom bicubic.
+// - Shrunk (downscaling): linear-light Lanczos-2 weighted area sampling so thin UI strokes
+//   keep contrast and crispness even inside a padded Frame or scaled preview.
 fn sample_area(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
     let nx = i32(u.taps.x);
     let ny = i32(u.taps.y);
-    if nx <= 1 && ny <= 1 {
+    // Software rasterizer fallback passes src_dims == (0, 0) for fast single-tap path.
+    if u.src_dims.x <= 0.5 || u.src_dims.y <= 0.5 {
         return textureSampleLevel(src_tex, src_samp, uv, 0.0);
     }
+    let span_px = span * u.src_dims;
+    let max_span = max(span_px.x, span_px.y);
+    let min_span = min(span_px.x, span_px.y);
+
+    // Exact 1:1: zero resampling, bit-exact passthrough.
+    if nx <= 1 && ny <= 1 && abs(span_px.x - 1.0) <= 0.025 && abs(span_px.y - 1.0) <= 0.025 {
+        return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+    }
+
+    // Zoom upscaling (hardware GPU, outside motion-blur smear): crisp Catmull-Rom bicubic.
+    if max_span < 0.98 && u.blur < 0.5 {
+        return sample_catmull_rom(uv);
+    }
+
+    // Mild or strong downscaling: linear-light Lanczos-2 weighted sampling across the footprint.
+    let tx = select(clamp(nx, 2, 4), 1, span_px.x <= 1.03 && nx <= 1);
+    let ty = select(clamp(ny, 2, 4), 1, span_px.y <= 1.03 && ny <= 1);
+    if tx <= 1 && ty <= 1 {
+        if min_span < 0.98 {
+            return sample_catmull_rom(uv);
+        }
+        return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+    }
+
     var acc = vec4<f32>(0.0);
-    for (var j = 0; j < ny; j = j + 1) {
-        let oy = (f32(j) + 0.5) / f32(ny) - 0.5;
-        for (var i = 0; i < nx; i = i + 1) {
-            let ox = (f32(i) + 0.5) / f32(nx) - 0.5;
-            let at = uv + vec2<f32>(ox, oy) * span;
-            acc = acc + textureSampleLevel(src_tex, src_samp, at, 0.0);
+    var total_w = 0.0;
+    // Spread slightly wider than 1.0 output pixel (1.4x) so Lanczos-2 captures both the
+    // center peak and crisp negative-lobe edge definition without over-ringing 1px text.
+    let spread = vec2<f32>(
+        select(1.4, 0.0, tx <= 1),
+        select(1.4, 0.0, ty <= 1),
+    );
+    for (var j = 0; j < ty; j = j + 1) {
+        let oy = select((f32(j) + 0.5) / f32(ty) - 0.5, 0.0, ty <= 1);
+        let wy = select(lanczos2(oy * 2.4), 1.0, ty <= 1);
+        for (var i = 0; i < tx; i = i + 1) {
+            let ox = select((f32(i) + 0.5) / f32(tx) - 0.5, 0.0, tx <= 1);
+            let wx = select(lanczos2(ox * 2.4), 1.0, tx <= 1);
+            let w = wx * wy;
+            let at = uv + vec2<f32>(ox * spread.x, oy * spread.y) * span;
+            acc = acc + srgb_to_linear(textureSampleLevel(src_tex, src_samp, at, 0.0)) * w;
+            total_w = total_w + w;
         }
     }
-    return acc / f32(nx * ny);
+    return linear_to_srgb(acc / max(total_w, 1e-5));
 }
 
 // The point of the recording pixel `px` shows: itself, or the middle of its block inside a

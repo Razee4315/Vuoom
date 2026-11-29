@@ -43,11 +43,16 @@
     position: relative;
     margin: auto;
     flex: none;
-    width: min(100cqw - 56px, (100cqh - 56px) * var(--ar));
+    width: min(100cqw - 32px, (100cqh - 32px) * var(--ar));
     border-radius: var(--r-md);
     background: var(--stage-bg);
     box-shadow: var(--shadow-stage), 0 0 0 1px var(--hairline);
     overflow: hidden;
+  }
+  @media (max-width: 960px) {
+    .stage {
+      width: min(100cqw - 24px, (100cqh - 24px) * var(--ar));
+    }
   }
   .stage-wrap.zoomed .stage {
     width: var(--stage-actual-w);

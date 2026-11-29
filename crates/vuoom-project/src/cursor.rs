@@ -134,7 +134,7 @@ pub struct CursorStyle {
 
 impl CursorStyle {
     pub const DEFAULT_SIZE: f32 = 1.5;
-    pub const DEFAULT_SMOOTHING: f32 = 0.05;
+    pub const DEFAULT_SMOOTHING: f32 = 0.02;
     pub const MIN_SIZE: f32 = 0.5;
     pub const MAX_SIZE: f32 = 3.0;
     pub const MAX_SMOOTHING: f32 = 0.2;

@@ -137,6 +137,8 @@ export interface FrameInfo {
 
 /** Mirrors src-tauri session::ClipState. */
 export interface ClipState {
+  /** User-chosen project display title (absent/null when default). */
+  name?: string | null;
   duration: number;
   trim: Trim | null;
   speed_regions: SpeedRegion[];

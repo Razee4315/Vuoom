@@ -360,10 +360,10 @@ fn click_marks(out: &mut Vec<ResolvedHighlight>, style: ClickStyle, c: [f64; 2],
 }
 
 /// Motion blur's exposure: the camera movement over this much time before a frame is
-/// smeared across it (a 180 degree shutter at 30 fps).
-pub const BLUR_EXPOSURE: f64 = 1.0 / 60.0;
+/// smeared across it (a 180 degree shutter at 60 fps, keeping slow zooms and pans crisp).
+pub const BLUR_EXPOSURE: f64 = 1.0 / 120.0;
 /// Camera movement over the exposure below this many output pixels isn't blurred.
-const BLUR_MIN_PX: f64 = 0.5;
+const BLUR_MIN_PX: f64 = 1.5;
 
 /// Everything the compositor draws for one output frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -718,7 +718,10 @@ pub fn build_scene(
         let len = f64::from(style.duration);
         let src = layout.src_rect;
         let dst = layout.dst_rect;
-        for e in &project.events {
+        // Binary-search the sorted event log for the active ripple window [t - len, t].
+        let lo = project.events.partition_point(|e| e.t() <= t - len);
+        let hi = project.events.partition_point(|e| e.t() <= t);
+        for e in &project.events[lo..hi] {
             let &InputEvent::Click { t: ct, pos, .. } = e else {
                 continue;
             };

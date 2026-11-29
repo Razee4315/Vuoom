@@ -1,6 +1,6 @@
 // The window's title bar: uniform 28px studio controls, rename with Esc revert, truthful
 // history states, >=48px drag track, and a compact Workspace overflow menu below 960px.
-import { Show } from "solid-js";
+import { createEffect, createSignal, Show } from "solid-js";
 import { useEditor } from "../editor/context";
 import { t } from "../i18n";
 import { Icon } from "../icons";
@@ -12,7 +12,43 @@ import WindowControls from "../WindowControls";
 
 export default function Titlebar() {
   const ed = useEditor();
-  let nameBeforeEdit = "";
+  const [draftName, setDraftName] = createSignal("");
+  let nameInputEl: HTMLInputElement | undefined;
+  let nameBtnEl: HTMLButtonElement | undefined;
+  let finishingRename = false;
+
+  const startRename = () => {
+    if (!ed.hasClip()) return;
+    finishingRename = false;
+    setDraftName(ed.projectName());
+    ed.setRenamingProject(true);
+    queueMicrotask(() => {
+      nameInputEl?.focus();
+      nameInputEl?.select();
+    });
+  };
+
+  createEffect(() => {
+    if (ed.renamingProject()) {
+      finishingRename = false;
+      setDraftName(ed.projectName());
+      queueMicrotask(() => {
+        nameInputEl?.focus();
+        nameInputEl?.select();
+      });
+    }
+  });
+
+  const finishRename = (commit: boolean) => {
+    if (finishingRename) return;
+    finishingRename = true;
+    const raw = draftName();
+    ed.setRenamingProject(false);
+    if (commit) {
+      void ed.commitProjectName(raw);
+    }
+    queueMicrotask(() => nameBtnEl?.focus());
+  };
 
   const fileItems = (): MenuItem[] => [
     { label: t("New recording"), icon: "region", kbd: "Ctrl+Shift+R", onSelect: () => void ed.startRecord() },
@@ -27,6 +63,13 @@ export default function Titlebar() {
     { label: t("Try a sample clip"), icon: "wand", onSelect: () => void ed.trySample() },
     { separator: true },
     { label: t("Open project…"), icon: "folder", kbd: "Ctrl+O", onSelect: () => void ed.onOpenProject() },
+    {
+      label: t("Rename project…"),
+      icon: "pencil",
+      kbd: "F2",
+      disabled: !ed.hasClip(),
+      onSelect: () => ed.requestRenameProject(),
+    },
     {
       label: ed.projectDir() ? t("Save project") : t("Save project…"),
       icon: "save",
@@ -188,35 +231,50 @@ export default function Titlebar() {
 
       <Show when={ed.hasClip()}>
         <div class="tb-project">
-          <input
-            class="tb-name"
-            value={ed.projectName()}
-            spellcheck={false}
-            aria-label={t("Project name")}
-            data-tip={t("Rename project")}
-            onInput={(e) => ed.setProjectName(e.currentTarget.value)}
-            onFocus={(e) => {
-              nameBeforeEdit = ed.projectName();
-              e.currentTarget.select();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                ed.setProjectName(nameBeforeEdit);
-                e.currentTarget.blur();
-              } else if (e.key === "Enter") {
-                e.currentTarget.blur();
-              }
-            }}
-            onBlur={(e) => {
-              if (!e.currentTarget.value.trim()) ed.setProjectName(nameBeforeEdit.trim() || t("Untitled"));
-            }}
-          />
-          <span class="tb-dirty-slot">
-            <Show when={ed.dirty()}>
-              <span class="tb-dirty" data-tip={t("Unsaved changes")} data-kbd="Ctrl+S" />
-            </Show>
-          </span>
+          <Show
+            when={ed.renamingProject()}
+            fallback={
+              <button
+                ref={nameBtnEl}
+                type="button"
+                class="tb-name-btn"
+                aria-label={t("Rename project, {name}", { name: ed.projectName() })}
+                data-tip={t("Rename project")}
+                data-kbd="F2"
+                onClick={startRename}
+                onDblClick={startRename}
+              >
+                <span class="tb-name-text">{ed.projectName()}</span>
+                <Icon name="pencil" size={12} class="tb-name-edit" />
+                <span class="tb-dirty-slot">
+                  <Show when={ed.dirty()}>
+                    <span class="tb-dirty" aria-hidden="true" />
+                    <span class="sr-only">{t("Unsaved changes")}</span>
+                  </Show>
+                </span>
+              </button>
+            }
+          >
+            <input
+              ref={nameInputEl}
+              class="tb-name"
+              value={draftName()}
+              spellcheck={false}
+              aria-label={t("Project name")}
+              onInput={(e) => setDraftName(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.isComposing) return;
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  finishRename(false);
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  finishRename(true);
+                }
+              }}
+              onBlur={() => finishRename(true)}
+            />
+          </Show>
         </div>
       </Show>
 

@@ -74,6 +74,7 @@ export default function CommandPalette() {
       run: () => prefs.captureFps.set(c.value),
     })),
     { id: "open", label: t("Open project…"), group: t("Project"), icon: "folder", kbd: "Ctrl+O", run: () => void ed.onOpenProject() },
+    { id: "rename", label: t("Rename project…"), group: t("Project"), icon: "pencil", kbd: "F2", run: () => ed.requestRenameProject(), when: clip },
     { id: "save", label: t("Save project"), group: t("Project"), icon: "save", kbd: "Ctrl+S", run: () => void ed.onSaveProject(), when: clip },
     { id: "save-as", label: t("Save project as…"), group: t("Project"), icon: "save", kbd: "Ctrl+Shift+S", run: () => void ed.onSaveProjectAs(), when: clip },
     { id: "export", label: t("Export GIF, WebP or MP4…"), group: t("Project"), icon: "export", kbd: "Ctrl+E", run: () => ed.setShowExport(true), when: clip },

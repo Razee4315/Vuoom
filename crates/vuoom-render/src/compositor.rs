@@ -129,7 +129,9 @@ struct Uniforms {
     shadow: [f32; 4],
     /// Samples across and down per output pixel (see [`area_taps`]).
     taps: [f32; 2],
-    _pad3: [f32; 2],
+    /// Source texture dimensions (pixels); `[0.0, 0.0]` on software adapters to keep the
+    /// fast single-tap path.
+    src_dims: [f32; 2],
     /// Rects (x, y, w, h in output pixels) where the picture shows as blocks.
     mosaic: [[f32; 4]; MAX_MOSAICS],
     mosaic_count: f32,
@@ -1805,7 +1807,11 @@ impl Compositor {
                 shadow.strength as f32,
             ],
             taps,
-            _pad3: [0.0, 0.0],
+            src_dims: if self.is_software {
+                [0.0, 0.0]
+            } else {
+                [src_w as f32, src_h as f32]
+            },
             mosaic: {
                 let mut rects = [[0.0; 4]; MAX_MOSAICS];
                 for (m_slot, rect) in rects.iter_mut().zip(&scene.mosaics) {

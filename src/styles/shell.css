@@ -57,34 +57,68 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    flex: 0 1 220px;
+    flex: 0 1 248px;
     margin-left: 6px;
     padding-left: 10px;
     border-left: 1px solid var(--hairline);
     min-width: 0;
   }
+  .tb-name-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 96px;
+    max-width: 236px;
+    height: 28px;
+    padding: 0 8px 0 10px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-sm);
+    background: var(--panel-2);
+    color: var(--text);
+    font-size: var(--fs-md);
+    font-weight: 600;
+    text-align: left;
+    transition:
+      background var(--dur-fast) var(--ease-standard),
+      border-color var(--dur-fast) var(--ease-standard);
+  }
+  .tb-name-btn:hover {
+    background: var(--raised);
+    border-color: var(--line);
+  }
+  .tb-name-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .tb-name-edit {
+    flex: none;
+    color: var(--faint);
+    transition: color var(--dur-fast) var(--ease-standard);
+  }
+  .tb-name-btn:hover .tb-name-edit,
+  .tb-name-btn:focus-visible .tb-name-edit {
+    color: var(--text);
+  }
   .tb-name {
     flex: 1;
-    width: auto;
-    min-width: 64px;
+    width: 100%;
+    min-width: 112px;
+    max-width: 236px;
     height: 28px;
-    padding: 0 7px;
-    border: 1px solid transparent;
+    padding: 0 8px;
+    border: 1px solid var(--focus-ring);
     border-radius: var(--r-sm);
-    background: transparent;
+    background: var(--raised);
+    color: var(--text);
     font-size: var(--fs-md);
     font-weight: 600;
     text-overflow: ellipsis;
   }
-  :root[data-window-focused="false"] .tb-name {
+  :root[data-window-focused="false"] .tb-name-btn {
     color: var(--text-2);
-  }
-  .tb-name:hover {
-    background: var(--hover);
-  }
-  .tb-name:focus {
-    background: var(--raised);
-    border-color: var(--line-strong);
   }
   .tb-dirty-slot {
     display: grid;

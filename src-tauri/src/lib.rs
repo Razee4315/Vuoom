@@ -257,6 +257,8 @@ pub fn run() {
             commands::list_windows,
             commands::list_annotations,
             commands::clip_state,
+            commands::set_project_name,
+            commands::rename_project_bundle,
             commands::set_show_clicks,
             commands::set_click_style,
             commands::set_motion_blur,

@@ -98,6 +98,12 @@ function handleMock(cmd: string, a: Record<string, unknown>): unknown {
       return m.openProject();
     case "save_project_bundle":
       return null;
+    case "set_project_name":
+      return m.setProjectName(String(a.name ?? ""));
+    case "rename_project_bundle": {
+      const trimmed = String(a.name ?? "").trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
     case "seek":
       m.seek(a.t as number);
       return null;

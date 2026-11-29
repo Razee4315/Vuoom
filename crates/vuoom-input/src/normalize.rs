@@ -53,13 +53,14 @@ pub fn normalize(
             pos,
             button: map_button(b),
         }),
+        RawEventKind::ButtonUp(_) => Some(InputEvent::DragEnd { t, pos }),
         RawEventKind::Scroll(d) => Some(InputEvent::Scroll {
             t,
             pos,
             delta: f64::from(d),
         }),
         RawEventKind::KeyDown(_) => Some(InputEvent::KeyType { t }),
-        RawEventKind::ButtonUp(_) | RawEventKind::KeyUp(_) | RawEventKind::Cursor(_) => None,
+        RawEventKind::KeyUp(_) | RawEventKind::Cursor(_) => None,
     }
 }
 
@@ -172,14 +173,22 @@ mod tests {
     }
 
     #[test]
-    fn button_up_and_key_up_are_dropped() {
+    fn button_up_maps_to_drag_end_and_key_up_is_dropped() {
         let up = RawEvent {
-            qpc: 0,
-            x: 0,
-            y: 0,
+            qpc: 500,
+            x: 100 + 250,
+            y: 200 + 125,
             kind: RawEventKind::ButtonUp(MouseButton::Left),
         };
-        assert!(normalize(&up, &region(), 0, 1000).is_none());
+        let ev = normalize(&up, &region(), 0, 1000).unwrap();
+        assert!(matches!(ev, InputEvent::DragEnd { .. }));
+        let key_up = RawEvent {
+            qpc: 600,
+            x: 0,
+            y: 0,
+            kind: RawEventKind::KeyUp(0x41),
+        };
+        assert!(normalize(&key_up, &region(), 0, 1000).is_none());
     }
 
     /// The Windows default zoom chord, spelled out: these tests are about Ctrl+Shift+Z

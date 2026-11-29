@@ -101,6 +101,7 @@ const P: Record<string, string> = {
   shrink: "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
   grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
   expand: "M4 6h16M4 12h16M4 18h16",
+  pencil: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z",
 };
 
 export type IconName = keyof typeof P;

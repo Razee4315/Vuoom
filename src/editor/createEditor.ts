@@ -359,52 +359,17 @@ export function createEditor() {
     dir: string;
     name: string;
     ts: number;
-    /** Small JPEG snapshot of the project frame, captured at save time. */
+    /** Sharp aspect-preserving JPEG snapshot of the project frame, captured at save time. */
     thumb?: string;
+    /** Clip duration in seconds (optional for legacy entries). */
+    duration?: number;
+    /** Output pixel dimensions (optional for legacy entries). */
+    width?: number;
+    height?: number;
   }
   const RECENTS_KEY = "vuoom-recents";
   const [recents, setRecents] = createSignal<Recent[]>([]);
-  const loadRecents = () => {
-    try {
-      const raw = localStorage.getItem(RECENTS_KEY);
-      const list = raw ? (JSON.parse(raw) as Recent[]) : [];
-      // The name always comes from the folder: entries saved by older builds stored the
-      // whole path there.
-      setRecents(
-        Array.isArray(list)
-          ? list
-              .filter((r) => r?.dir)
-              .slice(0, 6)
-              .map((r) => ({ ...r, name: baseName(r.dir) }))
-          : [],
-      );
-    } catch {
-      setRecents([]);
-    }
-  };
-  // Small preview of the current clip for the recents grid; best-effort (the canvas may
-  // be hidden or tainted in odd states, in which case the grid falls back to the icon).
-  const captureThumb = (): string | undefined => {
-    try {
-      if (!canvasEl || canvasEl.classList.contains("hidden")) return undefined;
-      const off = document.createElement("canvas");
-      off.width = 168;
-      off.height = 94;
-      const ctx = off.getContext("2d");
-      if (!ctx) return undefined;
-      ctx.drawImage(canvasEl, 0, 0, off.width, off.height);
-      return off.toDataURL("image/jpeg", 0.6);
-    } catch {
-      return undefined;
-    }
-  };
-  const rememberRecent = (dir: string, thumb?: string) => {
-    const name = baseName(dir);
-    const prev = recents().find((r) => r.dir === dir);
-    const next = [
-      { dir, name, ts: Date.now(), thumb: thumb ?? prev?.thumb },
-      ...recents().filter((r) => r.dir !== dir),
-    ].slice(0, 6);
+  const saveRecents = (next: Recent[]) => {
     setRecents(next);
     try {
       localStorage.setItem(RECENTS_KEY, JSON.stringify(next));
@@ -412,13 +377,123 @@ export function createEditor() {
       /* storage unavailable */
     }
   };
-  const removeRecent = (dir: string) => {
-    const next = recents().filter((r) => r.dir !== dir);
-    setRecents(next);
+  const loadRecents = () => {
     try {
-      localStorage.setItem(RECENTS_KEY, JSON.stringify(next));
+      const raw = localStorage.getItem(RECENTS_KEY);
+      const list = raw ? (JSON.parse(raw) as Recent[]) : [];
+      // Preserve user display names; only strip paths left behind by legacy builds.
+      setRecents(
+        Array.isArray(list)
+          ? list
+              .filter((r) => r?.dir)
+              .slice(0, 6)
+              .map((r) => {
+                const rawName = (r.name || "").trim();
+                const clean =
+                  !rawName || /[\\/]/.test(rawName)
+                    ? baseName(r.dir).replace(/\.vuoom$/i, "")
+                    : rawName.replace(/\.vuoom$/i, "");
+                return { ...r, name: clean || t("Untitled") };
+              })
+          : [],
+      );
     } catch {
-      /* ignore */
+      setRecents([]);
+    }
+  };
+  // Aspect-preserving HiDPI preview thumbnail for the Home library cards.
+  const captureThumb = (): string | undefined => {
+    try {
+      if (!canvasEl || canvasEl.classList.contains("hidden") || canvasEl.width <= 0 || canvasEl.height <= 0) {
+        return undefined;
+      }
+      const maxW = 360;
+      const maxH = 202;
+      const scale = Math.min(maxW / canvasEl.width, maxH / canvasEl.height, 1);
+      const off = document.createElement("canvas");
+      off.width = Math.max(1, Math.round(canvasEl.width * scale));
+      off.height = Math.max(1, Math.round(canvasEl.height * scale));
+      const ctx = off.getContext("2d");
+      if (!ctx) return undefined;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(canvasEl, 0, 0, off.width, off.height);
+      return off.toDataURL("image/jpeg", 0.82);
+    } catch {
+      return undefined;
+    }
+  };
+  const rememberRecent = (dir: string, thumb?: string, displayName?: string) => {
+    const prev = recents().find((r) => r.dir === dir);
+    const name =
+      (displayName ?? "").trim() ||
+      prev?.name ||
+      baseName(dir).replace(/\.vuoom$/i, "") ||
+      t("Untitled");
+    const sz = outSize();
+    const next = [
+      {
+        dir,
+        name,
+        ts: Date.now(),
+        thumb: thumb ?? prev?.thumb,
+        duration: duration() > 0 ? duration() : prev?.duration,
+        width: sz?.w ?? prev?.width,
+        height: sz?.h ?? prev?.height,
+      },
+      ...recents().filter((r) => r.dir !== dir),
+    ].slice(0, 6);
+    saveRecents(next);
+  };
+  const removeRecent = (dir: string) => {
+    saveRecents(recents().filter((r) => r.dir !== dir));
+  };
+  const [renamingProject, setRenamingProject] = createSignal(false);
+  const requestRenameProject = () => {
+    if (hasClip()) setRenamingProject(true);
+  };
+  let renameChain: Promise<void> = Promise.resolve();
+  const commitProjectName = async (raw: string): Promise<boolean> => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const prev = projectName();
+    if (trimmed === prev) return true;
+    setProjectName(trimmed);
+    setDirty(true);
+    const p = invoke<string | null>("set_project_name", { name: trimmed })
+      .then(() => {
+        const dir = projectDir();
+        if (dir) {
+          saveRecents(recents().map((r) => (r.dir === dir ? { ...r, name: trimmed } : r)));
+        }
+      })
+      .catch((e) => {
+        setProjectName(prev);
+        fail(t("Rename failed"), e);
+        throw e;
+      });
+    renameChain = p.catch(() => undefined);
+    try {
+      await p;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const renameRecentProject = async (dir: string, raw: string): Promise<boolean> => {
+    const trimmed = raw.trim();
+    if (!trimmed) return false;
+    const prev = recents().find((r) => r.dir === dir)?.name ?? "";
+    if (trimmed === prev) return true;
+    try {
+      await invoke<string | null>("rename_project_bundle", { dir, name: trimmed });
+      saveRecents(recents().map((r) => (r.dir === dir ? { ...r, name: trimmed } : r)));
+      if (projectDir() === dir) setProjectName(trimmed);
+      toast(t("Project renamed"), "success");
+      return true;
+    } catch (e) {
+      fail(t("Rename failed"), e);
+      return false;
     }
   };
   const [recentSearch, setRecentSearch] = createSignal("");
@@ -432,10 +507,11 @@ export function createEditor() {
     setBusy(t("Opening project…"));
     try {
       const summary = await invoke<RecordingSummary>("open_project_bundle", { dir });
-      setProjectName(baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled"));
+      const fallbackName = baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled");
+      setProjectName(fallbackName);
       await loadFinishedClip(summary);
       setProjectDir(dir);
-      rememberRecent(dir);
+      rememberRecent(dir, undefined, projectName());
       if (summary.warning) {
         setStatus(t("Project opened. {warning}", { warning: friendlyError(summary.warning) }));
         toast(t("Project opened. {warning}", { warning: friendlyError(summary.warning) }), "error", 9000);
@@ -775,6 +851,10 @@ export function createEditor() {
     setUpdateFlow({ step: "installing", update: u });
     setStatus(t("Downloading update v{version}…", { version: u.version }), "busy");
     try {
+      // Mark clean exit BEFORE launching the installer: on Windows the MSI/NSIS updater
+      // terminates vuoom.exe immediately on Finish, before an unawaited IPC can flush,
+      // which otherwise triggers a false "Vuoom didn't close normally" toast on relaunch.
+      await markCleanExit().catch(() => undefined);
       let total = 0;
       let got = 0;
       await u.downloadAndInstall((ev) => {
@@ -790,8 +870,6 @@ export function createEditor() {
           );
         } else if (ev.event === "Finished") {
           setStatus(t("Update downloaded. Restarting…"), "busy");
-          // On Windows the installer ends this process itself, before relaunch() below
-          // gets its turn: mark the exit as intended now.
           void markCleanExit();
         }
       });
@@ -859,20 +937,22 @@ export function createEditor() {
     preview.disconnect();
   });
 
-  // The engine composites the preview at the size the stage shows it, not the take's: a
-  // full-size frame would only be scaled down again here, after being rendered, read back,
-  // sent and drawn at several times the pixels. The width is in screen pixels, rounded up
-  // to a step so dragging a panel doesn't ask for a new size on every pixel.
-  const PREVIEW_STEP = 160;
-  // While playing, no wider than this: nobody reads fine detail in moving pictures, and on a
-  // 4K screen a full-width stage is several times the pixels to draw 60 times a second. The
-  // frame sharpens to full width as soon as it stops.
+  // Exact physical pixel width of the stage canvas (via ResizeObserver devicePixelContentBoxSize
+  // or fractional rect * DPR). Rendering settled frames at the canvas's exact physical pixels
+  // eliminates Chromium's secondary bilinear CSS rescale and keeps UI text razor sharp.
+  const [stagePhysWidth, setStagePhysWidth] = createSignal(0);
+  // While playing, cap width to keep 60 fps smooth on 4K displays; the moment playback stops,
+  // re-composite at exact physical pixels.
   const PLAYBACK_MAX_WIDTH = 1600;
   const previewWidth = (): number | undefined => {
-    const w = canvasEl?.clientWidth ?? 0;
-    if (w <= 0) return undefined; // not laid out yet: full size
-    const wide = Math.ceil((w * (window.devicePixelRatio || 1)) / PREVIEW_STEP) * PREVIEW_STEP;
-    return playing() ? Math.min(wide, PLAYBACK_MAX_WIDTH) : wide;
+    const phys = stagePhysWidth();
+    if (phys <= 0) {
+      const w = canvasEl?.getBoundingClientRect().width ?? 0;
+      if (w <= 0) return undefined;
+      const exact = Math.max(64, Math.round(w * (window.devicePixelRatio || 1)));
+      return playing() ? Math.min(exact, PLAYBACK_MAX_WIDTH) : exact;
+    }
+    return playing() ? Math.min(phys, PLAYBACK_MAX_WIDTH) : phys;
   };
   /** The width the last frame was asked for at. */
   let sentWidth = 0;
@@ -904,14 +984,24 @@ export function createEditor() {
     setPlayhead(t);
     void pushSeek(t);
   };
-  // The stage grew past the last frame's size (a panel dragged away, the window
-  // maximized), or playback stopped: ask for a sharper frame. Playback asks again on its
-  // own every frame.
+  // Whenever the stage grows OR shrinks (panel resize, window resize, Fit <-> 100%, DPR swap)
+  // or playback stops, render a pixel-exact settled preview frame. Debounced briefly during
+  // live panel dragging so we never flood seeks, immediate when stopping playback.
+  let resizeSeekTimer = 0;
+  onCleanup(() => window.clearTimeout(resizeSeekTimer));
   createEffect(() => {
-    stage();
-    playing();
+    const phys = stagePhysWidth();
+    const isPlaying = playing();
+    const has = hasClip();
     untrack(() => {
-      if (hasClip() && !playing() && (previewWidth() ?? 0) > sentWidth) void pushSeek(playhead());
+      window.clearTimeout(resizeSeekTimer);
+      if (!has || isPlaying) return;
+      const target = phys > 0 ? phys : previewWidth() ?? 0;
+      if (target > 0 && target !== sentWidth) {
+        resizeSeekTimer = window.setTimeout(() => {
+          if (hasClip() && !playing()) void pushSeek(playhead());
+        }, 45);
+      }
     });
   });
 
@@ -947,6 +1037,7 @@ export function createEditor() {
   const refreshClip = async () => {
     try {
       const cs = await invoke<ClipState>("clip_state");
+      if (cs.name?.trim()) setProjectName(cs.name.trim());
       setZooms(cs.zooms);
       setTrimState(cs.trim);
       setSpeed(cs.speed_regions);
@@ -1111,6 +1202,9 @@ export function createEditor() {
     ) {
       e.preventDefault();
       beginTextEdit(selected()!.id);
+    } else if (e.key === "F2" && hasClip()) {
+      e.preventDefault();
+      requestRenameProject();
     } else if ((e.key === "Delete" || e.key === "Backspace") && selCaption() !== null) {
       e.preventDefault();
       void deleteSelectedCaption();
@@ -2797,29 +2891,27 @@ export function createEditor() {
       setBusy(null);
     }
   };
-  // The first take ever: say what comes next, once.
-  const firstTakeTip = () => {
-    if (prefs.seenFirstTake()) return;
-    prefs.seenFirstTake.set(true);
-    toast(t("Your take is ready. Press Space to watch it, Z to add a zoom, and Ctrl+E to export."), "info", 10000);
+  const defaultTakeName = () => {
+    const now = new Date();
+    const date = now.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    const time = now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
+    return t("Recording {date} {time}", { date, time });
   };
   const onRecordFinished = async (summary: RecordingSummary) => {
+    const flow = recordFlow();
+    const prevTarget = flow.step === "framing" ? flow.target : null;
     setRecordFlow(IDLE);
+    const suggested =
+      prevTarget?.kind === "window" && prevTarget.label.trim()
+        ? prevTarget.label.trim()
+        : defaultTakeName();
+    setProjectName(suggested);
     await loadFinishedClip(summary);
-    firstTakeTip();
+    if (!projectDir() && projectName() === suggested) {
+      void invoke("set_project_name", { name: suggested }).catch(() => undefined);
+    }
     // The take before this one is still on disk: keep Recover last session on offer.
     void refreshRecoverable();
-    const n = summary.zooms;
-    if (summary.auto_zooms && n > 0) {
-      // Auto zoom planned these from the clicks: say so, and make them one click to drop.
-      toast(n === 1 ? t("Added 1 zoom where you clicked") : t("Added {n} zooms where you clicked", { n }), "success", 8000, {
-        label: t("Remove"),
-        run: () => void clearZooms(),
-      });
-    } else {
-      const seconds = summary.duration.toFixed(1);
-      toast(n === 1 ? t("Recording loaded: {seconds}s, 1 zoom", { seconds }) : t("Recording loaded: {seconds}s, {n} zooms", { seconds, n }), "success");
-    }
   };
   /** Record another take onto the end of this clip, at the same size. */
   const addTake = () => startRecord(recordMode(), true);
@@ -3199,20 +3291,6 @@ export function createEditor() {
       await pushSeek(playhead());
     } catch (e) {
       fail(t("Auto zoom failed"), e);
-    }
-  };
-
-  // Drop every zoom (one undo step).
-  const clearZooms = async () => {
-    if (!hasClip()) return;
-    try {
-      setZooms(await invoke<ZoomSeg[]>("clear_zooms"));
-      setDirty(true);
-      setSelZoom(null);
-      setStatus(t("Zooms removed. Ctrl+Z brings them back."));
-      await pushSeek(playhead());
-    } catch (e) {
-      toast(t("Couldn't remove the zooms: {why}", { why: friendlyError(e) }), "error");
     }
   };
 
@@ -4475,7 +4553,12 @@ export function createEditor() {
   const drawingToolActive = () => hasClip() && tool() !== "select";
 
   const safeName = () =>
-    projectName().replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "") || "vuoom";
+    Array.from(projectName(), (ch) => (ch.charCodeAt(0) < 32 ? "-" : ch))
+      .join("")
+      .replace(/[<>:"/\\|?*]+/g, "-")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(/^[.-]+|[.-]+$/g, "") || "vuoom";
 
   const [saving, setSaving] = createSignal(false);
   const saveProjectTo = async (dir: string) => {
@@ -4483,11 +4566,19 @@ export function createEditor() {
     setSaving(true);
     setStatus(t("Saving project…"), "busy");
     try {
+      await renameChain;
+      const savedVersion = editVersion;
+      const folderStem = baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled");
+      const currentName = projectName().trim();
+      const effectiveName = !currentName || currentName === t("Untitled") ? folderStem : currentName;
+      if (effectiveName !== currentName) {
+        setProjectName(effectiveName);
+        await invoke("set_project_name", { name: effectiveName }).catch(() => undefined);
+      }
       await invoke("save_project_bundle", { dir });
-      setDirty(false);
+      if (editVersion === savedVersion) setDirty(false);
       setProjectDir(dir);
-      setProjectName(baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled"));
-      rememberRecent(dir, captureThumb());
+      rememberRecent(dir, captureThumb(), effectiveName);
       setStatus(t("Saved {dir}", { dir }));
       toast(t("Project saved"), "success");
     } catch (e) {
@@ -4633,9 +4724,9 @@ export function createEditor() {
   // ResizeObserver that is swapped out when the element is re-created (e.g. a panel
   // collapsing and re-opening).
   const observers = new Map<string, ResizeObserver>();
-  const observe = (key: string, el: Element, cb: () => void) => {
+  const observe = (key: string, el: Element, cb: (entries?: ResizeObserverEntry[]) => void) => {
     observers.get(key)?.disconnect();
-    const ro = new ResizeObserver(cb);
+    const ro = new ResizeObserver((entries) => cb(entries));
     ro.observe(el);
     observers.set(key, ro);
     cb();
@@ -4653,7 +4744,18 @@ export function createEditor() {
     },
     stage: (el: HTMLDivElement) => {
       stageEl = el;
-      observe("stage", el, () => setStage({ w: el.clientWidth || 1, h: el.clientHeight || 1 }));
+      const syncStage = (entries?: ResizeObserverEntry[]) => {
+        const rect = el.getBoundingClientRect();
+        const w = rect.width || el.clientWidth || 1;
+        const h = rect.height || el.clientHeight || 1;
+        setStage({ w, h });
+        const dpBox = entries?.[0]?.devicePixelContentBoxSize?.[0]?.inlineSize;
+        const phys = dpBox
+          ? Math.max(64, Math.round(dpBox))
+          : Math.max(64, Math.round(w * (window.devicePixelRatio || 1)));
+        setStagePhysWidth(phys);
+      };
+      observe("stage", el, syncStage);
     },
     timeline: (el: HTMLDivElement) => {
       tlEl = el;
@@ -4982,6 +5084,12 @@ export function createEditor() {
     onSaveProject,
     onSaveProjectAs,
     projectDir,
+    renamingProject,
+    setRenamingProject,
+    requestRenameProject,
+    commitProjectName,
+    renameRecentProject,
+    stagePhysWidth,
     onRecover,
     clearStorage,
     onOpenProject,

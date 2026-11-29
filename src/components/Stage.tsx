@@ -2,7 +2,6 @@
 // (select / move / resize / draw), the zoom-focus crosshair, snap guides, and the inline
 // text editor. The overlay mirrors the export renderer so what you see is what ships.
 import { createEffect, createSignal, For, Index, onCleanup, Show } from "solid-js";
-import { invoke } from "../bridge";
 import { useEditor } from "../editor/context";
 import { LINE_HEIGHT, textBox } from "../editor/textMetrics";
 import { mapStroke, strokePath } from "../editor/strokes";
@@ -14,7 +13,7 @@ import { t } from "../i18n";
 import { Icon } from "../icons";
 import { layout } from "../prefs";
 import { TOOLS } from "../shortcuts";
-import type { ClipState, Color, Vec2 } from "../types";
+import type { Color, Vec2 } from "../types";
 import { stageMenu } from "./contextMenus";
 import CropEditor, { CropBar } from "./CropEditor";
 
@@ -27,34 +26,15 @@ export default function Stage() {
   const ed = useEditor();
   const [stageZoom, setStageZoom] = createSignal<"fit" | "100%">("fit");
   const [cropLock, setCropLock] = createSignal<number | null>(null);
-  const [sourcePx, setSourcePx] = createSignal<{ w: number; h: number }>({ w: 1920, h: 1080 });
   let viewportEl: HTMLDivElement | undefined;
 
-  createEffect(() => {
-    // Track actual composited frame dimensions for true 1:1 100% zoom and 1px crop stepping.
-    const has = ed.hasClip();
-    const aspect = ed.frameAspect();
-    void ed.cropEdit();
-    void ed.crop();
-    void ed.framePreset();
-    if (!has) return;
-    let alive = true;
-    void invoke<ClipState>("clip_state")
-      .then((cs) => {
-        if (!alive) return;
-        const w = cs.out_width ?? Math.round(1080 * aspect);
-        const h = cs.out_height ?? Math.round(w / Math.max(aspect, 0.1));
-        if (w > 0 && h > 0) setSourcePx({ w, h });
-      })
-      .catch(() => {
-        if (!alive) return;
-        const w = Math.max(1, Math.round(1080 * aspect));
-        setSourcePx({ w, h: 1080 });
-      });
-    onCleanup(() => {
-      alive = false;
-    });
-  });
+  // Authoritative composited output pixel dimensions from editor clip state.
+  const sourcePx = () => {
+    const out = ed.outSize();
+    if (out && out.w > 0 && out.h > 0) return out;
+    const aspect = Math.max(ed.frameAspect(), 0.1);
+    return { w: Math.max(1, Math.round(1080 * aspect)), h: 1080 };
+  };
 
   createEffect(() => {
     // Reset crop aspect lock whenever a crop editing session opens or closes.
@@ -62,9 +42,19 @@ export default function Stage() {
     setCropLock(null);
   });
 
+  // Exact fractional CSS width so 100% maps 1 output pixel -> 1 physical display pixel.
   const actualCssWidth = () => {
     const dpr = Math.max(1, window.devicePixelRatio || 1);
-    return `${Math.max(120, Math.round(sourcePx().w / dpr))}px`;
+    return `${sourcePx().w / dpr}px`;
+  };
+
+  // Effective Fit scale as a percentage of native output pixels (so Frame On vs None is clear).
+  const fitPercent = () => {
+    const out = ed.outSize();
+    const phys = ed.stagePhysWidth();
+    if (!out || out.w <= 0 || phys <= 0) return null;
+    const pct = Math.round((phys / out.w) * 100);
+    return pct > 0 && pct < 100 ? pct : null;
   };
 
   let zoomRaf = 0;
@@ -605,13 +595,14 @@ export default function Stage() {
             aria-pressed={stageZoom() === "fit"}
             onClick={() => applyStageZoom("fit")}
           >
-            {t("Fit")}
+            {fitPercent() ? `${t("Fit")} · ${fitPercent()}%` : t("Fit")}
           </button>
           <button
             type="button"
             class="stage-zoom-btn"
             classList={{ on: stageZoom() === "100%" }}
             aria-pressed={stageZoom() === "100%"}
+            disabled={!ed.outSize()}
             onClick={() => applyStageZoom("100%")}
           >
             100%

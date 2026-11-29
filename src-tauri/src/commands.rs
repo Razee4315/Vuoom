@@ -875,6 +875,28 @@ pub fn set_capture_fps(engine: tauri::State<'_, Engine>, fps: u32) -> Result<(),
     engine.session()?.set_capture_fps(fps)
 }
 
+/// Update the active clip's persisted display title (supports undo & autosave).
+#[tauri::command]
+pub fn set_project_name(
+    engine: tauri::State<'_, Engine>,
+    name: String,
+) -> Result<Option<String>, String> {
+    engine.session()?.set_project_name(&name)
+}
+
+/// Update only the persisted display title in a closed `.vuoom` project bundle off the UI thread.
+#[tauri::command]
+pub async fn rename_project_bundle(
+    app: AppHandle,
+    dir: String,
+    name: String,
+) -> Result<Option<String>, String> {
+    run_blocking(app, "rename bundle", move |s| {
+        s.rename_project_bundle(std::path::Path::new(&dir), &name)
+    })
+    .await
+}
+
 /// Save the current recording as a `.vuoom` bundle (manifest + frames) at `dir`.
 #[tauri::command]
 pub async fn save_project_bundle(app: AppHandle, dir: String) -> Result<(), String> {

@@ -182,8 +182,11 @@ export function ExportDialog(props: {
   const presetValues = (p: "readme" | "hq"): { fps: number; width: number; quality: number } => {
     const f = format();
     if (f === "mp4") {
+      // Keep framed 1080p takes (e.g. 2086x1174 with Subtle frame) at native 1:1 instead of
+      // clamping to 1920 and downscaling every screen pixel.
+      const balancedWidth = widest() <= 2300 ? widest() : Math.min(widest(), 1920);
       return p === "readme"
-        ? { fps: 30, width: Math.min(widest(), 1920), quality: 85 }
+        ? { fps: 30, width: balancedWidth, quality: 85 }
         : { fps: full().fps >= 50 ? 60 : 30, width: widest(), quality: 95 };
     }
     if (f === "webp") {
@@ -332,7 +335,13 @@ export function ExportDialog(props: {
     cancelFit();
     const f = format();
     const label = formatLabel(f);
-    const safe = props.name.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "") || "vuoom";
+    const safe =
+      Array.from(props.name, (ch) => (ch.charCodeAt(0) < 32 ? "-" : ch))
+        .join("")
+        .replace(/[<>:"/\\|?*]+/g, "-")
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/^[.-]+|[.-]+$/g, "") || "vuoom";
     setPhase("starting"); // dialog locks while the OS save dialog is open
     try {
       const path = await pickSavePath(

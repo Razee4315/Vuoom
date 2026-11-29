@@ -180,6 +180,8 @@ pub struct PastedRef {
 /// Everything the editor timeline binds to: duration, trim, speed regions, zoom segments.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClipState {
+    /// User-chosen project display title (`None` when unnamed / default).
+    pub name: Option<String>,
     pub duration: f64,
     pub trim: Option<Trim>,
     pub speed_regions: Vec<SpeedRegion>,
@@ -2704,6 +2706,7 @@ impl Session {
         let project = edited.project.as_ref().ok_or("no recording")?;
         let (out_width, out_height) = project.output_dims();
         Ok(ClipState {
+            name: project.display_name.clone(),
             duration: project.source.duration,
             trim: project.trim,
             speed_regions: project.speed_regions.clone(),
@@ -3950,6 +3953,46 @@ impl Session {
         })
     }
 
+    /// Set the loaded project's persisted display title (supports undo & recovery autosave).
+    pub fn set_project_name(&self, name: &str) -> Result<Option<String>, String> {
+        let trimmed = name.trim();
+        let next = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self.with_project("", |p| {
+            p.display_name = next.clone();
+            Ok(())
+        })?;
+        Ok(next)
+    }
+
+    /// Update only the persisted `display_name` in a closed `.vuoom` bundle's manifest
+    /// without loading or rewriting its frames.
+    pub fn rename_project_bundle(&self, dir: &Path, name: &str) -> Result<Option<String>, String> {
+        let trimmed = name.trim();
+        let next = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        let mut project = bundle::read_manifest(dir)?;
+        project.display_name = next.clone();
+        let json = project.to_json().map_err(|e| e.to_string())?;
+        let manifest = dir.join("project.json");
+        let tmp = dir.join("project.json.renaming");
+        std::fs::write(&tmp, json).map_err(|e| format!("couldn't rename project: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp, &manifest) {
+            // Windows rejects `rename` over an existing file; fall back to direct atomic swap.
+            let backup = dir.join("project.json.old");
+            let _ = std::fs::remove_file(&backup);
+            if let Err(e2) = std::fs::rename(&manifest, &backup) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("couldn't rename project: {e} ({e2})"));
+            }
+            if let Err(e2) = std::fs::rename(&tmp, &manifest) {
+                let _ = std::fs::rename(&backup, &manifest);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("couldn't rename project: {e2}"));
+            }
+            let _ = std::fs::remove_file(&backup);
+        }
+        Ok(next)
+    }
+
     /// Save the recording as a `dir.vuoom` bundle: the project manifest plus the lossless,
     /// compressed frame store (`frames/frames.raw` + `frames/index.bin`). Reopenable with
     /// [`Self::open_bundle`], which also still reads the older one-PNG-per-frame bundles.
@@ -4428,7 +4471,7 @@ impl Session {
 }
 
 /// The narrowest the editor's preview is composited, however small its panel is.
-const PREVIEW_MIN_WIDTH: u32 = 480;
+const PREVIEW_MIN_WIDTH: u32 = 64;
 
 /// `out_w`x`out_h` scaled down to at most `max_w` wide (never up), keeping its shape.
 /// With `even`, both sides come out even, as H.264 needs.
@@ -4493,28 +4536,18 @@ fn store_duration(store: &FrameStore, clock: Clock) -> f64 {
     }
 }
 
-/// Index of the stored frame whose timestamp is closest to `t` (metadata only, no disk).
-/// Index of the stored frame whose capture time is nearest `t` seconds from `start_qpc`.
+/// Index of the latest stored frame captured at or before `t` seconds from `start_qpc`
+/// (sample-and-hold, falling back to frame `0` before the first frame).
 ///
-/// Frames are stored in capture order, ascending QPC, and time is linear in QPC, so this
-/// binary-searches instead of scanning every frame. That matters during export, which calls
-/// it once per output frame: the old linear scan made export O(frames × output_frames).
+/// Using sample-and-hold rather than nearest-neighbour guarantees a future desktop frame
+/// never appears ahead of the pointer or click ripple at time `t`.
 fn nearest_idx(recs: &[FrameRec], clock: Clock, start_qpc: i64, t: f64) -> Option<usize> {
     if recs.is_empty() {
         return None;
     }
     let target = start_qpc as f64 + t * clock.freq() as f64;
-    let hi = recs.partition_point(|r| (r.qpc as f64) < target);
-    if hi == 0 {
-        return Some(0);
-    }
-    if hi >= recs.len() {
-        return Some(recs.len() - 1);
-    }
-    let prev = hi - 1;
-    let d_prev = (recs[prev].qpc as f64 - target).abs();
-    let d_hi = (recs[hi].qpc as f64 - target).abs();
-    Some(if d_hi < d_prev { hi } else { prev })
+    let after = recs.partition_point(|r| (r.qpc as f64) <= target);
+    Some(after.saturating_sub(1))
 }
 
 /// Vuoom's own control chords, these drive the app, not the demo, so they must never render
@@ -5501,9 +5534,10 @@ mod tests {
         // Out of range clamps to the ends.
         assert_eq!(nearest_idx(&recs, clock, start, -5.0), Some(0));
         assert_eq!(nearest_idx(&recs, clock, start, 99.0), Some(3));
-        // Rounds to the nearer neighbour.
+        // Sample-and-hold: never shows a future frame early ahead of the pointer/ripple.
         assert_eq!(nearest_idx(&recs, clock, start, 1.4), Some(1));
-        assert_eq!(nearest_idx(&recs, clock, start, 1.6), Some(2));
+        assert_eq!(nearest_idx(&recs, clock, start, 1.6), Some(1));
+        assert_eq!(nearest_idx(&recs, clock, start, 1.999), Some(1));
     }
 
     // --- multi-monitor origin composition ---

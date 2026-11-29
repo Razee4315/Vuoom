@@ -76,6 +76,9 @@ pub struct KeyTap {
 pub struct Project {
     /// Manifest schema version (for forward migration).
     pub schema: u32,
+    /// User-chosen project display title (persisted independently of the `.vuoom` folder name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub source: SourceInfo,
     /// The tunables used to plan zooms (so re-planning is reproducible).
     pub zoom_config: ZoomConfig,
@@ -204,6 +207,7 @@ impl Project {
     pub fn new(source: SourceInfo) -> Self {
         Self {
             schema: Self::SCHEMA,
+            display_name: None,
             source,
             zoom_config: ZoomConfig::default(),
             zooms: Vec::new(),

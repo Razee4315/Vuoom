@@ -1630,11 +1630,75 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
     return parts.length > 0 ? parts.join(" · ") : t("Off");
   };
 
+  const [editingClipName, setEditingClipName] = createSignal(false);
+  const [clipNameDraft, setClipNameDraft] = createSignal("");
+  let clipNameInputEl: HTMLInputElement | undefined;
+  let clipNameBtnEl: HTMLButtonElement | undefined;
+  let clipNameFinishing = false;
+
+  const beginClipNameEdit = () => {
+    clipNameFinishing = false;
+    setClipNameDraft(ed.projectName());
+    setEditingClipName(true);
+    queueMicrotask(() => {
+      clipNameInputEl?.focus();
+      clipNameInputEl?.select();
+    });
+  };
+  const endClipNameEdit = (commit: boolean) => {
+    if (clipNameFinishing) return;
+    clipNameFinishing = true;
+    const raw = clipNameDraft();
+    setEditingClipName(false);
+    if (commit) void ed.commitProjectName(raw);
+    queueMicrotask(() => clipNameBtnEl?.focus());
+  };
+
   return (
     <>
       <Show when={!sectionQuery()}>
         <div class="clip-summary">
-          <strong class="clip-summary-name">{ed.projectName()}</strong>
+          <div class="clip-summary-head">
+            <span class="clip-summary-label">{t("Project name")}</span>
+            <span class="clip-summary-status" classList={{ dirty: ed.dirty() }}>
+              {ed.dirty() ? t("Unsaved changes") : ed.projectDir() ? t("Saved") : t("Unsaved")}
+            </span>
+          </div>
+          <Show
+            when={editingClipName()}
+            fallback={
+              <button
+                ref={clipNameBtnEl}
+                type="button"
+                class="clip-summary-btn"
+                aria-label={t("Rename project, {name}", { name: ed.projectName() })}
+                onClick={beginClipNameEdit}
+              >
+                <span class="clip-summary-name">{ed.projectName()}</span>
+                <Icon name="pencil" size={12} class="clip-summary-edit" />
+              </button>
+            }
+          >
+            <input
+              ref={clipNameInputEl}
+              class="input clip-summary-input"
+              value={clipNameDraft()}
+              spellcheck={false}
+              aria-label={t("Project name")}
+              onInput={(e) => setClipNameDraft(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.isComposing) return;
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  endClipNameEdit(false);
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  endClipNameEdit(true);
+                }
+              }}
+              onBlur={() => endClipNameEdit(true)}
+            />
+          </Show>
           <div class="clip-summary-meta tabular">
             <Show when={ed.outSize()}>
               {(s) => (

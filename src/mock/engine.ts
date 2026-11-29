@@ -355,8 +355,19 @@ class MockEngine {
     return Math.max(0.1, out);
   }
 
+  projectDisplayName: string | null = null;
+  setProjectName(name: string): string | null {
+    const trimmed = name.trim();
+    const next = trimmed.length > 0 ? trimmed : null;
+    this.mutate("name", () => {
+      this.projectDisplayName = next;
+    });
+    return next;
+  }
+
   clipState(): ClipState {
     return {
+      name: this.projectDisplayName,
       duration: this.duration,
       trim: this.trim,
       speed_regions: [...this.speed],

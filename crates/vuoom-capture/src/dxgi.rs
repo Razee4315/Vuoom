@@ -355,7 +355,11 @@ struct Pacer {
     cursor: bool,
     /// Seconds between frames (0 = no cap).
     interval: f64,
+    /// Pacing clock: when the previous frame was emitted (used only for FPS pacing).
     last_sent: Option<i64>,
+    /// Monotonicity guard for emitted frame timestamps (separate from readback/pacing wall clock
+    /// so slow CPU readbacks never push the next frame's presentation time forward).
+    last_frame_qpc: Option<i64>,
     pointer: Pointer,
     /// Whether a frame with a desktop image has arrived yet. Until one has, the duplication's
     /// image is all black: a fresh duplication often starts with pointer-only frames, and
@@ -519,17 +523,18 @@ impl Pacer {
         self.sent_any = true;
         let now = self.clock.now();
         // The present time is read from the same performance counter; trust it only when
-        // it's plausibly recent and after the last frame out.
-        let after_last = self.last_sent.is_none_or(|t| self.presented > t);
+        // it's plausibly recent and strictly after the previous frame's presentation time.
+        let after_last = self.last_frame_qpc.is_none_or(|t| self.presented > t);
         let recent = (self.presented - now).abs() < self.clock.freq();
         let qpc = if self.presented != 0 && recent && after_last {
             self.presented
         } else {
-            now
+            self.last_frame_qpc.map_or(now, |prev| now.max(prev + 1))
         };
         self.presented = 0;
         self.pointer_moved = false;
-        self.last_sent = Some(now.max(qpc));
+        self.last_sent = Some(now);
+        self.last_frame_qpc = Some(qpc);
         Outcome::Frame(CapturedFrame {
             width: cw,
             height: ch,
@@ -569,6 +574,7 @@ pub(crate) fn run(
         cursor: opts.cursor,
         interval,
         last_sent: None,
+        last_frame_qpc: None,
         pointer: Pointer::default(),
         seen_image: false,
         readback: None,

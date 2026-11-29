@@ -12,8 +12,10 @@ use vuoom_project::{InputEvent, PointerShape};
 
 /// Log gaps longer than this mean the pointer was resting, not moving.
 const MOTION_GAP: f64 = 0.06;
-/// A click's press animation: down fast, back up slower (seconds).
-const PRESS_DOWN: f64 = 0.06;
+/// While a button is held (dragging), interpolate across brief scheduling pauses up to this long.
+const DRAG_MOTION_GAP: f64 = 0.25;
+/// A click's press animation: down fast so it aligns with click ripples, back up slower (seconds).
+const PRESS_DOWN: f64 = 0.02;
 const PRESS_UP: f64 = 0.22;
 /// Stillness after which a pointer that hides when idle starts fading out, and how long
 /// that takes (seconds)...
@@ -36,17 +38,60 @@ fn neighbors(events: &[InputEvent], i: usize) -> (Option<Sample>, Option<Sample>
     (before, after)
 }
 
-/// The recorded pointer position at `t` (normalized source space), before smoothing.
-/// `None` when the log holds no positions. `events` must be sorted by time.
-#[must_use]
-pub fn raw_pos(events: &[InputEvent], t: f64) -> Option<DVec2> {
+fn is_anchor(e: &InputEvent) -> bool {
+    matches!(
+        e,
+        InputEvent::Click { .. } | InputEvent::DragStart { .. } | InputEvent::DragEnd { .. }
+    )
+}
+
+/// Active button-hold span containing `t`: `Some((down_t, up_t))` when a `Click` or
+/// `DragStart` at or before `t` has a matching `DragEnd` at or after `t` (with no earlier
+/// release in between).
+fn active_drag_span(events: &[InputEvent], t: f64) -> Option<(f64, f64)> {
+    let i = events.partition_point(|e| e.t() <= t);
+    let mut down_t = None;
+    for e in events[..i].iter().rev() {
+        match e {
+            InputEvent::DragEnd { .. } => return None,
+            InputEvent::Click { t: ct, .. } | InputEvent::DragStart { t: ct, .. } => {
+                down_t = Some(*ct);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let start = down_t?;
+    for e in &events[i..] {
+        match e {
+            InputEvent::DragEnd { t: ut, .. } => return Some((start, *ut)),
+            InputEvent::Click { .. } | InputEvent::DragStart { .. } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Nearest button-down / button-up boundary times surrounding `t`: `(prev_anchor, next_anchor)`.
+fn surrounding_anchors(events: &[InputEvent], t: f64) -> (Option<f64>, Option<f64>) {
+    let i = events.partition_point(|e| e.t() < t);
+    let prev = events[..i]
+        .iter()
+        .rev()
+        .find(|e| is_anchor(e))
+        .map(InputEvent::t);
+    let next = events[i..].iter().find(|e| is_anchor(e)).map(InputEvent::t);
+    (prev, next)
+}
+
+fn raw_pos_with_gap(events: &[InputEvent], t: f64, max_gap: f64) -> Option<DVec2> {
     let i = events.partition_point(|e| e.t() < t);
     match neighbors(events, i) {
         (Some((ta, a)), Some((tb, b))) => {
             let span = tb - ta;
             if span <= 1e-9 || t >= tb {
                 Some(b)
-            } else if span > MOTION_GAP {
+            } else if span > max_gap {
                 Some(a)
             } else {
                 Some(a.lerp(b, (t - ta) / span))
@@ -58,20 +103,55 @@ pub fn raw_pos(events: &[InputEvent], t: f64) -> Option<DVec2> {
     }
 }
 
+/// The recorded pointer position at `t` (normalized source space), before smoothing.
+/// `None` when the log holds no positions. `events` must be sorted by time.
+#[must_use]
+pub fn raw_pos(events: &[InputEvent], t: f64) -> Option<DVec2> {
+    let gap = if active_drag_span(events, t).is_some() {
+        DRAG_MOTION_GAP
+    } else {
+        MOTION_GAP
+    };
+    raw_pos_with_gap(events, t, gap)
+}
+
 /// The pointer position at `t`, smoothed by a centered Gaussian of standard deviation
 /// `sigma` seconds (0 = the raw path).
+///
+/// Button-down (`Click`/`DragStart`) and button-up (`DragEnd`) events are hard position
+/// anchors so the cursor tip and click ripple always share the exact click hotspot and never
+/// lag or cut corners while dragging an item.
 #[must_use]
 pub fn smooth_pos(events: &[InputEvent], t: f64, sigma: f64) -> Option<DVec2> {
     if sigma <= 1e-4 {
         return raw_pos(events, t);
     }
+    // During an active drag (between button-down and button-up), follow the raw interpolated
+    // path directly so the cursor stays glued pixel-for-pixel to whatever is being dragged.
+    if active_drag_span(events, t).is_some() {
+        return raw_pos_with_gap(events, t, DRAG_MOTION_GAP);
+    }
+    let (prev_anchor, next_anchor) = surrounding_anchors(events, t);
+    // Taper sigma smoothly to zero at every click / drag boundary so button-down and
+    // button-up are exact position anchors (zero cursor-vs-ripple split).
+    let d_prev = prev_anchor.map_or(f64::INFINITY, |a| (t - a).max(0.0));
+    let d_next = next_anchor.map_or(f64::INFINITY, |a| (a - t).max(0.0));
+    let d_anchor = d_prev.min(d_next);
+    let anchor_ramp = smoothstep(d_anchor / (sigma * 1.8));
+    let sigma_eff = sigma * anchor_ramp;
+    if sigma_eff <= 1e-4 {
+        return raw_pos_with_gap(events, t, MOTION_GAP);
+    }
+    let lo_t = prev_anchor.unwrap_or(f64::NEG_INFINITY);
+    let hi_t = next_anchor.unwrap_or(f64::INFINITY);
     let mut acc = DVec2::ZERO;
     let mut total = 0.0;
-    // Nine taps half a sigma apart cover ±2 sigma.
+    // Nine taps half a sigma apart cover ±2 sigma without crossing any click/drag boundary.
     for k in -4i32..=4 {
-        let dt = f64::from(k) * sigma * 0.5;
-        let w = (-(dt * dt) / (2.0 * sigma * sigma)).exp();
-        if let Some(p) = raw_pos(events, t + dt) {
+        let dt = f64::from(k) * sigma_eff * 0.5;
+        let sample_t = (t + dt).clamp(lo_t, hi_t);
+        let w = (-(dt * dt) / (2.0 * sigma_eff * sigma_eff)).exp();
+        if let Some(p) = raw_pos_with_gap(events, sample_t, MOTION_GAP) {
             acc += p * w;
             total += w;
         }
@@ -324,6 +404,34 @@ mod tests {
         assert!((p.y - 0.5).abs() < 0.003, "{p}");
         // Zero sigma is the raw path.
         assert_eq!(smooth_pos(&ev, 0.5, 0.0), raw_pos(&ev, 0.5));
+    }
+
+    #[test]
+    fn clicks_and_drags_stay_anchored_without_smoothing_lag() {
+        // Fast approach to a click at (0.5, 0.5), then a sharp reversal drag to (0.2, 0.5).
+        let ev = [
+            mv(0.0, 0.0, 0.5),
+            mv(0.05, 0.25, 0.5),
+            E::Click {
+                t: 0.1,
+                pos: DVec2::new(0.5, 0.5),
+                button: MouseButton::Left,
+            },
+            mv(0.15, 0.35, 0.5),
+            E::DragEnd {
+                t: 0.2,
+                pos: DVec2::new(0.2, 0.5),
+            },
+        ];
+        // At click onset, pointer matches exact click hotspot (locked with ripple center).
+        let at_click = smooth_pos(&ev, 0.1, 0.05).unwrap();
+        assert!((at_click.x - 0.5).abs() < 1e-9, "{at_click}");
+        // Mid-drag follows raw path directly with zero corner-cutting lag.
+        let mid_drag = smooth_pos(&ev, 0.15, 0.05).unwrap();
+        assert!((mid_drag.x - 0.35).abs() < 1e-9, "{mid_drag}");
+        // At button release, pointer matches exact release coordinate.
+        let at_up = smooth_pos(&ev, 0.2, 0.05).unwrap();
+        assert!((at_up.x - 0.2).abs() < 1e-9, "{at_up}");
     }
 
     #[test]

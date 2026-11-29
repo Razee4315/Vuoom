@@ -11,6 +11,7 @@
 //! incrementally, together with a manifest written at the start of recording, a hard
 //! crash mid-take is recoverable: the next launch reconstructs the frames that survived.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -899,13 +900,47 @@ pub struct StoredFrame {
     pub pixels_id: u64,
 }
 
+/// Bounded LRU decode cache limits: up to 8 frames and <= 128 MB total so backward/random
+/// timeline scrubbing stays snappy without replaying 30-frame delta chains.
+const CACHE_MAX_FRAMES: usize = 8;
+const CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+
 struct ReadState {
     file: File,
-    /// One-slot cache: scrubbing hits the same/neighboring frame repeatedly, and sequential
-    /// playback/export decodes frame `i` as a cheap delta on top of cached frame `i - 1`.
-    cache: Option<(usize, StoredFrame)>,
+    /// Small LRU cache: recent frames stay hot for backward/random scrubbing, while
+    /// sequential playback/export decodes frame `i` as a cheap delta on top of `i - 1`.
+    cache: VecDeque<(usize, StoredFrame)>,
+    /// Total BGRA bytes currently tracked across unique cached buffers.
+    cache_bytes: usize,
     /// Reusable compressed-payload read buffer so sequential decoding avoids per-frame allocs.
     scratch: Vec<u8>,
+}
+
+impl ReadState {
+    fn get(&mut self, i: usize) -> Option<StoredFrame> {
+        let pos = self.cache.iter().position(|(ci, _)| *ci == i)?;
+        let entry = self.cache.remove(pos)?;
+        let out = entry.1.clone();
+        self.cache.push_back(entry);
+        Some(out)
+    }
+
+    fn insert(&mut self, i: usize, frame: StoredFrame) {
+        if let Some(pos) = self.cache.iter().position(|(ci, _)| *ci == i) {
+            if let Some((_, old)) = self.cache.remove(pos) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(old.bgra.len());
+            }
+        }
+        self.cache_bytes = self.cache_bytes.saturating_add(frame.bgra.len());
+        self.cache.push_back((i, frame));
+        while self.cache.len() > CACHE_MAX_FRAMES
+            || (self.cache.len() > 1 && self.cache_bytes > CACHE_MAX_BYTES)
+        {
+            if let Some((_, evicted)) = self.cache.pop_front() {
+                self.cache_bytes = self.cache_bytes.saturating_sub(evicted.bgra.len());
+            }
+        }
+    }
 }
 
 /// Read side of the store: random access by frame number.
@@ -950,7 +985,8 @@ impl FrameStore {
             index,
             read: Mutex::new(ReadState {
                 file,
-                cache: None,
+                cache: VecDeque::with_capacity(CACHE_MAX_FRAMES),
+                cache_bytes: 0,
                 scratch: Vec::new(),
             }),
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
@@ -999,39 +1035,38 @@ impl FrameStore {
     pub fn frame(&self, i: usize) -> Result<StoredFrame, String> {
         self.index.get(i).ok_or("no such frame")?;
         let mut rs = self.read.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ci, f)) = &rs.cache {
-            if *ci == i {
-                return Ok(f.clone());
-            }
+        if let Some(f) = rs.get(i) {
+            return Ok(f);
         }
-        // Walk back to where decoding can start.
-        let cached_at = rs.cache.as_ref().map(|(ci, _)| *ci);
+        // Walk back to the nearest anchor or cached frame (whichever is closer).
         let mut start = i;
-        while start == i || cached_at != Some(start) {
+        let mut cached_pos = None;
+        while start > 0 {
             if self.index[start].is_anchor() {
                 break;
             }
-            if start == 0 {
-                return Err("frame store has no keyframe".into());
-            }
             start -= 1;
+            if let Some(pos) = rs.cache.iter().position(|(ci, _)| *ci == start) {
+                cached_pos = Some(pos);
+                break;
+            }
+        }
+        if start == 0 && cached_pos.is_none() && !self.index[0].is_anchor() {
+            return Err("frame store has no keyframe".into());
         }
         let replay = &self.index[start + 1..=i];
-        let from_cache = cached_at == Some(start);
         // Only duplicates in between: the cached pixels are this frame's too.
-        if from_cache && replay.iter().all(|r| r.flags & FLAG_DUP != 0) {
-            let cached = rs.cache.as_ref().map(|(_, f)| Arc::clone(&f.bgra));
-            if let Some(bgra) = cached {
+        if let Some(pos) = cached_pos {
+            if replay.iter().all(|r| r.flags & FLAG_DUP != 0) {
+                let bgra = Arc::clone(&rs.cache[pos].1.bgra);
                 let frame = self.stored(i, bgra);
-                rs.cache = Some((i, frame.clone()));
+                rs.insert(i, frame.clone());
                 return Ok(frame);
             }
         }
-        // Decode the starting frame into a working buffer, then replay forward to `i`. Pixels
-        // nobody else holds are updated in place: copying them is most of what a sequential
-        // frame would otherwise cost.
-        let mut buf = match rs.cache.take().filter(|_| from_cache) {
-            Some((_, f)) => Arc::try_unwrap(f.bgra).unwrap_or_else(|shared| (*shared).clone()),
+        // Decode the starting frame into a working buffer, then replay forward to `i`.
+        let mut buf = match cached_pos {
+            Some(pos) => (*rs.cache[pos].1.bgra).clone(),
             None => self.decode_anchor(&mut rs.file, start)?,
         };
         let mut scratch = std::mem::take(&mut rs.scratch);
@@ -1040,7 +1075,6 @@ impl FrameStore {
                 continue;
             }
             if rec.flags & FLAG_DELTA == 0 {
-                // An anchor mid-chain can only happen when walking from the cache; restart there.
                 buf = self.decode_anchor(&mut rs.file, start + 1 + k)?;
                 continue;
             }
@@ -1053,7 +1087,7 @@ impl FrameStore {
         }
         rs.scratch = scratch;
         let frame = self.stored(i, Arc::new(buf));
-        rs.cache = Some((i, frame.clone()));
+        rs.insert(i, frame.clone());
         Ok(frame)
     }
 

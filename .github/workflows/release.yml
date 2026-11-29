@@ -77,20 +77,11 @@ jobs:
             echo "version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           fi
 
-  # ─── Job 2: build + publish (Windows) ─────────────────────────────────────
+  # ─── Job 2: build + upload (Windows + macOS) ──────────────────────────────
   #
-  # DRAFT-THEN-PROMOTE (manual ship gate):
-  # This job builds the installers, signs them, and creates the GitHub Release,
-  # but as a DRAFT (releaseDraft: true). A draft release is NOT visible at
-  # `releases/latest`, which is exactly the URL the updater polls
-  # (see src-tauri/tauri.conf.json → plugins.updater.endpoints:
-  #  https://github.com/Razee4315/Vuoom/releases/latest/download/latest.json).
-  # So no user auto-updates on a raw push to main, a single bad commit can't
-  # ship to everyone.
-  #
-  # TO SHIP A RELEASE: open the draft in GitHub → Releases, review it, and click
-  # "Publish release". Publishing the draft is what makes it the latest release
-  # and exposes latest.json to the auto-updater, delivering it to all users.
+  # Both matrix legs upload into a single draft release so tauri-action can merge
+  # Windows + macOS installers and a unified latest.json without racing. Once both
+  # legs succeed, Job 3 (`publish`) promotes the release live automatically.
   release:
     needs: check-and-bump
     if: needs.check-and-bump.outputs.should_release == 'true'
@@ -169,9 +160,29 @@ jobs:
             - **`.msi`**, Windows installer (recommended)
             - **`.exe`**, NSIS installer
             - **`.dmg`**, macOS 14 or later on Apple Silicon
-          # DRAFT gate: the release (with all artifacts + signed latest.json) is
-          # created but stays hidden from `releases/latest`, and thus from the
-          # auto-updater, until a maintainer clicks "Publish release" in the
-          # GitHub UI. tauri-action uploads artifacts to draft releases fine.
+          # Upload both matrix legs into one draft so tauri-action merges Windows + macOS
+          # into a single unified latest.json; Job 3 (`publish`) promotes it live right after.
           releaseDraft: true
           prerelease: false
+
+  # ─── Job 3: publish live once both platforms finish ───────────────────────
+  publish:
+    needs: [check-and-bump, release]
+    if: needs.check-and-bump.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish GitHub Release as Latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v${{ needs.check-and-bump.outputs.version }}
+        run: |
+          RELEASE_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n 1)
+          if [ -z "$RELEASE_ID" ]; then
+            echo "No release found for tag $TAG" >&2
+            exit 1
+          fi
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false \
+            -f make_latest=true \
+            --jq '{id, tag_name, draft, html_url}'

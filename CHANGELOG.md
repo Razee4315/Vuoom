@@ -9,6 +9,23 @@ follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from ins
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-11-29
+
+### Crispness, Quality & Performance
+- **Linear-light high-acuity GPU resampling (`composite.wgsl`, `compositor.rs`):** Replaced gamma-space bilinear/box-average resampling with sRGB→linear **9-tap exact Catmull-Rom bicubic** for zoom upscaling and **Lanczos-2 weighted linear-light downscaling** for preview and framed output, while keeping unmodified 1:1 pixels bit-exact.
+- **Exact physical-pixel Stage preview (`createEditor.ts`, `Stage.tsx`, `session.rs`):** Removed 160px bucket rounding and the 480px floor so settled frames match the canvas's exact physical display pixels (`devicePixelContentBoxSize` / fractional rect × DPR), repaint on shrink and grow, show `Fit · XX%` scale, and use exact fractional CSS widths at `100%`.
+- **Sharper framed exports & faster scrubbing:** Preserved native 1:1 width on framed 1080p MP4 Balanced exports (`ExportDialog.tsx`), tightened motion blur to a `1/120s` shutter (`BLUR_MIN_PX = 1.5`), upgraded `FrameStore` to a bounded 8-frame / 128 MB LRU decode cache, and binary-searched active click ripples.
+
+### Zero-Lag Mouse Pointer, Drag & Click Ripple Sync
+- **Sample-and-hold frame selection (`session.rs`):** Switched frame lookup from nearest-neighbor to latest frame at or before `t` so future desktop frames never jump ahead of the pointer or click ripple.
+- **DXGI timestamp separation (`dxgi.rs`):** Separated frame presentation monotonicity (`last_frame_qpc`) from pacing wall time (`last_sent`) to eliminate post-readback timestamp drift.
+- **Drag-locked, click-pinned cursor smoothing (`normalize.rs`, `cursor.rs`):** Preserved `ButtonUp` as `InputEvent::DragEnd`, lowered default cursor smoothing (`50ms → 20ms`) and `PRESS_DOWN` (`60ms → 20ms`), kept raw interpolated tracking during drags, and hard-anchored smoothing to zero at every click and drag boundary so pointer tip and ripple center stay locked.
+
+### Main Screen (Home), Project Naming & Auto-Update Polish
+- **Flagship Home launcher (`Home.tsx`, `home.css`, `StudioArt.tsx`):** Balanced 2-column studio layout with aligned `New recording` / `Studio` headers, full-width non-truncating Audio, Camera, and Recording Options rows (with Frame & Mouse pointer controls), featured `Sample clip` studio stage preview, 3 one-click capture presets, and crisp aspect-preserving recent cards.
+- **Persisted project naming & inline renaming (`vuoom-project`, `session.rs`, `Titlebar.tsx`, `Inspector.tsx`, `Home.tsx`):** Added `display_name` to `Project`, undoable `set_project_name`, async `rename_project_bundle`, smart auto-naming on recording stop, Unicode-preserving filenames, studio rename pills with pencil icons in Titlebar (`F2`) and Inspector, File menu & Command Palette `Rename project…`, and inline renaming on Home recent cards.
+- **Cleaner launches & instant live releases:** Marked clean exit before Windows installer relaunch to eliminate false post-update crash toasts, quieted redundant post-recording announcement toasts, and switched `release.yml` to publish live releases (`releaseDraft: false`).
+
 ## [2.5.0] - 2026-11-28
 
 ### Redesign — Tungsten Darkroom & Daylight Archival Studio

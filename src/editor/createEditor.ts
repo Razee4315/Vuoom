@@ -851,6 +851,10 @@ export function createEditor() {
     setUpdateFlow({ step: "installing", update: u });
     setStatus(t("Downloading update v{version}…", { version: u.version }), "busy");
     try {
+      // Mark clean exit BEFORE launching the installer: on Windows the MSI/NSIS updater
+      // terminates vuoom.exe immediately on Finish, before an unawaited IPC can flush,
+      // which otherwise triggers a false "Vuoom didn't close normally" toast on relaunch.
+      await markCleanExit().catch(() => undefined);
       let total = 0;
       let got = 0;
       await u.downloadAndInstall((ev) => {
@@ -866,8 +870,6 @@ export function createEditor() {
           );
         } else if (ev.event === "Finished") {
           setStatus(t("Update downloaded. Restarting…"), "busy");
-          // On Windows the installer ends this process itself, before relaunch() below
-          // gets its turn: mark the exit as intended now.
           void markCleanExit();
         }
       });
@@ -2889,12 +2891,6 @@ export function createEditor() {
       setBusy(null);
     }
   };
-  // The first take ever: say what comes next, once.
-  const firstTakeTip = () => {
-    if (prefs.seenFirstTake()) return;
-    prefs.seenFirstTake.set(true);
-    toast(t("Your take is ready. Press Space to watch it, Z to add a zoom, and Ctrl+E to export."), "info", 10000);
-  };
   const defaultTakeName = () => {
     const now = new Date();
     const date = now.toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -2914,20 +2910,8 @@ export function createEditor() {
     if (!projectDir() && projectName() === suggested) {
       void invoke("set_project_name", { name: suggested }).catch(() => undefined);
     }
-    firstTakeTip();
     // The take before this one is still on disk: keep Recover last session on offer.
     void refreshRecoverable();
-    const n = summary.zooms;
-    if (summary.auto_zooms && n > 0) {
-      // Auto zoom planned these from the clicks: say so, and make them one click to drop.
-      toast(n === 1 ? t("Added 1 zoom where you clicked") : t("Added {n} zooms where you clicked", { n }), "success", 8000, {
-        label: t("Remove"),
-        run: () => void clearZooms(),
-      });
-    } else {
-      const seconds = summary.duration.toFixed(1);
-      toast(n === 1 ? t("Recording loaded: {seconds}s, 1 zoom", { seconds }) : t("Recording loaded: {seconds}s, {n} zooms", { seconds, n }), "success");
-    }
   };
   /** Record another take onto the end of this clip, at the same size. */
   const addTake = () => startRecord(recordMode(), true);
@@ -3307,20 +3291,6 @@ export function createEditor() {
       await pushSeek(playhead());
     } catch (e) {
       fail(t("Auto zoom failed"), e);
-    }
-  };
-
-  // Drop every zoom (one undo step).
-  const clearZooms = async () => {
-    if (!hasClip()) return;
-    try {
-      setZooms(await invoke<ZoomSeg[]>("clear_zooms"));
-      setDirty(true);
-      setSelZoom(null);
-      setStatus(t("Zooms removed. Ctrl+Z brings them back."));
-      await pushSeek(playhead());
-    } catch (e) {
-      toast(t("Couldn't remove the zooms: {why}", { why: friendlyError(e) }), "error");
     }
   };
 

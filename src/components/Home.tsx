@@ -353,7 +353,12 @@ export default function Home() {
           </Show>
 
           <footer class="home-keys">
-            <Kbd keys={RECORD_KEYS} /> {t("record")} <span class="home-keys-sep" /> <Kbd keys={stopKeys()} /> {t("stop")}
+            <span class="home-key-pair">
+              <Kbd keys={RECORD_KEYS} /> {t("record")}
+            </span>
+            <span class="home-key-pair">
+              <Kbd keys={stopKeys()} /> {t("stop")}
+            </span>
           </footer>
         </section>
 

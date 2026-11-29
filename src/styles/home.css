@@ -260,14 +260,17 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 6px 14px;
     margin-top: auto;
     padding-top: 4px;
     color: var(--faint);
     font-size: var(--fs-xs);
   }
-  .home-keys-sep {
-    width: 8px;
+  .home-key-pair {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
   }
 
   /* ── Right column: Studio / Recent projects library ──────────────────────── */

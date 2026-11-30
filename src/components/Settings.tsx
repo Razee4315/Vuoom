@@ -406,7 +406,7 @@ export default function Settings() {
                 <Icon name="folder" size={20} />
                 <div class="save-dir">
                   <strong data-tip={saveDir() ?? ""}>{saveDir() || t("Loading…")}</strong>
-                  <small>{prefs.saveDir() ? t("where exports and projects go") : t("the default folder, in Videos")}</small>
+                  <small>{prefs.saveDir() ? t("where exports and projects go") : (isMac ? t("the default folder, in Movies") : t("the default folder, in Videos"))}</small>
                 </div>
                 <div class="storage-actions">
                   <button type="button" class="btn sm ghost" onClick={() => void openSaveDir()}>

@@ -617,39 +617,110 @@
     color: var(--text);
   }
 
-  /* macOS permissions block (rendered inside the library pane when needed). */
-  .home-perms {
+  /* macOS setup card: two permission steps (rendered in the Studio column when needed). */
+  .perm-setup {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: var(--s-3);
+    padding: var(--s-3);
+    border-radius: var(--r-md);
+    border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+    background: var(--warn-soft);
   }
-  .home-perm {
+  .perm-setup-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: var(--s-3);
+  }
+  .perm-setup-title {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .perm-setup-title strong {
+    font-size: var(--fs-md);
+    font-weight: var(--fw-semibold);
+  }
+  .perm-setup-title small,
+  .perm-step-text small {
+    color: var(--muted);
+    font-size: var(--fs-xs);
+    line-height: 1.4;
+  }
+  .perm-setup-count {
+    flex: none;
+    color: var(--muted);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .perm-steps {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .perm-step {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 10px 12px;
+    gap: var(--s-3);
+    min-height: 52px;
+    padding: var(--s-2) var(--s-3);
     border-radius: var(--r-md);
     border: 1px solid var(--hairline);
     background: var(--panel-2);
   }
-  .home-perm > svg {
-    color: var(--warn);
-    flex: none;
+  .perm-step.current {
+    border-color: var(--line-strong);
   }
-  .home-perm-text {
+  .perm-step-mark {
+    display: grid;
+    place-items: center;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--r-full);
+    border: 1px solid var(--line-strong);
+    color: var(--muted);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
+    font-variant-numeric: tabular-nums;
+  }
+  .perm-step.current .perm-step-mark {
+    border-color: var(--text);
+    color: var(--text);
+  }
+  .perm-step.done .perm-step-mark {
+    border-color: transparent;
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .perm-step-text {
     display: flex;
     flex-direction: column;
     gap: 2px;
     flex: 1;
     min-width: 0;
   }
-  .home-perm-text strong {
+  .perm-step-text strong {
     font-size: var(--fs-sm);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
   }
-  .home-perm-text small {
-    color: var(--muted);
+  .perm-step-text .perm-step-error {
+    color: var(--record-text);
+  }
+  .perm-step-on {
+    flex: none;
+    padding: 0 var(--s-2);
+    color: var(--ok);
     font-size: var(--fs-xs);
-    line-height: 1.4;
+    font-weight: var(--fw-semibold);
+  }
+  .perm-step .btn {
+    flex: none;
   }
 }

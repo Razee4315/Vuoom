@@ -73,6 +73,9 @@ export const prefs = {
   captureFps: persisted<number>("capture-fps", 60),
   /** The first-take tip has been shown. */
   seenFirstTake: persisted<boolean>("seen-first-take", false),
+  /** macOS: both permissions worked at least once here. Missing after that means an update
+   *  reset them, which the setup card says in so many words. */
+  macPermsGranted: persisted<boolean>("mac-perms-granted", false),
   /**
    * The pointer in new takes: re-drawn and smoothed (the real one hidden), captured as is,
    * or left out. Installs that chose show/hide before this option existed keep that.

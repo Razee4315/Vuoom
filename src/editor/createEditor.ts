@@ -30,6 +30,7 @@ import { pushCursorMode } from "../cursorMode";
 import { pushHotkeys } from "../hotkeys";
 import type { PickableWindow } from "../components/WindowPicker";
 import { IDLE, PENDING, ownsScreen, type RecordFlow, type RecordTarget, type WindowPick } from "./recordFlow";
+import { ensureScreenAccess } from "../permissions";
 import { toast } from "../ui";
 import { createSyncSlot, createPointerFrame } from "../sync";
 import { clamp01, distToSeg, v2 } from "../geometry";
@@ -2503,9 +2504,13 @@ export function createEditor() {
         setStatus(t("Nothing to undo"));
         return;
       }
-      setUndoDepth((d) => Math.max(0, d - 1));
-      setRedoDepth((d) => d + 1);
+      // refreshAll() re-syncs through setDirty(true), which counts as a fresh edit (one more
+      // undo, no redo). Set the real depths after it, or Redo is dead after every Undo.
+      const undos = Math.max(0, undoDepth() - 1);
+      const redos = redoDepth() + 1;
       await refreshAll();
+      setUndoDepth(undos);
+      setRedoDepth(redos);
       setStatus(t("Undone"));
     } catch (e) {
       fail(t("Undo failed"), e);
@@ -2519,9 +2524,11 @@ export function createEditor() {
         setStatus(t("Nothing to redo"));
         return;
       }
-      setRedoDepth((d) => Math.max(0, d - 1));
-      setUndoDepth((d) => d + 1);
+      const redos = Math.max(0, redoDepth() - 1);
+      const undos = undoDepth() + 1;
       await refreshAll();
+      setUndoDepth(undos);
+      setRedoDepth(redos);
       setStatus(t("Redone"));
     } catch (e) {
       fail(t("Redo failed"), e);
@@ -2712,6 +2719,12 @@ export function createEditor() {
     if (recordStep() !== "idle") return;
     setRecordFlow(PENDING);
     try {
+      // macOS: without Screen Recording there is nothing to record. Take the user through
+      // turning it on (or the restart that finishes it) instead of failing later.
+      if (!(await ensureScreenAccess())) {
+        setRecordFlow(IDLE);
+        return;
+      }
       await chooseSource(mode, add);
     } catch (e) {
       setRecordFlow(IDLE);

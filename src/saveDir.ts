@@ -22,7 +22,13 @@ export function useSaveDir() {
   return dir;
 }
 
-const join = (dir: string, file: string) => (dir ? `${dir.replace(/[\\/]+$/, "")}\\${file}` : file);
+// The folder's own separator: a macOS path ("/Users/...") joins with "/", a Windows one
+// ("C:\Users\...") with "\". A backslash on a Mac would end up inside the file name.
+const join = (dir: string, file: string) => {
+  if (!dir) return file;
+  const sep = dir.startsWith("/") || !dir.includes("\\") ? "/" : "\\";
+  return `${dir.replace(/[\\/]+$/, "")}${sep}${file}`;
+};
 
 /**
  * The path to save `name.ext` at, or `null` when the user cancelled. Asks with the save

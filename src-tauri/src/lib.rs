@@ -139,6 +139,13 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // A copy of Vuoom started only to answer "is Screen Recording on?" (see
+    // `commands::screen_access_fresh`): say so with the exit code before anything opens.
+    #[cfg(target_os = "macos")]
+    if std::env::args().any(|a| a == commands::PROBE_SCREEN_ARG) {
+        std::process::exit(i32::from(!vuoom_capture::screen_access()));
+    }
+
     // Per-monitor DPI awareness must be set before any window exists, so the capture crop
     // and cursor coordinates are in true physical pixels on scaled displays.
     let _ = vuoom_input::set_per_monitor_aware_v2();

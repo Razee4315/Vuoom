@@ -426,9 +426,16 @@ function handleMock(cmd: string, a: Record<string, unknown>): unknown {
     case "enter_overlay":
       return m.enterOverlay();
     case "permissions": {
-      // `?noscreen` / `?noax` show the macOS permissions card in the mock.
+      // `?noscreen` / `?noax` show the macOS setup card in the mock; `?screenrestart` shows
+      // Screen Recording switched on but waiting for a restart.
       const q = new URLSearchParams(window.location.search);
-      return { screen: !q.has("noscreen"), accessibility: !q.has("noax"), input: true };
+      const restart = q.has("screenrestart");
+      return {
+        screen: !q.has("noscreen") && !restart,
+        screen_needs_restart: restart,
+        accessibility: !q.has("noax"),
+        input: true,
+      };
     }
     case "request_permission":
       return null;

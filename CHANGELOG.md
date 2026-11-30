@@ -9,6 +9,16 @@ follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from ins
 
 ## [Unreleased]
 
+### macOS
+- **Guided permission setup (`Permissions.tsx`, `permissions.ts`, `commands.rs`, `home.css`):** The three permission cards are one two-step setup card (Screen Recording, Accessibility; Input Monitoring is no longer asked for, Accessibility covers it). Each step has one button and a live state: Turn on, waiting for the switch, Restart Vuoom, On. Vuoom is told the moment a switch is turned on in System Settings and comes back to the front after Accessibility; Record takes the user through the same steps instead of failing.
+- **Stale permission switches repair themselves (`commands.rs`):** A build without a Developer ID is a new app to macOS after every update, so the switch in System Settings stayed on but belonged to the old build and toggling it changed nothing. Asking for a permission Vuoom doesn't have now clears that record first (`tccutil reset`, Vuoom only), so the next switch always takes.
+- **Screen Recording that only needs a restart is detected (`commands.rs`, `lib.rs`):** A fresh copy of Vuoom is asked (`--probe-screen-access`), because a running process keeps the answer it got at launch. The card then offers a one-click restart instead of asking again.
+
+### Fixed
+- **Redo after Undo (`createEditor.ts`):** The Redo button went dead after every Undo since 2.5.0 (the re-sync counted as a new edit); the keyboard shortcut was unaffected.
+- **macOS save paths and folders (`saveDir.ts`, `commands.rs`, `Settings.tsx`):** Exports were offered as `Vuoom\<name>` (a Windows separator inside the file name), "Open folder" launched `explorer`, and the default folder was described as "in Videos".
+- **Pointer shapes without `NSApplication` (`vuoom-input/src/mac/cursor.rs`):** A missing standard cursor no longer panics on the event tap's thread.
+
 ## [2.6.0] - 2026-11-29
 
 ### Crispness, Quality & Performance

@@ -1,188 +1,172 @@
-// macOS only: what Vuoom still needs permission for, each with a button that asks (the
-// system prompt where macOS still shows one, else the right System Settings pane).
-// Re-checked whenever the window comes back to the front, since the user grants access in
-// System Settings, outside the app. Shows nothing on Windows, or once everything is allowed.
-import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import { invoke } from "../bridge";
+// macOS only: the setup card. Two switches (Screen Recording, Accessibility), each a step
+// with one button and a live state: Turn on, waiting for the switch, Restart Vuoom, On.
+// The state follows System Settings by itself (see ../permissions), so the user never has
+// to work out what to do next. Shows nothing on Windows, or once both switches work.
+import { createEffect, For, onCleanup, onMount, Show } from "solid-js";
 import { t } from "../i18n";
 import { Icon } from "../icons";
+import {
+  askFailed,
+  checkFailed,
+  checkPermissions,
+  opening,
+  type PermKind,
+  type PermState,
+  permState,
+  perms,
+  permsReady,
+  requestPermission,
+  restartForPermissions,
+} from "../permissions";
 import { isMac } from "../platform";
+import { prefs } from "../prefs";
 import { Banner } from "../ui";
 
-interface Permissions {
-  screen: boolean;
-  accessibility: boolean;
-  input: boolean;
-}
-
-type PermKind = "screen" | "accessibility" | "input";
+const STEPS = (): { kind: PermKind; title: string; why: string }[] => [
+  {
+    kind: "screen",
+    title: t("Screen Recording"),
+    why: t("So Vuoom can record your screen and the Mac's sound."),
+  },
+  {
+    kind: "accessibility",
+    title: t("Accessibility"),
+    why: t("So auto zoom can follow your clicks, and the zoom and stop shortcuts work in any app."),
+  },
+];
 
 export default function PermissionsCard() {
   if (!isMac) return null;
 
-  const [perms, setPerms] = createSignal<Permissions | null>(null);
-  const [checking, setChecking] = createSignal(true);
-  const [checkError, setCheckError] = createSignal<string | null>(null);
-  const [reqError, setReqError] = createSignal<{ kind: PermKind; msg: string } | null>(null);
-  const [requesting, setRequesting] = createSignal<PermKind | null>(null);
-
-  // Serialize outstanding checks so window focus + polling never race.
-  let inFlight = false;
-  let queued = false;
-  let alive = true;
-
-  const check = async () => {
-    if (inFlight) {
-      queued = true;
-      return;
-    }
-    inFlight = true;
-    setChecking(true);
-    try {
-      const next = await invoke<Permissions>("permissions");
-      if (!alive) return;
-      setPerms(next);
-      setCheckError(null);
-      const pendingReq = reqError();
-      if (pendingReq && next[pendingReq.kind]) {
-        setReqError(null);
-      }
-    } catch {
-      if (!alive) return;
-      setCheckError(t("Couldn't check macOS permissions."));
-    } finally {
-      inFlight = false;
-      if (alive) {
-        setChecking(false);
-        if (queued) {
-          queued = false;
-          void check();
-        }
-      }
-    }
-  };
-
-  const missing = () => {
-    const p = perms();
-    if (!p) return [];
-    const out: { kind: PermKind; title: string; why: string }[] = [];
-    if (!p.screen) {
-      out.push({
-        kind: "screen",
-        title: t("Screen Recording"),
-        why: t("Needed for every recording and for the Mac's own sound. After you turn it on, quit and reopen Vuoom."),
-      });
-    }
-    if (!p.accessibility) {
-      out.push({
-        kind: "accessibility",
-        title: t("Accessibility"),
-        why: t("Lets auto zoom see your clicks, and keeps the zoom and stop hotkeys from reaching the app you record."),
-      });
-    }
-    if (!p.input) {
-      out.push({
-        kind: "input",
-        title: t("Input Monitoring"),
-        why: t("Lets Vuoom capture global shortcuts and keystroke overlays while another app is active."),
-      });
-    }
-    return out;
-  };
-
   onMount(() => {
-    void check();
+    void checkPermissions();
     const again = () => {
-      if (!document.hidden) void check();
+      if (!document.hidden) void checkPermissions();
     };
     window.addEventListener("focus", again);
     document.addEventListener("visibilitychange", again);
     onCleanup(() => {
-      alive = false;
       window.removeEventListener("focus", again);
       document.removeEventListener("visibilitychange", again);
     });
   });
 
   createEffect(() => {
-    // Only poll while permissions are missing; stop as soon as all required access is granted.
-    if (missing().length === 0 || checkError()) return;
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void check();
-    }, 4000);
+    // Poll only while a switch is missing: quickly while System Settings is open for one,
+    // slowly otherwise. The engine's own notice usually arrives first; this is the net.
+    if (perms() === null || permsReady() || checkFailed()) return;
+    const waiting = STEPS().some((s) => permState(s.kind) === "waiting");
+    const timer = window.setInterval(
+      () => {
+        if (!document.hidden) void checkPermissions();
+      },
+      waiting ? 1000 : 4000,
+    );
     onCleanup(() => window.clearInterval(timer));
   });
 
-  const ask = async (kind: PermKind) => {
-    setRequesting(kind);
-    setReqError(null);
-    try {
-      await invoke("request_permission", { kind });
-    } catch {
-      if (alive) setReqError({ kind, msg: t("Couldn't open macOS permission settings.") });
-    } finally {
-      if (alive) {
-        setRequesting(null);
-        void check();
-      }
+  const done = () => STEPS().filter((s) => permState(s.kind) === "on").length;
+  /** The step to do now: the first one that isn't finished. */
+  const current = () => STEPS().find((s) => permState(s.kind) !== "on")?.kind;
+
+  const hint = (kind: PermKind, state: PermState): string | null => {
+    if (state === "waiting") {
+      return kind === "screen"
+        ? t("System Settings is open. Switch Vuoom on in the list, then choose Quit & Reopen when macOS offers it.")
+        : t("System Settings is open. Switch Vuoom on in the list. Vuoom comes back by itself.");
     }
+    if (state === "restart") return t("Switched on. macOS applies it the next time Vuoom starts.");
+    return null;
   };
 
-  const activeError = () => reqError()?.msg ?? checkError();
-
   return (
-    <Show when={activeError() || missing().length > 0 || (checking() && perms() === null)}>
-      <section class="home-perms" aria-label={t("Permissions")}>
-        <Show when={checking() && perms() === null && !activeError()}>
-          <div class="home-perm" role="status">
-            <Icon name="info" size={16} />
-            <div class="home-perm-text">
-              <strong>{t("Checking permissions…")}</strong>
-            </div>
+    <Show when={checkFailed() || (perms() !== null && !permsReady())}>
+      <section class="perm-setup" aria-label={t("Permissions")}>
+        <header class="perm-setup-head">
+          <div class="perm-setup-title">
+            <strong>
+              {prefs.macPermsGranted()
+                ? t("macOS needs these switched on again")
+                : t("Two switches, then you can record")}
+            </strong>
+            <small>
+              {prefs.macPermsGranted()
+                ? t("Vuoom was updated, and macOS treats the new version as a new app.")
+                : t("macOS asks before any app may record the screen. It takes a minute, once.")}
+            </small>
           </div>
-        </Show>
-        <Show when={activeError()}>
-          {(msg) => (
-            <Banner
-              kind="error"
-              action={
-                <button
-                  type="button"
-                  class="btn sm"
-                  onClick={() => {
-                    const req = reqError();
-                    if (req) void ask(req.kind);
-                    else void check();
-                  }}
-                >
-                  {t("Try again")}
-                </button>
-              }
-            >
-              {msg()}
-            </Banner>
-          )}
-        </Show>
-        <For each={missing()}>
-          {(m) => (
-            <div class="home-perm">
-              <Icon name="info" size={16} />
-              <div class="home-perm-text">
-                <strong>{m.title}</strong>
-                <small>{m.why}</small>
-              </div>
-              <button
-                type="button"
-                class="btn sm"
-                disabled={requesting() === m.kind}
-                aria-label={t("Allow {permission}", { permission: m.title })}
-                onClick={() => void ask(m.kind)}
-              >
-                {requesting() === m.kind ? t("Opening…") : t("Allow")}
+          <Show when={perms() !== null}>
+            <span class="perm-setup-count tabular-nums" role="status">
+              {t("{done} of {total} done", { done: done(), total: STEPS().length })}
+            </span>
+          </Show>
+        </header>
+
+        <Show when={checkFailed()}>
+          <Banner
+            kind="error"
+            action={
+              <button type="button" class="btn sm" onClick={() => void checkPermissions()}>
+                {t("Try again")}
               </button>
-            </div>
-          )}
-        </For>
+            }
+          >
+            {t("Couldn't check macOS permissions.")}
+          </Banner>
+        </Show>
+
+        <Show when={perms() !== null}>
+          <ol class="perm-steps">
+            <For each={STEPS()}>
+              {(step, i) => {
+                const state = () => permState(step.kind);
+                const isCurrent = () => current() === step.kind;
+                return (
+                  <li class="perm-step" classList={{ done: state() === "on", current: isCurrent() }}>
+                    <span class="perm-step-mark" aria-hidden="true">
+                      <Show when={state() === "on"} fallback={<span class="tabular-nums">{i() + 1}</span>}>
+                        <Icon name="check" size={13} />
+                      </Show>
+                    </span>
+                    <div class="perm-step-text">
+                      <strong>{step.title}</strong>
+                      <small>{hint(step.kind, state()) ?? step.why}</small>
+                      <Show when={askFailed() === step.kind}>
+                        <small class="perm-step-error" role="alert">
+                          {t("Couldn't open macOS permission settings.")}
+                        </small>
+                      </Show>
+                    </div>
+                    <Show when={state() === "on"}>
+                      <span class="perm-step-on">{t("On")}</span>
+                    </Show>
+                    <Show when={state() === "restart"}>
+                      <button type="button" class="btn sm primary" onClick={() => void restartForPermissions()}>
+                        {t("Restart Vuoom")}
+                      </button>
+                    </Show>
+                    <Show when={state() === "off" || state() === "waiting"}>
+                      <button
+                        type="button"
+                        class="btn sm"
+                        classList={{ primary: isCurrent() && state() === "off" }}
+                        disabled={opening() !== null}
+                        aria-label={t("Turn on {permission}", { permission: step.title })}
+                        onClick={() => void requestPermission(step.kind)}
+                      >
+                        {opening() === step.kind
+                          ? t("Opening…")
+                          : state() === "waiting"
+                            ? t("Open Settings again")
+                            : t("Turn on")}
+                      </button>
+                    </Show>
+                  </li>
+                );
+              }}
+            </For>
+          </ol>
+        </Show>
       </section>
     </Show>
   );

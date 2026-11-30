@@ -8,6 +8,7 @@
 
 use crate::event::CursorKind;
 use objc2::rc::Retained;
+use objc2::{msg_send, ClassType};
 use objc2_app_kit::NSCursor;
 use std::cell::{Cell, RefCell};
 
@@ -21,22 +22,34 @@ fn key(c: &NSCursor) -> Key {
     (q(hot.x), q(hot.y), q(size.width), q(size.height))
 }
 
-#[allow(deprecated)] // the resize cursors keep working; their replacements are 15+ only
+/// One of `NSCursor`'s standard cursors, or `None` where AppKit has none to give. Asked for
+/// by hand because the generated methods panic on nil, and AppKit answers nil for some of
+/// them in a process with no `NSApplication` (a headless test). This runs on the event
+/// tap's thread, where a panic would end the whole input log.
+macro_rules! standard_cursor {
+    ($name:ident) => {{
+        // SAFETY: a class method of NSCursor that takes nothing and returns a cursor or nil.
+        let cursor: Option<Retained<NSCursor>> = unsafe { msg_send![NSCursor::class(), $name] };
+        cursor
+    }};
+}
+
 fn standard() -> Vec<(Key, CursorKind)> {
-    let table: [(Retained<NSCursor>, CursorKind); 10] = [
-        (NSCursor::arrowCursor(), CursorKind::Arrow),
-        (NSCursor::IBeamCursor(), CursorKind::Text),
-        (NSCursor::pointingHandCursor(), CursorKind::Hand),
-        (NSCursor::crosshairCursor(), CursorKind::Cross),
-        (NSCursor::resizeLeftRightCursor(), CursorKind::ResizeH),
-        (NSCursor::resizeLeftCursor(), CursorKind::ResizeH),
-        (NSCursor::resizeRightCursor(), CursorKind::ResizeH),
-        (NSCursor::resizeUpDownCursor(), CursorKind::ResizeV),
-        (NSCursor::openHandCursor(), CursorKind::Move),
-        (NSCursor::closedHandCursor(), CursorKind::Move),
+    let table: [(Option<Retained<NSCursor>>, CursorKind); 10] = [
+        (standard_cursor!(arrowCursor), CursorKind::Arrow),
+        (standard_cursor!(IBeamCursor), CursorKind::Text),
+        (standard_cursor!(pointingHandCursor), CursorKind::Hand),
+        (standard_cursor!(crosshairCursor), CursorKind::Cross),
+        (standard_cursor!(resizeLeftRightCursor), CursorKind::ResizeH),
+        (standard_cursor!(resizeLeftCursor), CursorKind::ResizeH),
+        (standard_cursor!(resizeRightCursor), CursorKind::ResizeH),
+        (standard_cursor!(resizeUpDownCursor), CursorKind::ResizeV),
+        (standard_cursor!(openHandCursor), CursorKind::Move),
+        (standard_cursor!(closedHandCursor), CursorKind::Move),
     ];
     let mut out: Vec<(Key, CursorKind)> = Vec::new();
     for (cursor, kind) in &table {
+        let Some(cursor) = cursor else { continue };
         let k = key(cursor);
         // The first kind listed wins a tie (the arrow before anything that shares its key).
         if !out.iter().any(|(seen, _)| *seen == k) {

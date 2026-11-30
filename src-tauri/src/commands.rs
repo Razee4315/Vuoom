@@ -700,7 +700,13 @@ pub fn next_save_path(dir: String, name: String, ext: String) -> Result<String, 
 #[tauri::command]
 pub fn open_folder(dir: String) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {dir}: {e}"))?;
-    std::process::Command::new("explorer")
+    // Finder on a Mac, File Explorer on Windows.
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "explorer"
+    };
+    std::process::Command::new(opener)
         .arg(&dir)
         .spawn()
         .map_err(|e| format!("could not open {dir}: {e}"))?;
@@ -1122,30 +1128,60 @@ pub async fn start_recording(
     Ok(())
 }
 
-/// What the OS lets Vuoom do, for the permissions card. Windows asks for nothing.
+/// What the OS lets Vuoom do, for the setup card. Windows asks for nothing.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Permissions {
     /// Screen Recording (macOS): needed for any take, and for system sound.
     pub screen: bool,
-    /// Accessibility (macOS): lets the hotkeys stop at Vuoom instead of reaching the
-    /// recorded app.
+    /// Screen Recording is switched on in System Settings, but this run started without it.
+    /// macOS only hands it to a fresh process, so Vuoom has to restart to use it.
+    pub screen_needs_restart: bool,
+    /// Accessibility (macOS): lets auto zoom see clicks and keys, and lets the hotkeys stop
+    /// at Vuoom instead of reaching the recorded app. It covers Input Monitoring too.
     pub accessibility: bool,
-    /// Input Monitoring (macOS): clicks and keys for auto zoom and the keystroke overlay
-    /// (Accessibility covers it too).
+    /// Input Monitoring (macOS): clicks and keys without Accessibility (the hotkeys then
+    /// also reach the recorded app). Not asked for; reported for diagnostics.
     pub input: bool,
 }
 
 /// Which permissions Vuoom has now.
 #[tauri::command]
-pub fn permissions() -> Permissions {
-    os_permissions()
+pub async fn permissions() -> Result<Permissions, String> {
+    tauri::async_runtime::spawn_blocking(os_permissions)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The argument that makes a second copy of Vuoom answer "may I record the screen?" with
+/// its exit code and nothing else (see [`screen_access_fresh`]).
+#[cfg(target_os = "macos")]
+pub const PROBE_SCREEN_ARG: &str = "--probe-screen-access";
+
+/// Whether Screen Recording is on in System Settings right now. A running process keeps
+/// the answer it got at launch, so a fresh copy of Vuoom is asked instead: it has the same
+/// identity to macOS, and exits before it opens anything.
+#[cfg(target_os = "macos")]
+fn screen_access_fresh() -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    Command::new(exe)
+        .arg(PROBE_SCREEN_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(target_os = "macos")]
 fn os_permissions() -> Permissions {
     let accessibility = vuoom_input::mac::accessibility_trusted(false);
+    let screen = vuoom_capture::screen_access();
     Permissions {
-        screen: vuoom_capture::screen_access(),
+        screen,
+        screen_needs_restart: !screen && screen_access_fresh(),
         accessibility,
         input: accessibility || vuoom_input::mac::input_monitoring_granted(false),
     }
@@ -1155,31 +1191,129 @@ fn os_permissions() -> Permissions {
 fn os_permissions() -> Permissions {
     Permissions {
         screen: true,
+        screen_needs_restart: false,
         accessibility: true,
         input: true,
     }
 }
 
 /// Ask for a permission (`screen`, `accessibility`, `input`, `microphone`, `camera`): the
-/// system prompt where macOS still shows one, and the matching System Settings pane.
+/// system prompt where macOS still shows one, and the matching System Settings pane. For
+/// `screen` and `accessibility` the main window is told (`permissions-changed`) the moment
+/// the switch is turned on, so the setup card updates while the user is still in Settings.
 #[tauri::command]
-pub fn request_permission(kind: String) -> Result<(), String> {
-    os_request_permission(&kind)
+pub async fn request_permission(app: AppHandle, kind: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || os_request_permission(&app, &kind))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Drop what macOS remembers about one of Vuoom's permissions, so the next request starts
+/// clean. A build that isn't signed with a Developer ID is a new app to macOS after every
+/// update: the switch in System Settings stays on but belongs to the old build, and turning
+/// it off and on again changes nothing. Only called for a permission Vuoom doesn't have, so
+/// there is nothing working to lose.
+#[cfg(target_os = "macos")]
+fn forget_stale_grant(app: &AppHandle, service: &str) {
+    let id = app.config().identifier.clone();
+    match std::process::Command::new("/usr/bin/tccutil")
+        .args(["reset", service, &id])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            tracing::info!(service, "cleared any stale permission record");
+        }
+        Ok(out) => tracing::warn!(
+            service,
+            "tccutil reset failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => tracing::warn!(service, "could not run tccutil: {e}"),
+    }
+}
+
+/// One watcher per permission at a time: a second click on "Turn on" must not stack polls.
+#[cfg(target_os = "macos")]
+static WATCHING_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static WATCHING_ACCESSIBILITY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// After a request, wait (a few minutes at most) for the user to flip the switch in System
+/// Settings, then tell the main window. With `come_back`, Vuoom also returns to the front:
+/// right for Accessibility, which works at once. Not for Screen Recording, where macOS
+/// shows its own "Quit & Reopen" dialog that must not be covered.
+#[cfg(target_os = "macos")]
+fn watch_for_grant(
+    app: &AppHandle,
+    busy: &'static std::sync::atomic::AtomicBool,
+    granted: fn() -> bool,
+    every: std::time::Duration,
+    come_back: bool,
+) {
+    use std::sync::atomic::Ordering;
+    if busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(every);
+            if granted() {
+                let _ = app.emit("permissions-changed", ());
+                if come_back {
+                    if let Some(w) = app.get_webview_window("main") {
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_focus();
+                    }
+                }
+                break;
+            }
+        }
+        busy.store(false, Ordering::SeqCst);
+    });
 }
 
 #[cfg(target_os = "macos")]
-fn os_request_permission(kind: &str) -> Result<(), String> {
+fn os_request_permission(app: &AppHandle, kind: &str) -> Result<(), String> {
+    use std::time::Duration;
     let pane = match kind {
         "screen" => {
+            // Already on (this run, or only a restart away): nothing to ask, and above all
+            // nothing to reset.
+            if vuoom_capture::screen_access() || screen_access_fresh() {
+                return Ok(());
+            }
+            forget_stale_grant(app, "ScreenCapture");
             if vuoom_capture::request_screen_access() {
                 return Ok(());
             }
+            watch_for_grant(
+                app,
+                &WATCHING_SCREEN,
+                screen_access_fresh,
+                Duration::from_millis(1000),
+                false,
+            );
             "Privacy_ScreenCapture"
         }
         "accessibility" => {
+            if vuoom_input::mac::accessibility_trusted(false) {
+                return Ok(());
+            }
+            forget_stale_grant(app, "Accessibility");
             if vuoom_input::mac::accessibility_trusted(true) {
                 return Ok(());
             }
+            watch_for_grant(
+                app,
+                &WATCHING_ACCESSIBILITY,
+                || vuoom_input::mac::accessibility_trusted(false),
+                Duration::from_millis(400),
+                true,
+            );
             "Privacy_Accessibility"
         }
         "input" => {
@@ -1201,7 +1335,7 @@ fn os_request_permission(kind: &str) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn os_request_permission(_kind: &str) -> Result<(), String> {
+fn os_request_permission(_app: &AppHandle, _kind: &str) -> Result<(), String> {
     Ok(())
 }
 

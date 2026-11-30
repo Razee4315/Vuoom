@@ -46,7 +46,7 @@ const FRIENDLY: [string, () => string][] = [
   [
     "screen-recording-permission",
     () =>
-      t("Vuoom needs the Screen Recording permission. Turn on Vuoom in System Settings > Privacy & Security > Screen & System Audio Recording, then quit and reopen Vuoom."),
+      t("Vuoom needs the Screen Recording permission. Go to Home and use Turn on in the setup card: Vuoom opens the right place in System Settings for you."),
   ],
   [
     "camera-permission",

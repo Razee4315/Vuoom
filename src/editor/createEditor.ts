@@ -4,7 +4,7 @@
 //
 // This is the logic that used to live inline in App.tsx, moved verbatim where possible;
 // DOM refs are now registered through the `refs` setters at the bottom.
-import { batch, createSignal, createEffect, onMount, onCleanup, untrack } from "solid-js";
+import { batch, createMemo, createSelector, createSignal, createEffect, onMount, onCleanup, untrack } from "solid-js";
 import { invoke, isMock, open, openUrl, ask, check, markCleanExit, relaunch, type Update } from "../bridge";
 import { locale, t } from "../i18n";
 import { pickSavePath } from "../saveDir";
@@ -151,8 +151,9 @@ export function createEditor() {
   // Increments whenever a different clip opens or closes so UI state scoped to one clip
   // (such as manual inspector tab lock) resets cleanly without reacting to edits.
   const [clipId, setClipId] = createSignal(0);
-  // Output picture dimensions reported by the engine (null until clip_state returns them).
+  // Output picture dimensions and recorded FPS reported by the engine (null until clip_state returns them).
   const [outSize, setOutSize] = createSignal<{ w: number; h: number } | null>(null);
+  const [sourceFps, setSourceFps] = createSignal<number | null>(null);
   // True once the loaded clip has edits its project file doesn't hold (annotations, zooms,
   // trim, cuts, speed, frame, click/key overlays). Shown as the dot by the project name.
   // Set wherever an edit lands; cleared on load / save.
@@ -207,6 +208,11 @@ export function createEditor() {
   const [selCut, setSelCut] = createSignal<number | null>(null);
   /** The selected caption's id (captions are edited in the inspector, not on the canvas). */
   const [selCaption, setSelCaption] = createSignal<number | null>(null);
+  const isEditingText = createSelector(editingText);
+  const isZoomSelected = createSelector(selZoom);
+  const isSpeedSelected = createSelector(selSpeed);
+  const isCutSelected = createSelector(selCut);
+  const isCaptionSelected = createSelector(selCaption);
   const [skimFactor, setSkimFactor] = createSignal(3);
   const [showClicks, setShowClicks] = createSignal(false);
   const [motionBlur, setMotionBlur] = createSignal(true);
@@ -224,10 +230,20 @@ export function createEditor() {
   const [selExtra, setSelExtra] = createSignal<Set<string>>(new Set());
   const selKey = (k: Kind, id: number) => `${k}:${id}`;
   const clearExtra = () => setSelExtra((prev) => (prev.size ? new Set<string>() : prev));
-  const isSelected = (k: Kind, id: number) => {
+  const selectedKeys = createMemo<string | Set<string> | null>(() => {
     const s = selected();
-    return (!!s && s.kind === k && s.id === id) || selExtra().has(selKey(k, id));
-  };
+    const extras = selExtra();
+    if (!s && extras.size === 0) return null;
+    if (extras.size === 0 && s) return selKey(s.kind, s.id);
+    const all = new Set(extras);
+    if (s) all.add(selKey(s.kind, s.id));
+    return all;
+  });
+  const isSelectedKey = createSelector<string | Set<string> | null, string>(
+    selectedKeys,
+    (key, source) => (source === null ? false : typeof source === "string" ? source === key : source.has(key)),
+  );
+  const isSelected = (k: Kind, id: number) => isSelectedKey(selKey(k, id));
   const selectionAll = (): Selection[] => {
     const out: Selection[] = [];
     const s = selected();
@@ -504,6 +520,7 @@ export function createEditor() {
   // Open a project folder. A failed open leaves the current clip as it was; a folder that
   // is gone (moved or deleted) can be dropped from the recents grid.
   const openProjectAt = async (dir: string) => {
+    stopPlayback();
     setStatus(t("Opening project…"), "busy");
     setBusy(t("Opening project…"));
     try {
@@ -942,66 +959,140 @@ export function createEditor() {
   // or fractional rect * DPR). Rendering settled frames at the canvas's exact physical pixels
   // eliminates Chromium's secondary bilinear CSS rescale and keeps UI text razor sharp.
   const [stagePhysWidth, setStagePhysWidth] = createSignal(0);
-  // While playing, cap width to keep 60 fps smooth on 4K displays; the moment playback stops,
-  // re-composite at exact physical pixels.
+  // Adaptive preview resolution during playback and rapid timeline scrubbing: cap pixel area
+  // cleanly across 4 quantized tiers based on recent seek latency so low-end laptops stay
+  // smooth with zero backlog and without thrashing GPU render-target dimensions, then snap
+  // back to full physical pixels as soon as playback pauses or scrubbing settles (~120 ms).
   const PLAYBACK_MAX_WIDTH = 1600;
-  const previewWidth = (): number | undefined => {
+  const SCRUB_SETTLE_MS = 120;
+  const INTERACTIVE_MIN_WIDTH = 480;
+  let seekLatencyMs = 0;
+  let interactiveScrub = false;
+  let lastScrubMs = 0;
+  let settleSeekTimer = 0;
+
+  const exactPhysWidth = (): number | undefined => {
     const phys = stagePhysWidth();
-    if (phys <= 0) {
-      const w = canvasEl?.getBoundingClientRect().width ?? 0;
-      if (w <= 0) return undefined;
-      const exact = Math.max(64, Math.round(w * (window.devicePixelRatio || 1)));
-      return playing() ? Math.min(exact, PLAYBACK_MAX_WIDTH) : exact;
-    }
-    return playing() ? Math.min(phys, PLAYBACK_MAX_WIDTH) : phys;
+    if (phys > 0) return phys;
+    const w = canvasEl?.getBoundingClientRect().width ?? 0;
+    if (w <= 0) return undefined;
+    return Math.max(64, Math.round(w * (window.devicePixelRatio || 1)));
+  };
+
+  const adaptiveInteractiveWidth = (exact: number): number => {
+    const aspect = Math.max(0.2, untrack(frameAspect) || 16 / 9);
+    const maxPixels =
+      seekLatencyMs <= 18
+        ? 1_440_000
+        : seekLatencyMs <= 30
+          ? 921_600
+          : seekLatencyMs <= 50
+            ? 576_000
+            : 368_640;
+    const areaWidth = Math.max(INTERACTIVE_MIN_WIDTH, Math.floor(Math.sqrt(maxPixels * aspect) / 64) * 64);
+    return Math.min(exact, areaWidth, PLAYBACK_MAX_WIDTH);
+  };
+
+  const previewWidth = (forceExact = false): number | undefined => {
+    const exact = exactPhysWidth();
+    if (exact === undefined) return undefined;
+    if (forceExact || (!playing() && !interactiveScrub)) return exact;
+    return adaptiveInteractiveWidth(exact);
   };
   /** The width the last frame was asked for at. */
   let sentWidth = 0;
 
   // ── seek throttling (shared by scrubbing, playback, live edits) ────────────────
   let seekBusy = false;
-  let seekPending: number | null = null;
-  const pushSeek = async (t: number) => {
+  let seekPending: { t: number; exact: boolean } | null = null;
+  const pushSeek = async (t: number, forceExact = false) => {
     if (seekBusy) {
-      seekPending = t;
+      seekPending = { t, exact: forceExact || (seekPending?.exact ?? false) };
       return;
     }
     seekBusy = true;
     try {
-      const maxWidth = previewWidth();
+      const interactive = !forceExact && (playing() || interactiveScrub);
+      const maxWidth = previewWidth(forceExact);
       sentWidth = maxWidth ?? Number.POSITIVE_INFINITY;
+      const t0 = performance.now();
       await invoke("seek", { t, maxWidth });
+      const elapsed = performance.now() - t0;
+      if (interactive && elapsed > 0) {
+        const alpha = elapsed < 1.5 ? 0.05 : 0.25;
+        seekLatencyMs = seekLatencyMs === 0 ? elapsed : seekLatencyMs * (1 - alpha) + elapsed * alpha;
+      }
     } catch {
       /* no clip yet */
     }
     seekBusy = false;
     if (seekPending !== null) {
-      const n = seekPending;
+      const next = seekPending;
       seekPending = null;
-      void pushSeek(n);
+      void pushSeek(next.t, next.exact);
     }
   };
+  const scheduleScrubSettle = (delayMs = SCRUB_SETTLE_MS) => {
+    window.clearTimeout(settleSeekTimer);
+    settleSeekTimer = window.setTimeout(() => {
+      settleSeekTimer = 0;
+      if (tlDrag) {
+        scheduleScrubSettle(SCRUB_SETTLE_MS);
+        return;
+      }
+      interactiveScrub = false;
+      if (!hasClip() || playing()) return;
+      const target = exactPhysWidth() ?? 0;
+      if (target > 0 && target !== sentWidth) {
+        void pushSeek(playhead(), true);
+      }
+    }, delayMs);
+  };
   const scrub = (t: number) => {
+    const now = performance.now();
+    const rapid = tlDrag || now - lastScrubMs < SCRUB_SETTLE_MS;
+    lastScrubMs = now;
+    if (rapid && !playing()) {
+      interactiveScrub = true;
+      scheduleScrubSettle(SCRUB_SETTLE_MS);
+    } else if (!playing()) {
+      window.clearTimeout(settleSeekTimer);
+      settleSeekTimer = 0;
+      interactiveScrub = false;
+    }
     setPlayhead(t);
-    void pushSeek(t);
+    void pushSeek(t, !rapid && !playing());
   };
   // Whenever the stage grows OR shrinks (panel resize, window resize, Fit <-> 100%, DPR swap)
   // or playback stops, render a pixel-exact settled preview frame. Debounced briefly during
   // live panel dragging so we never flood seeks, immediate when stopping playback.
   let resizeSeekTimer = 0;
-  onCleanup(() => window.clearTimeout(resizeSeekTimer));
+  let wasPlaying = false;
+  onCleanup(() => {
+    window.clearTimeout(resizeSeekTimer);
+    window.clearTimeout(settleSeekTimer);
+  });
   createEffect(() => {
     const phys = stagePhysWidth();
     const isPlaying = playing();
     const has = hasClip();
     untrack(() => {
+      const stoppedNow = wasPlaying && !isPlaying;
+      wasPlaying = isPlaying;
       window.clearTimeout(resizeSeekTimer);
       if (!has || isPlaying) return;
-      const target = phys > 0 ? phys : previewWidth() ?? 0;
+      const target = phys > 0 ? phys : exactPhysWidth() ?? 0;
       if (target > 0 && target !== sentWidth) {
-        resizeSeekTimer = window.setTimeout(() => {
-          if (hasClip() && !playing()) void pushSeek(playhead());
-        }, 45);
+        if (stoppedNow) {
+          window.clearTimeout(settleSeekTimer);
+          settleSeekTimer = 0;
+          interactiveScrub = false;
+          void pushSeek(playhead(), true);
+        } else {
+          resizeSeekTimer = window.setTimeout(() => {
+            if (hasClip() && !playing()) void pushSeek(playhead(), true);
+          }, 45);
+        }
       }
     });
   });
@@ -1068,6 +1159,7 @@ export function createEditor() {
       setCameraOverlay(cs.camera ?? null);
       captions.adopt(cs.captions, cs.caption_style);
       if (cs.out_width && cs.out_height) setOutSize({ w: cs.out_width, h: cs.out_height });
+      if (typeof cs.source_fps === "number" && cs.source_fps > 0) setSourceFps(cs.source_fps);
       // Covers trim edits and undo/redo, which re-sync clip state through here.
       setDirty(true);
     } catch {
@@ -1075,11 +1167,92 @@ export function createEditor() {
     }
   };
 
-  // ── playback transport (honors trim bounds + speed regions) ─────────────────────
+  // ── playback transport (honors trim bounds + exact cut/speed segment mapping) ──
   const tStart = () => trim()?.start ?? 0;
   const tEnd = () => trim()?.end ?? duration();
-  const factorAt = (t: number) =>
-    speed().find((r) => t >= r.start && t < r.end)?.factor ?? 1;
+
+  // Precomputed segment map over [tStart, tEnd] mirroring Rust's `vuoom_project::TimelineMap`:
+  // cuts always win (factor = Infinity, 0 output duration); earliest speed region wins overlaps.
+  interface PlaybackSeg {
+    s: number;
+    e: number;
+    factor: number;
+    outStart: number;
+    outEnd: number;
+  }
+  const playbackMap = createMemo(() => {
+    const t0 = tStart();
+    const t1 = Math.max(t0, tEnd());
+    const speeds = speed()
+      .filter((r) => r.end > r.start && r.factor > 0)
+      .map((r) => ({ start: Math.max(t0, Math.min(t1, r.start)), end: Math.max(t0, Math.min(t1, r.end)), factor: r.factor }))
+      .filter((r) => r.end > r.start)
+      .sort((a, b) => a.start - b.start);
+    const rawCuts = cuts()
+      .filter((c) => c.end > c.start)
+      .map((c) => ({ start: Math.max(t0, Math.min(t1, c.start)), end: Math.max(t0, Math.min(t1, c.end)) }))
+      .filter((c) => c.end > c.start)
+      .sort((a, b) => a.start - b.start);
+    const mergedCuts: { start: number; end: number }[] = [];
+    for (const c of rawCuts) {
+      const last = mergedCuts[mergedCuts.length - 1];
+      if (last && c.start <= last.end) last.end = Math.max(last.end, c.end);
+      else mergedCuts.push({ ...c });
+    }
+    const bounds = [t0, t1];
+    for (const r of speeds) bounds.push(r.start, r.end);
+    for (const c of mergedCuts) bounds.push(c.start, c.end);
+    bounds.sort((a, b) => a - b);
+    const uniq: number[] = [];
+    for (const b of bounds) {
+      if (uniq.length === 0 || Math.abs(b - uniq[uniq.length - 1]) > 1e-12) uniq.push(b);
+    }
+    const rawSegs: { s: number; e: number; factor: number }[] = [];
+    for (let i = 0; i + 1 < uniq.length; i++) {
+      const a = uniq[i];
+      const b = uniq[i + 1];
+      if (b - a <= 1e-12) continue;
+      const mid = 0.5 * (a + b);
+      const isCut = mergedCuts.some((c) => mid >= c.start && mid < c.end);
+      const factor = isCut ? Number.POSITIVE_INFINITY : (speeds.find((r) => mid >= r.start && mid < r.end)?.factor ?? 1);
+      const last = rawSegs[rawSegs.length - 1];
+      if (last && last.factor === factor) last.e = b;
+      else rawSegs.push({ s: a, e: b, factor });
+    }
+    let acc = 0;
+    const segs: PlaybackSeg[] = rawSegs.map((r) => {
+      const outLen = Number.isFinite(r.factor) ? (r.e - r.s) / r.factor : 0;
+      const seg = { s: r.s, e: r.e, factor: r.factor, outStart: acc, outEnd: acc + outLen };
+      acc += outLen;
+      return seg;
+    });
+    const sourceToOutput = (tSrc: number): number => {
+      const clamped = Math.max(t0, Math.min(t1, tSrc));
+      for (const seg of segs) {
+        if (clamped < seg.e) {
+          return Number.isFinite(seg.factor) ? seg.outStart + Math.max(0, clamped - seg.s) / seg.factor : seg.outStart;
+        }
+      }
+      return acc;
+    };
+    const outputToSource = (tOut: number): number => {
+      const clamped = Math.max(0, tOut);
+      for (const seg of segs) {
+        if (seg.outEnd - seg.outStart > 1e-12 && clamped <= seg.outEnd) {
+          return Math.min(seg.e, seg.s + (clamped - seg.outStart) * seg.factor);
+        }
+      }
+      return t1;
+    };
+    const factorOf = (tSrc: number): number => {
+      const clamped = Math.max(t0, Math.min(t1, tSrc));
+      for (const seg of segs) {
+        if (clamped < seg.e) return seg.factor;
+      }
+      return 1;
+    };
+    return { t0, t1, totalOut: acc, sourceToOutput, outputToSource, factorOf };
+  });
 
   // Recorded audio follows the playhead (see editor/audio.ts); any stop silences it.
   const audio = createAudio({ onEdit: () => setDirty(true) });
@@ -1097,36 +1270,71 @@ export function createEditor() {
 
   let raf = 0;
   let lastTs = 0;
+  const stopPlayback = () => {
+    if (playing()) setPlaying(false);
+    if (raf) {
+      cancelAnimationFrame(raf);
+      raf = 0;
+    }
+    lastTs = 0;
+    audio.stop();
+  };
+  const onPlaybackVisibility = () => {
+    if (document.hidden && playing()) stopPlayback();
+  };
+  document.addEventListener("visibilitychange", onPlaybackVisibility);
+  onCleanup(() => {
+    document.removeEventListener("visibilitychange", onPlaybackVisibility);
+    stopPlayback();
+  });
+  createEffect(() => {
+    if (recordStep() !== "idle") stopPlayback();
+  });
+
   const tick = (ts: number) => {
-    if (!playing()) return;
+    if (!playing() || document.hidden) {
+      if (document.hidden && playing()) stopPlayback();
+      return;
+    }
     if (lastTs) {
-      let t = playhead() + ((ts - lastTs) / 1000) * factorAt(playhead()) * prefs.previewRate();
-      // Cut sections are removed from the output, playback jumps over them.
-      const cut = cuts().find((c) => t >= c.start && t < c.end);
-      if (cut) t = cut.end;
-      if (t >= tEnd()) {
-        // GIFs loop, with Loop on, the preview does too.
-        if (looping()) {
-          t = tStart();
+      const dt = Math.min(0.1, Math.max(0, (ts - lastTs) / 1000));
+      const map = playbackMap();
+      let t: number;
+      if (map.totalOut <= 1e-9) {
+        t = map.t1;
+        stopPlayback();
+      } else {
+        const nextOut = map.sourceToOutput(playhead()) + dt * prefs.previewRate();
+        if (nextOut >= map.totalOut) {
+          if (looping()) {
+            t = map.outputToSource(nextOut % map.totalOut);
+          } else {
+            t = map.t1;
+            stopPlayback();
+          }
         } else {
-          t = tEnd();
-          setPlaying(false);
+          t = map.outputToSource(nextOut);
         }
       }
       setPlayhead(t);
       void pushSeek(t);
-      audio.sync(playing(), t, factorAt(t), prefs.previewRate());
+      audio.sync(playing(), t, map.factorOf(t), prefs.previewRate());
     }
     lastTs = ts;
     if (playing()) raf = requestAnimationFrame(tick);
   };
   const togglePlay = () => {
-    if (!hasClip()) return;
+    if (!hasClip() || document.hidden) return;
     if (playing()) {
-      setPlaying(false);
-      cancelAnimationFrame(raf);
+      stopPlayback();
     } else {
-      if (playhead() >= tEnd() - 1e-3 || playhead() < tStart()) scrub(tStart());
+      const map = playbackMap();
+      if (map.totalOut <= 1e-9) return;
+      if (playhead() >= tEnd() - 1e-3 || playhead() < tStart()) {
+        scrub(map.outputToSource(0));
+      } else if (!Number.isFinite(map.factorOf(playhead()))) {
+        scrub(map.outputToSource(map.sourceToOutput(playhead())));
+      }
       audio.prime();
       setPlaying(true);
       lastTs = 0;
@@ -1134,8 +1342,7 @@ export function createEditor() {
     }
   };
   const restart = () => {
-    setPlaying(false);
-    cancelAnimationFrame(raf);
+    stopPlayback();
     scrub(tStart());
   };
 
@@ -1324,9 +1531,20 @@ export function createEditor() {
   };
 
   // ── coordinate mapping ──────────────────────────────────────────────────────────
+  // Cache the stage rect once at pointerdown so annotation drag/resize/pen coalesced
+  // pointermoves never trigger per-event synchronous getBoundingClientRect() layouts.
+  let dragStageRect: DOMRect | null = null;
+  const captureStageRect = () => {
+    dragStageRect = stageEl?.getBoundingClientRect() ?? null;
+  };
+  const clearStageRect = () => {
+    dragStageRect = null;
+  };
   const norm = (e: PointerEvent): Vec2 => {
-    const r = stageEl!.getBoundingClientRect();
-    return { x: clamp01((e.clientX - r.left) / r.width), y: clamp01((e.clientY - r.top) / r.height) };
+    const r = dragStageRect ?? stageEl!.getBoundingClientRect();
+    const w = r.width || 1;
+    const h = r.height || 1;
+    return { x: clamp01((e.clientX - r.left) / w), y: clamp01((e.clientY - r.top) / h) };
   };
   const px = (n: Vec2) => ({ x: n.x * stage().w, y: n.y * stage().h });
 
@@ -1567,6 +1785,7 @@ export function createEditor() {
     if (!hasClip()) return;
     const presses = pressCount(e);
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
+    captureStageRect();
     const p = norm(e);
     const activeTool = tool();
 
@@ -1880,10 +2099,14 @@ export function createEditor() {
 
   const onPointerUp = async (e: PointerEvent) => {
     const d = drag();
-    if (!d) return;
+    if (!d) {
+      clearStageRect();
+      return;
+    }
     setSnapX(null);
     setSnapY(null);
     const raw = norm(e);
+    clearStageRect();
     const aspect = stage().w / stage().h;
     const p = "start" in d ? constrained(d.mode, d.start as Vec2, raw, e.shiftKey, aspect) : raw;
     if (d.mode === "create-zoom") {
@@ -2728,6 +2951,7 @@ export function createEditor() {
   const startRecord = async (mode: RecordMode = recordMode(), add = false) => {
     // One flow at a time: a double click, a held shortcut or a second menu pick is ignored.
     if (recordStep() !== "idle") return;
+    stopPlayback();
     setRecordFlow(PENDING);
     try {
       // macOS: without Screen Recording there is nothing to record. Take the user through
@@ -2844,6 +3068,7 @@ export function createEditor() {
     if (!(await leaveWindowPick())) return;
     setRecordFlow(IDLE);
     setStatus(t("Recording cancelled"));
+    if (hasClip()) queueMicrotask(() => void pushSeek(playhead(), true));
   };
 
   /** Bring up the overlay for `target`: the record overlay, or with `pick` the
@@ -2903,6 +3128,7 @@ export function createEditor() {
 
   /** Open the built-in sample clip, to try everything without recording anything first. */
   const trySample = async () => {
+    stopPlayback();
     setBusy(t("Getting the sample ready…"));
     try {
       const summary = await invoke<RecordingSummary>("load_sample");
@@ -2943,6 +3169,7 @@ export function createEditor() {
     void invoke("set_append_take", { on: false }).catch(() => undefined);
     setRecordFlow(IDLE);
     setStatus(t("Recording cancelled"));
+    if (hasClip()) queueMicrotask(() => void pushSeek(playhead(), true));
   };
   const onRecordFailed = async (message: string) => {
     void invoke("set_append_take", { on: false }).catch(() => undefined);
@@ -2957,10 +3184,11 @@ export function createEditor() {
       () => false,
     );
     if (!kept) {
-      setPlaying(false);
+      stopPlayback();
       setHasClip(false);
       setClipId((n) => n + 1);
       setOutSize(null);
+      setSourceFps(null);
       setProjectDir(null);
       setProjectName(t("Untitled"));
       setDirtyRaw(false);
@@ -2987,6 +3215,7 @@ export function createEditor() {
   };
 
   const loadFinishedClip = async (summary: RecordingSummary) => {
+    stopPlayback();
     // A new clip's tracks load fresh (refreshClip below adopts and decodes them).
     audio.unload();
     // A take, a recovered session and an opened project all start without a save folder;
@@ -2997,6 +3226,7 @@ export function createEditor() {
     setHasClip(true);
     setClipId((n) => n + 1);
     setOutSize(null);
+    setSourceFps(null);
     setDuration(summary.duration);
     setSelected(null);
     setSelZoom(null);
@@ -3144,12 +3374,14 @@ export function createEditor() {
   const onFocusDown = (e: PointerEvent) => {
     e.stopPropagation();
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
+    captureStageRect();
     setFocusDrag(norm(e));
   };
   const onFocusMove = (e: PointerEvent) => {
     if (focusDrag()) setFocusDrag(norm(e));
   };
   const onFocusUp = async () => {
+    clearStageRect();
     const f = focusDrag();
     if (!f) return;
     setFocusDrag(null);
@@ -4252,6 +4484,14 @@ export function createEditor() {
   };
   // Apply a new scale while keeping `tAnchor` (seconds) pinned under viewport pixel `keepX`.
   // Any target at or below fit snaps back to fit mode (null) so fit renders byte-identical.
+  let scaleScrollRaf = 0;
+  let wheelZoomRaf = 0;
+  let wheelZoomDelta = 0;
+  let wheelZoomClientX = 0;
+  onCleanup(() => {
+    if (scaleScrollRaf) cancelAnimationFrame(scaleScrollRaf);
+    if (wheelZoomRaf) cancelAnimationFrame(wheelZoomRaf);
+  });
   const applyScaleAnchored = (next: number, tAnchor: number, keepX: number) => {
     if (next <= fitPps() + 0.001 || duration() <= 0) {
       setTlScale(null);
@@ -4260,11 +4500,15 @@ export function createEditor() {
     const n = Math.min(TL_MAX_PPS, next);
     setTlScale(n);
     // Width updates reactively; set scrollLeft after the DOM reflows.
-    requestAnimationFrame(() => {
+    if (scaleScrollRaf) cancelAnimationFrame(scaleScrollRaf);
+    scaleScrollRaf = requestAnimationFrame(() => {
+      scaleScrollRaf = 0;
       if (!tlScrollEl) return;
       const w = duration() * n;
       const max = Math.max(0, w - tlScrollEl.clientWidth);
-      tlScrollEl.scrollLeft = Math.max(0, Math.min(tAnchor * n - keepX, max));
+      const nextScroll = Math.max(0, Math.min(tAnchor * n - keepX, max));
+      tlScrollEl.scrollLeft = nextScroll;
+      setTlScrollLeft(nextScroll);
     });
   };
   // +/− buttons: zoom around the centre of the current view.
@@ -4276,16 +4520,29 @@ export function createEditor() {
     const centerX = (tlScrollEl?.scrollLeft ?? 0) + w / 2;
     applyScaleAnchored(cur * (dir > 0 ? 1.6 : 1 / 1.6), centerX / cur, w / 2);
   };
-  // Ctrl+wheel zooms around the cursor; plain wheel scrolls horizontally when zoomed. On a
-  // Mac, Command+wheel and a trackpad pinch (which arrives as Ctrl+wheel) zoom too.
+  // Ctrl+wheel zooms around the cursor (rAF-coalesced so trackpad pinch/high-Hz wheels
+  // never trigger multiple layout reads or redraws per frame); plain wheel scrolls
+  // horizontally when zoomed. On a Mac, Command+wheel and trackpad pinch zoom too.
   const onTlWheel = (e: WheelEvent) => {
     if (!hasClip() || duration() <= 0) return;
     if (mod(e) || e.ctrlKey) {
       e.preventDefault();
-      const cur = tlScale() ?? fitPps();
-      if (cur <= 0) return;
-      const keepX = e.clientX - (tlScrollEl ?? tlEl)!.getBoundingClientRect().left;
-      applyScaleAnchored(cur * Math.exp(-e.deltaY * 0.0015), timeFromClientX(e.clientX), keepX);
+      wheelZoomDelta += e.deltaY;
+      wheelZoomClientX = e.clientX;
+      if (wheelZoomRaf) return;
+      wheelZoomRaf = requestAnimationFrame(() => {
+        wheelZoomRaf = 0;
+        const dy = wheelZoomDelta;
+        const cx = wheelZoomClientX;
+        wheelZoomDelta = 0;
+        if (!hasClip() || duration() <= 0) return;
+        const cur = tlScale() ?? fitPps();
+        if (cur <= 0) return;
+        const box = (tlScrollEl ?? tlEl)?.getBoundingClientRect();
+        if (!box) return;
+        const keepX = cx - box.left;
+        applyScaleAnchored(cur * Math.exp(-dy * 0.0015), timeFromClientX(cx), keepX);
+      });
     } else if (tlScale() != null && tlScrollEl) {
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       if (delta !== 0) {
@@ -4648,6 +4905,7 @@ export function createEditor() {
       t("Discard & recover"),
     );
     if (!ok) return;
+    stopPlayback();
     setStatus(t("Recovering your last session…"), "busy");
     try {
       const summary = await invoke<RecordingSummary>("recover_session");
@@ -4734,10 +4992,12 @@ export function createEditor() {
     }
     tlDownInZoomLane = false;
     tlDrag = false;
+    if (interactiveScrub) scheduleScrubSettle(SCRUB_SETTLE_MS);
   };
   const onTlCancel = () => {
     tlDrag = false;
     tlDownInZoomLane = false;
+    if (interactiveScrub) scheduleScrubSettle(SCRUB_SETTLE_MS);
     endSnapGesture();
     setSnapLine(null);
     setHoverT(null);
@@ -4804,6 +5064,7 @@ export function createEditor() {
     stage: (el: HTMLDivElement) => {
       stageEl = el;
       const syncStage = (entries?: ResizeObserverEntry[]) => {
+        clearStageRect();
         const rect = el.getBoundingClientRect();
         const w = rect.width || el.clientWidth || 1;
         const h = rect.height || el.clientHeight || 1;
@@ -4878,12 +5139,20 @@ export function createEditor() {
     projectName,
     setProjectName,
     editingText,
+    isEditingText,
+    isZoomSelected,
+    isSpeedSelected,
+    isCutSelected,
+    isCaptionSelected,
+    clearStageRect,
     theme,
     resolvedTheme,
     setTheme,
     hasClip,
     clipId,
     outSize,
+    sourceFps,
+    tlScrollLeft,
     dirty,
     markExported,
     duration,

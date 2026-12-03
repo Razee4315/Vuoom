@@ -134,7 +134,11 @@ export default function RecordOverlay(props: {
   const audioDevices = createAudioDevices();
   const beforeTake = () => phase() === "select" || phase() === "preparing" || phase() === "countdown";
   useMicCheck(() => beforeTake() && prefs.recordMic());
-  const levels = createLevels(() => (beforeTake() && prefs.recordMic()) || phase() === "recording");
+  const levels = createLevels(
+    () =>
+      (beforeTake() && prefs.recordMic()) ||
+      (phase() === "recording" && (prefs.recordMic() || prefs.recordSystem())),
+  );
   // Webcam: opened while framing so its bubble previews where it will sit in the take; the
   // same camera then records without reopening.
   const cameras = createCameras();
@@ -628,8 +632,24 @@ export default function RecordOverlay(props: {
   const [vp, setVp] = createSignal({ w: window.innerWidth, h: window.innerHeight });
   const [liveStatus, setLiveStatus] = createSignal("");
   let selRootEl: HTMLDivElement | undefined;
-  let tagEl: HTMLDivElement | undefined;
+  let tagRo: ResizeObserver | undefined;
   const [tagSize, setTagSize] = createSignal({ w: 120, h: 26 });
+  const attachTag = (el: HTMLDivElement) => {
+    tagRo?.disconnect();
+    tagRo = new ResizeObserver((entries) => {
+      const box = entries[0]?.borderBoxSize?.[0];
+      const w = box ? box.inlineSize : entries[0]?.contentRect.width ?? 0;
+      const h = box ? box.blockSize : entries[0]?.contentRect.height ?? 0;
+      if (w > 0 && h > 0) {
+        setTagSize((prev) => (Math.abs(prev.w - w) > 0.5 || Math.abs(prev.h - h) > 0.5 ? { w, h } : prev));
+      }
+    });
+    tagRo.observe(el);
+  };
+  onCleanup(() => {
+    tagRo?.disconnect();
+    tagRo = undefined;
+  });
 
   createEffect(() => {
     const ph = phase();
@@ -641,15 +661,6 @@ export default function RecordOverlay(props: {
     } else {
       setLiveStatus("");
     }
-  });
-
-  createEffect(() => {
-    void sel();
-    queueMicrotask(() => {
-      if (!tagEl) return;
-      const r = tagEl.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) setTagSize({ w: r.width, h: r.height });
-    });
   });
 
   const clampedTag = (r: Rect) => {
@@ -1285,7 +1296,7 @@ export default function RecordOverlay(props: {
                   class="sel-rect"
                   style={{ left: `${r().x}px`, top: `${r().y}px`, width: `${r().w}px`, height: `${r().h}px` }}
                 />
-                <div ref={tagEl} class="sel-dimtag" style={{ left: `${tp().x}px`, top: `${tp().y}px` }}>
+                <div ref={attachTag} class="sel-dimtag" style={{ left: `${tp().x}px`, top: `${tp().y}px` }}>
                   {dims()}
                 </div>
                 <For each={HANDLES}>

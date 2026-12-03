@@ -7,6 +7,8 @@ import type { AudioTrack, SpeedRegion, Trim } from "../types";
 
 /** Widest backing canvas; deeper timeline zoom stretches it (browsers cap canvas size). */
 const MAX_W = 8192;
+/** Extra horizontal CSS px rendered beyond the scroll viewport to keep scrolling seamless. */
+const OVERSCAN_PX = 160;
 
 export default function Waveform(props: {
   data: TrackData | undefined;
@@ -17,26 +19,42 @@ export default function Waveform(props: {
   speed: SpeedRegion[];
   /** Any value that changes with the theme, so colors are re-read. */
   theme: unknown;
+  /** Timeline horizontal scroll offset (CSS px) for visible-slice rendering when zoomed. */
+  scrollLeft?: number;
+  /** Timeline viewport width (CSS px) for visible-slice rendering when zoomed. */
+  viewportWidth?: number;
 }) {
   let canvas!: HTMLCanvasElement;
   let widthPx = 0;
+  let heightPx = 0;
+  let raf = 0;
+  let cachedColors: { live: string; faint: string } | null = null;
+
+  const resolveColors = () => {
+    if (!cachedColors) {
+      const css = getComputedStyle(canvas);
+      cachedColors = {
+        live: css.getPropertyValue("--t-audio").trim() || "currentColor",
+        faint: css.getPropertyValue("--line-strong").trim() || "currentColor",
+      };
+    }
+    return cachedColors;
+  };
 
   const draw = () => {
     const d = props.data;
     const ctx = canvas.getContext("2d");
-    if (!ctx || widthPx <= 0) return;
+    if (!ctx || widthPx <= 0 || heightPx <= 0) return;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.max(1, Math.min(MAX_W, Math.round(widthPx * dpr)));
-    const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    const h = Math.max(1, Math.round(heightPx * dpr));
     if (canvas.width !== w) canvas.width = w;
     if (canvas.height !== h) canvas.height = h;
     ctx.clearRect(0, 0, w, h);
     const dur = props.duration;
     if (dur <= 0) return;
 
-    const css = getComputedStyle(canvas);
-    const live = css.getPropertyValue("--t-audio").trim() || "#2fbfa8";
-    const faint = css.getPropertyValue("--line-strong").trim() || "#444";
+    const { live, faint } = resolveColors();
 
     if (!d) {
       // Static calm baseline while audio peaks are still decoding (zero shimmer).
@@ -62,11 +80,22 @@ export default function Waveform(props: {
     const mid = h / 2;
     const bar = Math.max(2, Math.round(2 * dpr));
     const step = bar + Math.max(1, Math.round(dpr));
+    // When zoomed wider than the timeline viewport, only draw the visible horizontal slice
+    // (snapped to `step` boundaries so bars never shimmer horizontally while scrolling).
+    let xStart = 0;
+    let xEnd = w;
+    const viewW = props.viewportWidth ?? 0;
+    if (viewW > 0 && widthPx > viewW + 1) {
+      const scroll = Math.max(0, props.scrollLeft ?? 0);
+      const scaleX = w / widthPx;
+      xStart = Math.max(0, Math.floor(((scroll - OVERSCAN_PX) * scaleX) / step) * step);
+      xEnd = Math.min(w, Math.ceil(((scroll + viewW + OVERSCAN_PX) * scaleX) / step) * step);
+    }
     // Unmuted bars show the volume setting; muted ones keep their shape so the lane
     // still reads as speech.
     const scale = muted ? 1 : Math.min(gain, 2.5);
     let lastLive: boolean | null = null;
-    for (let x = 0; x < w; x += step) {
+    for (let x = xStart; x < xEnd; x += step) {
       const ta = (x / w) * dur;
       const tb = ((x + step) / w) * dur;
       const a = Math.floor((ta - props.track.offset) * PEAK_RATE);
@@ -86,19 +115,59 @@ export default function Waveform(props: {
     }
   };
 
-  onMount(() => {
-    const ro = new ResizeObserver(() => {
-      widthPx = canvas.clientWidth;
+  const scheduleDraw = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
       draw();
     });
+  };
+
+  onMount(() => {
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      widthPx = rect ? rect.width : canvas.clientWidth;
+      heightPx = rect ? rect.height : canvas.clientHeight;
+      scheduleDraw();
+    });
     ro.observe(canvas);
-    onCleanup(() => ro.disconnect());
+    const mo = new MutationObserver(() => {
+      cachedColors = null;
+      scheduleDraw();
+    });
+    mo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "class", "style"],
+    });
+    onCleanup(() => {
+      ro.disconnect();
+      mo.disconnect();
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    });
+  });
+
+  createEffect(() => {
+    void props.theme;
+    cachedColors = null;
+    scheduleDraw();
   });
 
   createEffect(() => {
     // Track every input the drawing depends on.
-    void [props.data, props.track, props.duration, props.trim, props.cuts, props.speed, props.theme];
-    draw();
+    void [
+      props.data,
+      props.track,
+      props.duration,
+      props.trim,
+      props.cuts,
+      props.speed,
+      props.scrollLeft,
+      props.viewportWidth,
+    ];
+    scheduleDraw();
   });
 
   return <canvas class="tl-wave" ref={canvas} />;

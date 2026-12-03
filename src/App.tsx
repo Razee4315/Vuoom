@@ -1,28 +1,18 @@
 // Vuoom's root: creates the editor store, lays out the workspace, and mounts the dialogs.
 // All state and behavior lives in editor/createEditor.ts; every piece of UI lives in
 // components/ and reads the store through EditorContext.
-import { createEffect, Match, onCleanup, onMount, Show, Switch } from "solid-js";
-import CommandPalette from "./components/CommandPalette";
+import { createEffect, lazy, Match, onCleanup, onMount, Show, Suspense, Switch } from "solid-js";
 import Home from "./components/Home";
-import Inspector from "./components/Inspector";
-import Settings from "./components/Settings";
-import SourcePicker from "./components/SourcePicker";
-import Stage from "./components/Stage";
 import StatusBar from "./components/StatusBar";
-import Timeline from "./components/Timeline";
 import Titlebar from "./components/Titlebar";
-import ToolRail from "./components/ToolRail";
 import Welcome from "./components/Welcome";
-import WindowPicker from "./components/WindowPicker";
 import { lockAppInert } from "./dialog";
 import { EditorContext } from "./editor/context";
 import { createEditor } from "./editor/createEditor";
-import { ExportDialog } from "./ExportDialog";
 import { gpuFailedMsg } from "./format";
 import { t } from "./i18n";
 import { Icon } from "./icons";
 import { layout, prefs, resetLayout } from "./prefs";
-import RecordOverlay from "./RecordOverlay";
 import { ContextMenuHost, IconButton, ToastHost, TooltipLayer } from "./ui";
 import "./styles/tokens.css";
 import "./styles/base.css";
@@ -35,20 +25,35 @@ import "./styles/dialogs.css";
 import "./styles/motion.css";
 import { mod } from "./platform";
 
+// Heavy non-home views and modal dialogs stay split out of the initial Home bundle so
+// cold-start JS parse and splash-to-usable stay lean.
+const CommandPalette = lazy(() => import("./components/CommandPalette"));
+const Inspector = lazy(() => import("./components/Inspector"));
+const Settings = lazy(() => import("./components/Settings"));
+const SourcePicker = lazy(() => import("./components/SourcePicker"));
+const Stage = lazy(() => import("./components/Stage"));
+const Timeline = lazy(() => import("./components/Timeline"));
+const ToolRail = lazy(() => import("./components/ToolRail"));
+const WindowPicker = lazy(() => import("./components/WindowPicker"));
+const ExportDialog = lazy(() => import("./ExportDialog"));
+const RecordOverlay = lazy(() => import("./RecordOverlay"));
+
 function Workspace() {
   return (
-    <div class="workspace">
-      <Show when={layout.railOpen()}>
-        <ToolRail />
-      </Show>
-      <div class="center">
-        <Stage />
-        <Timeline />
+    <Suspense>
+      <div class="workspace">
+        <Show when={layout.railOpen()}>
+          <ToolRail />
+        </Show>
+        <div class="center">
+          <Stage />
+          <Timeline />
+        </div>
+        <Show when={layout.inspectorOpen()}>
+          <Inspector />
+        </Show>
       </div>
-      <Show when={layout.inspectorOpen()}>
-        <Inspector />
-      </Show>
-    </div>
+    </Suspense>
   );
 }
 
@@ -120,51 +125,57 @@ export default function App() {
       </div>
 
       <Show when={ed.showExport()}>
-        <ExportDialog
-          name={ed.projectName()}
-          duration={ed.duration()}
-          aspect={ed.frameAspect()}
-          trim={ed.trim()}
-          speed={ed.speed()}
-          cuts={ed.cuts()}
-          hasAudio={ed.audio.tracks().some((t) => !t.muted)}
-          hasCaptions={ed.captions.list().length > 0}
-          onClose={() => ed.setShowExport(false)}
-          onStatus={ed.setStatus}
-          onExported={ed.markExported}
-        />
+        <Suspense>
+          <ExportDialog
+            name={ed.projectName()}
+            duration={ed.duration()}
+            aspect={ed.frameAspect()}
+            outSize={ed.outSize()}
+            sourceFps={ed.sourceFps()}
+            trim={ed.trim()}
+            speed={ed.speed()}
+            cuts={ed.cuts()}
+            hasAudio={ed.audio.tracks().some((t) => !t.muted)}
+            hasCaptions={ed.captions.list().length > 0}
+            onClose={() => ed.setShowExport(false)}
+            onStatus={ed.setStatus}
+            onExported={ed.markExported}
+          />
+        </Suspense>
       </Show>
 
       {/* The record flow's overlays (editor/recordFlow.ts). Not keyed: the backdrop
           landing updates the mounted overlay instead of remounting it. */}
-      <Switch>
-        <Match when={pointingStep()}>
-          {(flow) => (
-            <WindowPicker
-              backdrop={flow().backdrop}
-              windows={flow().pick.windows}
-              origin={flow().pick.origin}
-              onPick={(w) => void ed.pickWindow(w)}
-              onList={() => void ed.listWindowsInstead()}
-              onCancel={() => void ed.cancelWindowPick()}
-            />
-          )}
-        </Match>
-        <Match when={framingStep()}>
-          {(flow) => (
-            <RecordOverlay
-              backdrop={flow().backdrop}
-              zoom={ed.zoomAmount()}
-              target={flow().target}
-              initialMode={ed.recordMode() === "full" ? "full" : "region"}
-              onZoomChange={ed.setZoomAmount}
-              onFinished={(s) => void ed.onRecordFinished(s)}
-              onCancel={ed.onRecordCancel}
-              onFailed={ed.onRecordFailed}
-            />
-          )}
-        </Match>
-      </Switch>
+      <Suspense>
+        <Switch>
+          <Match when={pointingStep()}>
+            {(flow) => (
+              <WindowPicker
+                backdrop={flow().backdrop}
+                windows={flow().pick.windows}
+                origin={flow().pick.origin}
+                onPick={(w) => void ed.pickWindow(w)}
+                onList={() => void ed.listWindowsInstead()}
+                onCancel={() => void ed.cancelWindowPick()}
+              />
+            )}
+          </Match>
+          <Match when={framingStep()}>
+            {(flow) => (
+              <RecordOverlay
+                backdrop={flow().backdrop}
+                zoom={ed.zoomAmount()}
+                target={flow().target}
+                initialMode={ed.recordMode() === "full" ? "full" : "region"}
+                onZoomChange={ed.setZoomAmount}
+                onFinished={(s) => void ed.onRecordFinished(s)}
+                onCancel={ed.onRecordCancel}
+                onFailed={ed.onRecordFailed}
+              />
+            )}
+          </Match>
+        </Switch>
+      </Suspense>
 
       <Show when={ed.busy()}>
         {(message) => (
@@ -178,13 +189,19 @@ export default function App() {
       </Show>
 
       <Show when={ed.showSource()}>
-        <SourcePicker />
+        <Suspense>
+          <SourcePicker />
+        </Suspense>
       </Show>
       <Show when={ed.settingsTab() !== null}>
-        <Settings />
+        <Suspense>
+          <Settings />
+        </Suspense>
       </Show>
       <Show when={ed.showPalette()}>
-        <CommandPalette />
+        <Suspense>
+          <CommandPalette />
+        </Suspense>
       </Show>
       <Welcome />
       <ContextMenuHost />

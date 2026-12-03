@@ -149,6 +149,7 @@ export default function Stage() {
         onLostPointerCapture={() => {
           // A canceled gesture (pointercancel / capture lost) aborts cleanly:
           // create drafts are discarded, move/resize overrides are dropped.
+          ed.clearStageRect();
           if (ed.drag()?.mode.startsWith("create-")) ed.setDrag(null);
           ed.setSnapX(null);
           ed.setSnapY(null);
@@ -325,7 +326,7 @@ export default function Stage() {
           {(tx) => {
             const sel = () => ed.isSelected("text", tx.id);
             return (
-              <Show when={ed.inView(tx.range, sel()) && ed.editingText() !== tx.id}>
+              <Show when={ed.inView(tx.range, sel()) && !ed.isEditingText(tx.id)}>
                 {(() => {
                   const g = () => ed.liveGeom("text", tx.id);
                   const p = () => ed.px({ x: g()[0], y: g()[1] });

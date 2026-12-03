@@ -450,7 +450,7 @@ export default function Timeline() {
                       return (
                         <div
                           class="tl-seg tl-zoom"
-                          classList={{ selected: ed.selZoom() === i(), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
+                          classList={{ selected: ed.isZoomSelected(i()), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
                           <span class="tl-handle l" onPointerDown={ed.onZoomDown(i(), z, "l")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={() => void ed.onZoomUp()} onLostPointerCapture={() => void ed.onZoomUp()} />
@@ -458,7 +458,7 @@ export default function Timeline() {
                             type="button"
                             class="tl-seg-body"
                             aria-label={t("Zoom {amount} times, {start} to {end} seconds", { amount: z.amount.toFixed(1), start: z.start.toFixed(1), end: z.end.toFixed(1) })}
-                            aria-pressed={ed.selZoom() === i()}
+                            aria-pressed={ed.isZoomSelected(i())}
                             data-tip={gone() ? t("Hidden by a cut, never exported") : undefined}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
@@ -549,7 +549,7 @@ export default function Timeline() {
                       return (
                         <div
                           class="tl-seg tl-speed"
-                          classList={{ selected: ed.selSpeed() === i(), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
+                          classList={{ selected: ed.isSpeedSelected(i()), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
                           <span class="tl-handle l" onPointerDown={ed.onSpeedDown(i(), r, "l")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={() => void ed.onSpeedUp()} onLostPointerCapture={() => void ed.onSpeedUp()} />
@@ -557,7 +557,7 @@ export default function Timeline() {
                             type="button"
                             class="tl-seg-body"
                             aria-label={t("Plays at {factor} times, {start} to {end} seconds", { factor: r.factor, start: g().start.toFixed(1), end: g().end.toFixed(1) })}
-                            aria-pressed={ed.selSpeed() === i()}
+                            aria-pressed={ed.isSpeedSelected(i())}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
@@ -586,7 +586,7 @@ export default function Timeline() {
                       return (
                         <div
                           class="tl-seg tl-cut"
-                          classList={{ selected: ed.selCut() === i(), narrow: isNarrow(g().start, g().end) }}
+                          classList={{ selected: ed.isCutSelected(i()), narrow: isNarrow(g().start, g().end) }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
                           <span class="tl-handle l" onPointerDown={ed.onCutDown(i(), c, "l")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={() => void ed.onCutUp()} onLostPointerCapture={() => void ed.onCutUp()} />
@@ -594,7 +594,7 @@ export default function Timeline() {
                             type="button"
                             class="tl-seg-body"
                             aria-label={t("Removed section, {start} to {end} seconds", { start: g().start.toFixed(1), end: g().end.toFixed(1) })}
-                            aria-pressed={ed.selCut() === i()}
+                            aria-pressed={ed.isCutSelected(i())}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
@@ -631,7 +631,7 @@ export default function Timeline() {
                           <div
                             class="tl-seg tl-caption"
                             classList={{
-                              selected: ed.selCaption() === c.id,
+                              selected: ed.isCaptionSelected(c.id),
                               swallowed: gone(),
                               empty: !c.text.trim(),
                               narrow: isNarrow(g().start, g().end),
@@ -643,7 +643,7 @@ export default function Timeline() {
                               type="button"
                               class="tl-seg-body"
                               aria-label={t("Caption: {text}", { text: c.text || t("empty") })}
-                              aria-pressed={ed.selCaption() === c.id}
+                              aria-pressed={ed.isCaptionSelected(c.id)}
                               data-tip={gone() ? t("Hidden by a cut, never exported") : c.text || t("Empty caption")}
                               onKeyDown={(e) => {
                                 if (e.key === "Enter" || e.key === " ") {
@@ -680,7 +680,9 @@ export default function Timeline() {
                         trim={ed.trim()}
                         cuts={ed.cuts()}
                         speed={ed.speed()}
-                        theme={ed.theme()}
+                        theme={ed.resolvedTheme()}
+                        scrollLeft={ed.tlScrollLeft()}
+                        viewportWidth={ed.tlWidth()}
                       />
                     </div>
                   )}

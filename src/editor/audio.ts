@@ -10,7 +10,7 @@
 // Voice clean-up (noise removal, even volume) changes the audio itself: the engine
 // processes the track on demand, so toggling it (or undoing a toggle) re-fetches that
 // track while the old one keeps playing.
-import { createSignal } from "solid-js";
+import { createSignal, onCleanup } from "solid-js";
 import { invoke } from "../bridge";
 import { t } from "../i18n";
 import type { AudioKind, AudioTrack } from "../types";
@@ -90,6 +90,21 @@ export function createAudio(opts: { onEdit: () => void }) {
     for (const v of voices.values()) stopVoice(v);
   };
 
+  const onVisibility = () => {
+    if (document.hidden) stop();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+  onCleanup(() => {
+    gen++;
+    refetches.clear();
+    stop();
+    document.removeEventListener("visibilitychange", onVisibility);
+    if (ctx) {
+      void ctx.close().catch(() => undefined);
+      ctx = null;
+    }
+  });
+
   /** Fetch and decode a track as it plays now; `null` if it can't be read. */
   const fetchTrack = async (c: AudioContext, kind: AudioKind): Promise<TrackData | null> => {
     try {
@@ -104,6 +119,7 @@ export function createAudio(opts: { onEdit: () => void }) {
   /** Load a freshly opened clip's tracks (decoding each WAV once). */
   const load = async (list: AudioTrack[]) => {
     const g = ++gen;
+    refetches.clear();
     stop();
     setTracks(list);
     setData({});
@@ -139,6 +155,7 @@ export function createAudio(opts: { onEdit: () => void }) {
 
   const unload = () => {
     gen++;
+    refetches.clear();
     stop();
     setTracks([]);
     setData({});
@@ -167,7 +184,7 @@ export function createAudio(opts: { onEdit: () => void }) {
    * the clip's speed factor there and `rate` the preview rate.
    */
   const sync = (playing: boolean, t: number, speed: number, rate: number) => {
-    if (!playing || Math.abs(speed - 1) > 1e-6 || tracks().length === 0) {
+    if (!playing || document.hidden || Math.abs(speed - 1) > 1e-6 || tracks().length === 0) {
       stop();
       return;
     }

@@ -38,6 +38,10 @@ export function ExportDialog(props: {
   duration: number;
   /** Real width / height of the clip, so MP4 size math is honest for every ratio. */
   aspect: number;
+  /** Already-loaded full output dimensions from clip_state, avoiding a redundant fetch on open. */
+  outSize?: { w: number; h: number } | null;
+  /** Already-loaded source FPS from clip_state, avoiding a redundant fetch on open. */
+  sourceFps?: number | null;
   trim: Trim | null;
   speed: SpeedRegion[];
   cuts: Trim[];
@@ -98,17 +102,30 @@ export function ExportDialog(props: {
   const [srtSaved, setSrtSaved] = createSignal("");
   const audioOn = () => props.hasAudio && withAudio();
 
-  // The take's full picture width and the frame rate it was recorded at, from the engine:
-  // the most an export can hold. Until they arrive (and on engines that don't say), a
-  // 1080p take at 30 fps is assumed.
-  const [full, setFull] = createSignal({ width: 1920, height: 1080, fps: 30 });
-  void invoke<ClipState>("clip_state")
-    .then((cs) => {
-      if (cs.out_width && cs.out_width > 0) {
-        setFull({ width: cs.out_width, height: cs.out_height ?? 0, fps: cs.source_fps ?? 30 });
-      }
-    })
-    .catch(() => undefined);
+  // The take's full picture width and the frame rate it was recorded at: prefer already-loaded
+  // metadata passed from the editor store so opening ExportDialog never re-fetches full clip_state.
+  // Fall back to clip_state only if a caller omitted them.
+  const hasInitialMeta = !!(
+    props.outSize &&
+    props.outSize.w > 0 &&
+    props.outSize.h > 0 &&
+    typeof props.sourceFps === "number" &&
+    props.sourceFps > 0
+  );
+  const [full, setFull] = createSignal(
+    hasInitialMeta
+      ? { width: props.outSize!.w, height: props.outSize!.h, fps: props.sourceFps! }
+      : { width: 1920, height: 1080, fps: 30 },
+  );
+  if (!hasInitialMeta) {
+    void invoke<ClipState>("clip_state")
+      .then((cs) => {
+        if (cs.out_width && cs.out_width > 0) {
+          setFull({ width: cs.out_width, height: cs.out_height ?? 0, fps: cs.source_fps ?? 30 });
+        }
+      })
+      .catch(() => undefined);
+  }
   /** The widest this format exports the take: its own width, up to the format's limit. */
   const widest = () => {
     const { width: w, height: h } = full();
@@ -140,10 +157,22 @@ export function ExportDialog(props: {
   };
 
   // Live size estimate: GIF and WebP sample-and-extrapolate (debounced + latest-wins
-  // serialized via createSyncSlot); MP4 is closed-form. A failed probe shows "Estimate
-  // unavailable" instead of a fake 0 B.
+  // serialized via createSyncSlot); MP4 is closed-form. Any newer change, format swap,
+  // dialog close, or export start aborts in-flight estimation in Rust via its generation token.
   let estimateTimer: number | undefined;
   let estimateGen = 0;
+  let estimateInFlight = false;
+  const abortBackendEstimate = () => {
+    if (!estimateInFlight || untrack(phase) === "exporting") return;
+    estimateInFlight = false;
+    void invoke("cancel_export").catch(() => undefined);
+  };
+  const cancelEstimate = () => {
+    estimateGen++;
+    clearTimeout(estimateTimer);
+    estimateTimer = undefined;
+    abortBackendEstimate();
+  };
   const estimateSlot = createSyncSlot<{
     gen: number;
     cmd: "estimate_gif" | "estimate_webp";
@@ -159,6 +188,8 @@ export function ExportDialog(props: {
     setEstimate(null);
     clearTimeout(estimateTimer);
     const gen = ++estimateGen;
+    // Immediately abort any superseded Rust estimation work while sliders move or format changes.
+    abortBackendEstimate();
     if (f === "mp4") {
       setEstimate(mp4Estimate());
       return;
@@ -168,16 +199,19 @@ export function ExportDialog(props: {
       const args = f === "webp" ? { fps: r, width: w, quality: q, lossless } : { fps: r, width: w, quality: q, dither };
       estimateSlot.push({ gen, cmd, args }, async (req, superseded) => {
         if (superseded() || req.gen !== estimateGen) return;
+        estimateInFlight = true;
         try {
           const b = await invoke<number>(req.cmd, req.args);
           if (req.gen === estimateGen) setEstimate(Math.max(1, Math.round(b)));
-        } catch {
-          if (req.gen === estimateGen) setEstimate(-1);
+        } catch (e) {
+          if (req.gen === estimateGen && !String(e).includes("estimate cancelled")) setEstimate(-1);
+        } finally {
+          if (req.gen === estimateGen) estimateInFlight = false;
         }
       });
     }, 350);
   });
-  onCleanup(() => clearTimeout(estimateTimer));
+  onCleanup(cancelEstimate);
 
   // Presets are FORMAT-AWARE: the same named preset means different fps/widths for GIF,
   // WebP and MP4, so the sliders never contradict the selected preset chip.
@@ -267,6 +301,7 @@ export function ExportDialog(props: {
     if (fitAbort) {
       fitAbort.abort();
       fitAbort = null;
+      if (untrack(phase) !== "exporting") void invoke("cancel_export").catch(() => undefined);
     }
     setFitting(false);
   };
@@ -338,6 +373,7 @@ export function ExportDialog(props: {
     // phase already moved on to "starting".
     if (phase() !== "configure" && phase() !== "error") return;
     cancelFit();
+    cancelEstimate();
     const f = format();
     const label = formatLabel(f);
     const safe =
@@ -832,3 +868,5 @@ export function ExportDialog(props: {
     </div>
   );
 }
+
+export default ExportDialog;

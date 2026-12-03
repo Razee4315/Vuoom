@@ -108,14 +108,17 @@ export function audioMenuItems(devices: AudioDevices): MenuItem[] {
 }
 
 /**
- * Live input levels (0..1) polled from the engine while `active()` is true, with a meter-
- * style fall so peaks stay readable.
+ * Live input levels (0..1) polled from the engine while `active()` is true and at least one
+ * audio source (microphone or system sound) is enabled, pausing completely when hidden and
+ * scheduling the next non-overlapping poll only after each IPC completes.
  */
 export function createLevels(active: () => boolean) {
   const [mic, setMic] = createSignal(0);
   const [system, setSystem] = createSignal(0);
   let timer: number | undefined;
   let runId = 0;
+
+  const wantsPoll = () => active() && (prefs.recordMic() || prefs.recordSystem());
 
   const clear = () => {
     if (timer !== undefined) window.clearTimeout(timer);
@@ -124,16 +127,16 @@ export function createLevels(active: () => boolean) {
 
   const schedule = (id: number) => {
     clear();
-    if (id !== runId || !active() || document.hidden) return;
+    if (id !== runId || !wantsPoll() || document.hidden) return;
     timer = window.setTimeout(() => void tick(id), 70);
   };
 
   const tick = async (id: number) => {
     timer = undefined;
-    if (id !== runId || !active() || document.hidden) return;
+    if (id !== runId || !wantsPoll() || document.hidden) return;
     try {
       const l = await invoke<{ mic: number; system: number }>("audio_levels");
-      if (id === runId && active()) {
+      if (id === runId && wantsPoll() && !document.hidden) {
         setMic((m) => Math.max(l.mic, m * 0.72));
         setSystem((s) => Math.max(l.system, s * 0.72));
       }
@@ -145,13 +148,18 @@ export function createLevels(active: () => boolean) {
   };
 
   const onVis = () => {
-    if (!active()) return;
-    if (document.hidden) clear();
-    else schedule(runId);
+    if (!wantsPoll()) return;
+    if (document.hidden) {
+      runId++;
+      clear();
+    } else {
+      runId++;
+      schedule(runId);
+    }
   };
 
   createEffect(() => {
-    const on = active();
+    const on = wantsPoll();
     runId++;
     clear();
     if (on) {

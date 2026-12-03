@@ -153,7 +153,17 @@ pub fn run(
         None => None,
     };
     let _ = ready.send(Ok(()));
-    let failure = pump(&rx, stop, level, writer.as_mut(), anchor, rate, out_ch);
+    let mut guard = Some(guard);
+    let failure = pump(
+        &rx,
+        &mut guard,
+        stop,
+        level,
+        writer.as_mut(),
+        anchor,
+        rate,
+        out_ch,
+    );
     drop(guard);
     let frames = match writer {
         Some(w) => w.finish()?,
@@ -165,9 +175,12 @@ pub fn run(
     }
 }
 
-/// Lay packets onto the timeline until `stop`. Returns why writing failed, if it did.
+/// Lay packets onto the timeline until `stop`. Stops the audio producer first on shutdown so
+/// healthy low-latency mics (<10 ms packets) can never keep `pump` spinning indefinitely.
+#[allow(clippy::too_many_arguments)]
 fn pump(
     rx: &Receiver<Packet>,
+    guard: &mut Option<Guard>,
     stop: &AtomicBool,
     level: &AtomicU32,
     mut writer: Option<&mut WavWriter>,
@@ -175,14 +188,29 @@ fn pump(
     rate: u32,
     out_ch: u16,
 ) -> Option<String> {
+    use std::sync::mpsc::RecvTimeoutError;
     let mut first = true;
+    let mut drain_deadline: Option<std::time::Instant> = None;
     loop {
-        let stopping = stop.load(Ordering::Relaxed);
-        // Take whatever has arrived; after a stop, drain what's left and finish.
-        let packet = match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(p) => p,
-            Err(_) if stopping => return None,
-            Err(_) => continue,
+        if stop.load(Ordering::Relaxed) && guard.is_some() {
+            // Stop the producer first so no further packets arrive while we drain.
+            let _ = guard.take();
+            drain_deadline = Some(std::time::Instant::now() + Duration::from_millis(500));
+        }
+        let packet = if let Some(deadline) = drain_deadline {
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            match rx.try_recv() {
+                Ok(p) => p,
+                Err(_) => return None,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(p) => p,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
         };
         let bytes: Vec<u8> = packet
             .samples

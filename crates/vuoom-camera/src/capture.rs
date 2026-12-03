@@ -528,8 +528,20 @@ mod imp {
                 let mut row0: *mut u8 = std::ptr::null_mut();
                 let mut pitch = 0i32;
                 flat.Lock2D(&mut row0, &mut pitch)?;
-                let px = copy_rows(row0, pitch as isize, w, h);
+                let abs_pitch = pitch.unsigned_abs() as usize;
+                let contig = flat.GetContiguousLength().unwrap_or(0) as usize;
+                let valid = !row0.is_null()
+                    && abs_pitch >= row
+                    && (contig == 0 || contig >= row.saturating_mul(h));
+                let px = if valid {
+                    copy_rows(row0, pitch as isize, w, h)
+                } else {
+                    Vec::new()
+                };
                 let _ = flat.Unlock2D();
+                if px.is_empty() {
+                    return Err(Error::from(E_FAIL));
+                }
                 return Ok(px);
             }
             let mut data: *mut u8 = std::ptr::null_mut();
@@ -552,9 +564,10 @@ mod imp {
     }
 
     /// Read frames until asked to stop.
-    fn pump(cam: &Opened, shared: &Shared, size: (u32, u32)) -> Result<(), String> {
+    fn pump(cam: &mut Opened, shared: &Shared, size: (u32, u32)) -> Result<(), String> {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let ended = (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32;
+        let changed = MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32;
         while !shared.stop.load(Ordering::Relaxed) {
             let mut flags = 0u32;
             let mut stamp = 0i64;
@@ -573,6 +586,25 @@ mod imp {
             read.map_err(|e| format!("camera read: {e}"))?;
             if flags & ended != 0 {
                 return Err("the camera stopped sending frames".into());
+            }
+            if flags & changed != 0 {
+                // Re-read current dimensions & stride so a webcam renegotiating to a smaller
+                // format can never over-read the new sample buffer.
+                // SAFETY: querying current media type on our live source reader.
+                unsafe {
+                    if let Ok(current) = cam.reader.GetCurrentMediaType(stream) {
+                        if let Ok(sz) = current.GetUINT64(&MF_MT_FRAME_SIZE) {
+                            let (nw, nh) = unpack(sz);
+                            if nw > 0 && nh > 0 {
+                                cam.width = nw;
+                                cam.height = nh;
+                                cam.stride = current
+                                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                                    .map_or(nw as i32 * 4, |s| s as i32);
+                            }
+                        }
+                    }
+                }
             }
             // A gap in the stream, not a frame.
             let Some(sample) = sample else {
@@ -611,13 +643,13 @@ mod imp {
         if let Err(e) = startup() {
             return fail(e);
         }
-        let cam = match open(id) {
+        let mut cam = match open(id) {
             Ok(c) => c,
             Err(e) => return fail(e),
         };
         let size = fit(cam.width, cam.height);
         let _ = ready.send(Ok(size));
-        pump(&cam, shared, size)
+        pump(&mut cam, shared, size)
     }
 }
 

@@ -26,7 +26,7 @@ use glam::DVec2;
 use vuoom_capture::{CapturedFrame, CropRegion};
 use vuoom_encode::RgbaImage;
 use vuoom_input::{ChordWatch, Clock, Hotkey};
-use vuoom_preview::{pack_frame, FrameMeta, FrameSink};
+use vuoom_preview::{FrameMeta, FrameSink};
 use vuoom_zoom::{CameraFilter, CameraState, CameraTarget, ZoomConfig};
 
 /// Downscaled preview width (px): sharp in the large panel, still cheap to make.
@@ -180,8 +180,16 @@ fn run(frames: &Receiver<PreviewFrame>, feed: &Feed, sink: &FrameSink, stop: &At
     let mut shown: Option<Shown> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        // The newest frame, waiting at most one tick for it.
-        match frames.recv_timeout(TICK) {
+        let enabled = feed.enabled.load(Ordering::Relaxed);
+        // When preview is switched off, park with a much longer timeout (50 ms instead of
+        // 8 ms) so we don't wake the CPU 125 times/sec while still tracking the zoom chord
+        // and keeping the latest frame reference for instant repaint if re-enabled.
+        let wait = if enabled {
+            TICK
+        } else {
+            Duration::from_millis(50)
+        };
+        match frames.recv_timeout(wait) {
             Ok(f) => {
                 latest = Some(f);
                 fresh = true;
@@ -201,9 +209,7 @@ fn run(frames: &Receiver<PreviewFrame>, feed: &Feed, sink: &FrameSink, stop: &At
             camera.toggle_zoom();
         }
 
-        if !feed.enabled.load(Ordering::Relaxed) {
-            // Switched off: hold nothing, so switching it back on repaints at once.
-            latest = None;
+        if !enabled {
             shown = None;
             continue;
         }
@@ -264,7 +270,7 @@ fn render_preview(
         frame_number: 0,
         target_time_ns: 0,
     };
-    Some(pack_frame(&small.pixels, meta))
+    Some(vuoom_preview::pack_frame_owned(small.pixels, meta))
 }
 
 /// The `viewport` (x, y, w, h) of a BGRA image `stride` pixels wide as an RGBA image `width`
@@ -286,7 +292,9 @@ pub(crate) fn shrink(
             (a, ((dx + 1) * vw / dw).clamp(a + 1, vw))
         })
         .collect();
-    let mut out = vec![0u8; dw * dh * 4];
+    let len = dw * dh * 4;
+    let mut out = Vec::with_capacity(len + vuoom_preview::META_LEN);
+    out.resize(len, 0);
     for (dy, out_row) in out.chunks_mut(dw * 4).enumerate() {
         let a = dy * vh / dh;
         let b = ((dy + 1) * vh / dh).clamp(a + 1, vh);
@@ -312,25 +320,33 @@ pub(crate) fn shrink(
     RgbaImage::new(dw as u32, dh as u32, out)
 }
 
-/// A small pointer marker: a white dot in a dark ring, centered on (`x`, `y`) (preview px).
+/// A small anti-aliased pointer marker: a white dot in a dark ring, centered on (`x`, `y`).
 /// Nothing is drawn outside the image.
 fn mark(img: &mut RgbaImage, x: f64, y: f64) {
     const OUTER: f64 = 5.0;
     const INNER: f64 = 3.2;
     let (w, h) = (i64::from(img.width), i64::from(img.height));
     let (cx, cy) = (x.round() as i64, y.round() as i64);
-    for yy in (cy - 6).max(0)..(cy + 7).min(h) {
-        for xx in (cx - 6).max(0)..(cx + 7).min(w) {
+    let blend = |bg: u8, fg: f64, a: f64| -> u8 {
+        (f64::from(bg) * (1.0 - a) + fg * a)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    for yy in (cy - 7).max(0)..(cy + 8).min(h) {
+        for xx in (cx - 7).max(0)..(cx + 8).min(w) {
             let d = ((xx as f64 - x).powi(2) + (yy as f64 - y).powi(2)).sqrt();
-            let color = if d <= INNER {
-                [255, 255, 255]
-            } else if d <= OUTER {
-                [20, 20, 24]
-            } else {
+            if d >= OUTER + 0.75 {
                 continue;
-            };
+            }
+            let outer_a = ((OUTER + 0.5 - d) / 1.0).clamp(0.0, 1.0);
+            let inner_a = ((INNER + 0.5 - d) / 1.0).clamp(0.0, 1.0);
+            let r = 20.0 * (1.0 - inner_a) + 255.0 * inner_a;
+            let g = 20.0 * (1.0 - inner_a) + 255.0 * inner_a;
+            let b = 24.0 * (1.0 - inner_a) + 255.0 * inner_a;
             let i = ((yy * w + xx) * 4) as usize;
-            img.pixels[i..i + 3].copy_from_slice(&color);
+            img.pixels[i] = blend(img.pixels[i], r, outer_a);
+            img.pixels[i + 1] = blend(img.pixels[i + 1], g, outer_a);
+            img.pixels[i + 2] = blend(img.pixels[i + 2], b, outer_a);
         }
     }
 }

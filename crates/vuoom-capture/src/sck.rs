@@ -164,19 +164,26 @@ pub fn shareable_windows() -> Result<Vec<ShareableWindow>, CaptureError> {
     Ok(out)
 }
 
-/// The display a key names (`CGDirectDisplayID` as text), else the main display.
+/// The display a key names (`CGDirectDisplayID` as text), else the main display when `None`.
+/// Fails explicitly if a caller-selected display ID is no longer connected so Vuoom never
+/// silently records an unintended monitor.
 fn pick_display(
     content: &SCShareableContent,
     name: Option<&str>,
 ) -> Result<Retained<SCDisplay>, CaptureError> {
     // SAFETY: plain property reads.
     let displays = unsafe { content.displays() };
-    let wanted: Option<u32> = name.and_then(|n| n.parse().ok());
-    let main = objc2_core_graphics::CGMainDisplayID();
     let find = |id: u32| displays.iter().find(|d| unsafe { d.displayID() } == id);
-    wanted
-        .and_then(find)
-        .or_else(|| find(main))
+    if let Some(name) = name {
+        let wanted: u32 = name
+            .parse()
+            .map_err(|_| CaptureError::Start(format!("invalid display id '{name}'")))?;
+        return find(wanted).ok_or_else(|| {
+            CaptureError::Start(format!("selected display {wanted} is no longer connected"))
+        });
+    }
+    let main = objc2_core_graphics::CGMainDisplayID();
+    find(main)
         .or_else(|| displays.firstObject())
         .ok_or_else(|| CaptureError::Start("no display to record".into()))
 }

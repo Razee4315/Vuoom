@@ -222,6 +222,9 @@ fn pick_monitor(name: Option<&str>) -> Result<Monitor, CaptureError> {
                 }
             }
         }
+        return Err(CaptureError::Start(format!(
+            "selected display '{name}' is no longer available"
+        )));
     }
     Monitor::primary().map_err(|e| CaptureError::Start(e.to_string()))
 }

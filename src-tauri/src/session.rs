@@ -30,9 +30,10 @@ use vuoom_capture::{
     CropRegion,
 };
 use vuoom_encode::{
-    encode_png_fast_to_vec, encode_webp_to_vec, estimate_delta_total_bytes, export_gif_native,
-    export_gif_stream_dedup, export_webp_stream_dedup, read_png, swizzle_rb, GifSettings,
-    RgbaImage, StreamFrame, WebpSettings,
+    encode_png_fast_to_vec, encode_webp_to_vec, estimate_delta_total_bytes,
+    estimate_gif_native_bytes, export_gif_stream_dedup_with_recycle,
+    export_webp_stream_dedup_with_recycle, read_png, swizzle_rb, GifSettings, RgbaImage,
+    StreamFrame, WebpSettings,
 };
 use vuoom_input::{normalize, zoom_marks, CaptureRegion, Clock, InputRecorder, RawEvent};
 use vuoom_preview::{pack_frame_owned, FrameMeta, PreviewServer};
@@ -41,9 +42,9 @@ use vuoom_project::{
     AudioTrack, Background, CameraOverlay, Caption, CaptionStyle, ClickStyle, Color, CropRect,
     CursorStyle, FrameStyle, HighlightBox, HighlightShape, KeyTap, PointerShape, PointerShapeAt,
     Project, Rect, Shadow, SourceInfo, SpeedRegion, StrokeAnnotation, TextAnnotation, TimeRange,
-    Trim, ZoomConfig, ZoomKeyframe,
+    TimelineMap, Trim, ZoomConfig, ZoomKeyframe,
 };
-use vuoom_render::{build_scene, BgFill, Compositor};
+use vuoom_render::{build_scene, is_plain_1to1, BgFill, Compositor};
 use vuoom_zoom::{plan_zooms, simulate, CameraTrack, InputEvent, ZoomMode, ZoomStyle};
 
 /// How a new take starts out (Settings > New recordings), applied when it stops.
@@ -322,19 +323,20 @@ struct Edited {
     /// (minutes of work) without holding the `edited` mutex, keeping scrub/edit/record
     /// responsive during export. The store reads frames from disk on demand.
     frames: Option<Arc<FrameStore>>,
-    project: Option<Project>,
-    track: Option<CameraTrack>,
+    /// `Arc`-wrapped for O(1) zero-copy snapshots in `seek()`, `export_snapshot()`, and undo.
+    project: Option<Arc<Project>>,
+    track: Option<Arc<CameraTrack>>,
     start_qpc: i64,
     /// The clip's webcam frames, opened on first use. Dropped with the clip, so no file
     /// handle outlives it (the scratch folder of an opened bundle is deleted after the next open).
     camera: Option<Arc<crate::camera::Frames>>,
     /// Undo history: `(coalesce_tag, project_before_the_edit)`. The tag lets rapid-fire
     /// edits (typing, slider drags) collapse into one undo step.
-    undo: Vec<(String, Project)>,
-    redo: Vec<Project>,
+    undo: Vec<(String, Arc<Project>)>,
+    redo: Vec<Arc<Project>>,
 }
 
-/// Undo history depth (project snapshots are small, frames are not copied).
+/// Undo history depth (Arc-shared snapshots keep undo cheap even on mouse-heavy takes).
 const UNDO_CAP: usize = 100;
 
 /// Record the current project state before a mutation. Consecutive snapshots carrying the
@@ -348,7 +350,7 @@ fn snapshot(edited: &mut Edited, tag: &str) {
     if !tag.is_empty() && edited.undo.last().is_some_and(|(t, _)| t == tag) {
         return;
     }
-    edited.undo.push((tag.to_string(), p.clone()));
+    edited.undo.push((tag.to_string(), Arc::clone(p)));
     if edited.undo.len() > UNDO_CAP {
         edited.undo.remove(0);
     }
@@ -871,31 +873,37 @@ impl Session {
         };
         let count = count.clamp(1, 120);
         let width = width.clamp(16, 480);
-        // Decode each distinct keyframe once, then shrink + fast-PNG + base64 in parallel.
-        let mut unique_frames = Vec::new();
-        let mut id_to_unique = std::collections::HashMap::<u64, usize>::new();
+        // Resolve & deduplicate anchor indices BEFORE decoding pixels so we never retain 32
+        // full-resolution 4K BGRA frames (~1 GiB) in memory at once.
+        let mut unique_anchors = Vec::new();
+        let mut anchor_to_unique = std::collections::HashMap::<usize, usize>::new();
         let mut slot_map = Vec::with_capacity(count as usize);
         for k in 0..count {
             let t = (f64::from(k) + 0.5) / f64::from(count) * duration;
             let idx = nearest_idx(store.recs(), self.clock, start_qpc, t).ok_or("no frames")?;
-            let frame = store.keyframe_near(idx)?;
-            let u = if let Some(&existing) = id_to_unique.get(&frame.pixels_id) {
+            let anchor = store.anchor_index_near(idx).ok_or("no keyframe")?;
+            let u = if let Some(&existing) = anchor_to_unique.get(&anchor) {
                 existing
             } else {
-                let next = unique_frames.len();
-                id_to_unique.insert(frame.pixels_id, next);
-                unique_frames.push(frame);
+                let next = unique_anchors.len();
+                anchor_to_unique.insert(anchor, next);
+                unique_anchors.push(anchor);
                 next
             };
             slot_map.push(u);
         }
-        let encoded: Vec<String> = unique_frames
+        // Decode one full frame at a time -> shrink immediately (~50 KB) -> drop full 4K frame.
+        let mut shrunk = Vec::with_capacity(unique_anchors.len());
+        for anchor in unique_anchors {
+            let frame = store.keyframe_near(anchor)?;
+            let (fw, fh) = (frame.width, frame.height);
+            let small = crate::live_preview::shrink(&frame.bgra, fw, (0, 0, fw, fh), width.min(fw));
+            shrunk.push(small);
+        }
+        let encoded: Vec<String> = shrunk
             .par_iter()
-            .map(|frame| -> Result<String, String> {
-                let (fw, fh) = (frame.width, frame.height);
-                let small =
-                    crate::live_preview::shrink(&frame.bgra, fw, (0, 0, fw, fh), width.min(fw));
-                let png = encode_png_fast_to_vec(&small).map_err(|e| e.to_string())?;
+            .map(|small| -> Result<String, String> {
+                let png = encode_png_fast_to_vec(small).map_err(|e| e.to_string())?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
                 Ok(format!("data:image/png;base64,{b64}"))
             })
@@ -1264,6 +1272,10 @@ impl Session {
         let Some(mut session) = active.take() else {
             return Err("not recording".into());
         };
+        // Latch stop QPC BEFORE tearing down capture so narrating over a still screen
+        // (where DXGI/SCK suppress unchanged frames) keeps the full take duration instead
+        // of truncating at the last visual change.
+        let stop_qpc = self.clock.now();
         // Mark the intended stop BEFORE tearing down capture: stopping the capture drops the
         // channel sender, which the drain sees as a disconnect. With the flag already set, that
         // self-inflicted disconnect isn't misread as the capture ending on its own.
@@ -1320,9 +1332,19 @@ impl Session {
         }
 
         let (width, height) = store.recs().first().map_or((1920, 1080), |r| (r.w, r.h));
-        let duration = store.recs().last().map_or(0.0, |r| {
+        let last_frame_dur = store.recs().last().map_or(0.0, |r| {
             self.clock.seconds_between(session.start_qpc, r.qpc)
         });
+        // On a healthy stop, hold the final image through the latched stop timestamp so
+        // narration, webcam, and cursor motion over a static slide are preserved in full.
+        // If disk space ran out or capture died early, end cleanly at the last stored frame.
+        let duration = if write_warning.is_none() && !capture_ended_early {
+            self.clock
+                .seconds_between(session.start_qpc, stop_qpc)
+                .max(last_frame_dur)
+        } else {
+            last_frame_dur
+        };
 
         // Map the cursor into the captured area. Cursor events are in virtual-desktop
         // physical coords; the crop is monitor-relative, so offset by the monitor origin.
@@ -1426,8 +1448,8 @@ impl Session {
         // Fresh clip → fresh (empty) undo history.
         *edited = Edited {
             frames: Some(Arc::new(store)),
-            project: Some(project),
-            track: Some(track),
+            project: Some(Arc::new(project)),
+            track: Some(Arc::new(track)),
             start_qpc: session.start_qpc,
             ..Edited::default()
         };
@@ -1538,7 +1560,7 @@ impl Session {
                 return (result, Some(note));
             }
         };
-        let mut project = project;
+        let mut project = (*project).clone();
         project.audio = crate::audio::append(
             std::mem::take(&mut project.audio),
             &dir,
@@ -1557,7 +1579,7 @@ impl Session {
         let result = summary(&project, joined.len());
         let mut merged = Edited {
             frames: Some(Arc::new(joined)),
-            project: Some(project),
+            project: Some(Arc::new(project)),
             start_qpc: base_qpc,
             ..Edited::default()
         };
@@ -1632,8 +1654,8 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner()) = Some(dir);
         *self.edited.lock().unwrap_or_else(|e| e.into_inner()) = Edited {
             frames: Some(Arc::new(store)),
-            project: Some(project),
-            track: Some(track),
+            project: Some(Arc::new(project)),
+            track: Some(Arc::new(track)),
             start_qpc,
             ..Edited::default()
         };
@@ -1659,8 +1681,8 @@ impl Session {
         let (project, track, store, start_qpc) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
             (
-                edited.project.as_ref().ok_or("no recording")?.clone(),
-                edited.track.as_ref().ok_or("no recording")?.clone(),
+                Arc::clone(edited.project.as_ref().ok_or("no recording")?),
+                Arc::clone(edited.track.as_ref().ok_or("no recording")?),
                 Arc::clone(edited.frames.as_ref().ok_or("no frames")?),
                 edited.start_qpc,
             )
@@ -1781,8 +1803,8 @@ impl Session {
             &out_path,
             fps,
             width,
-            |count, sample_frame, next_frame, out| {
-                export_gif_stream_dedup(
+            |count, sample_frame, next_frame, out, recycle| {
+                export_gif_stream_dedup_with_recycle(
                     count,
                     sample_frame,
                     next_frame,
@@ -1791,6 +1813,7 @@ impl Session {
                     &|done, total| {
                         progress(done as u32, total as u32);
                     },
+                    recycle,
                 )
                 .map_err(|e| e.to_string())
             },
@@ -1842,12 +1865,24 @@ impl Session {
             lossless,
             method: if lossless { 2 } else { 3 },
         };
-        self.export_image_sequence_pipelined(&out_path, fps, width, |count, _, next_frame, out| {
-            export_webp_stream_dedup(count, next_frame, &settings, out, &|done, total| {
-                progress(done as u32, total as u32);
-            })
-            .map_err(|e| e.to_string())
-        })
+        self.export_image_sequence_pipelined(
+            &out_path,
+            fps,
+            width,
+            |count, _, next_frame, out, recycle| {
+                export_webp_stream_dedup_with_recycle(
+                    count,
+                    next_frame,
+                    &settings,
+                    out,
+                    &|done, total| {
+                        progress(done as u32, total as u32);
+                    },
+                    recycle,
+                )
+                .map_err(|e| e.to_string())
+            },
+        )
     }
 
     /// Snapshots the immutable project/store handles needed for an export without holding
@@ -1861,8 +1896,8 @@ impl Session {
         let (project, track, store, start_qpc) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
             (
-                edited.project.as_ref().ok_or("no recording")?.clone(),
-                edited.track.as_ref().ok_or("no recording")?.clone(),
+                Arc::clone(edited.project.as_ref().ok_or("no recording")?),
+                Arc::clone(edited.track.as_ref().ok_or("no recording")?),
                 Arc::clone(edited.frames.as_ref().ok_or("no frames")?),
                 edited.start_qpc,
             )
@@ -1889,8 +1924,8 @@ impl Session {
     }
 
     /// 3-stage pipelined compositor + encoder runner for GIF and animated WebP exports,
-    /// combining lock-free identical-frame skipping (`FrameKey`) and double-buffered
-    /// GPU readback (`ExportStream`).
+    /// combining lock-free identical-frame skipping (`FrameKey`), precomputed `TimelineMap`,
+    /// double-buffered GPU readback (`ExportStream`), and RGBA frame buffer recycling.
     fn export_image_sequence_pipelined<E>(
         &self,
         out_path: &str,
@@ -1904,12 +1939,14 @@ impl Session {
             &mut dyn FnMut(usize) -> Result<RgbaImage, String>,
             &mut dyn FnMut(usize) -> Result<StreamFrame, String>,
             &Path,
+            &dyn Fn(Vec<u8>),
         ) -> Result<(), String>,
     {
         let (project, track, store, start_qpc, compositor, (out_w, out_h), bg) =
             self.export_snapshot(width, false)?;
         let (t0, span, regions, cuts) = out_mapping(&project);
-        let d_out = output_duration(span, &regions, &cuts);
+        let timeline = TimelineMap::new(span, &regions, &cuts);
+        let d_out = timeline.output_duration();
         let count = ((d_out * f64::from(fps)).ceil() as usize).max(1);
         let cam_frames = self.camera_frames();
         let clock = self.clock;
@@ -1918,13 +1955,15 @@ impl Session {
         let result = std::thread::scope(|scope| -> Result<(), String> {
             let mut prev_sample_key: Option<(FrameKey, RgbaImage)> = None;
             let frame_0_key = std::cell::RefCell::new(None::<FrameKey>);
+            let timeline_ref = &timeline;
             let mut sample_frame = |i: usize| -> Result<RgbaImage, String> {
                 if cancel.load(Ordering::SeqCst) {
                     return Err("export cancelled".into());
                 }
                 let t_out = (i as f64 / f64::from(fps)).min(d_out);
-                let t_src = t0 + output_to_source(t_out, span, &regions, &cuts);
-                let idx = nearest_idx(store.recs(), clock, start_qpc, t_src).ok_or("no frames")?;
+                let t_src = t0 + timeline_ref.output_to_source(t_out);
+                let idx = nearest_idx_paced(store.recs(), clock, start_qpc, t_src, fps)
+                    .ok_or("no frames")?;
                 let pixels_id = store.pixels_id_at(idx).ok_or("no frames")?;
                 let scene = build_scene(&project, &track, out_w, out_h, t_src);
                 let cam_idx = cam_frames
@@ -1975,10 +2014,16 @@ impl Session {
                 }
                 if out_rx.is_none() {
                     let initial_key = frame_0_key.borrow_mut().take();
-                    let (read_tx, read_rx) = sync_channel::<Result<ReadMsg, String>>(READ_AHEAD);
-                    let (tx, rx) = sync_channel::<Result<StreamFrame, String>>(ENCODE_AHEAD);
+                    let high_res = u64::from(out_w) * u64::from(out_h) > 2_500_000;
+                    let (read_cap, enc_cap) = if high_res {
+                        (2, 1)
+                    } else {
+                        (READ_AHEAD, ENCODE_AHEAD)
+                    };
+                    let (read_tx, read_rx) = sync_channel::<Result<ReadMsg, String>>(read_cap);
+                    let (tx, rx) = sync_channel::<Result<StreamFrame, String>>(enc_cap);
                     let (store_ref, project_ref, track_ref) = (&store, &project, &track);
-                    let (regions_ref, cuts_ref, cam_ref) = (&regions, &cuts, &cam_frames);
+                    let cam_ref = &cam_frames;
                     scope.spawn(move || {
                         read_export_frames(
                             start_i,
@@ -1991,9 +2036,7 @@ impl Session {
                             clock,
                             start_qpc,
                             t0,
-                            span,
-                            regions_ref,
-                            cuts_ref,
+                            timeline_ref,
                             d_out,
                             out_w,
                             out_h,
@@ -2059,11 +2102,13 @@ impl Session {
                 }
             };
 
+            let recycle = |buf: Vec<u8>| compositor.recycle(buf);
             let res = encode(
                 count,
                 &mut sample_frame,
                 &mut next_frame,
                 Path::new(out_path),
+                &recycle,
             );
             // Drop the receiver immediately if encoding stopped early so upstream threads exit.
             drop(out_rx);
@@ -2119,6 +2164,8 @@ impl Session {
     ) -> Result<(), String> {
         enum Mp4Msg {
             Image(Vec<u8>),
+            /// Plain 1:1 frame passed directly from `FrameStore` BGRA -> NV12 (zero 33 MB RGBA copy).
+            Bgra(Arc<Vec<u8>>),
             Repeat,
         }
 
@@ -2126,7 +2173,8 @@ impl Session {
             self.export_snapshot(width, true)?;
         let (out_w, out_h) = crate::mp4::fit_h264(raw_w, raw_h);
         let (t0, span, regions, cuts) = out_mapping(&project);
-        let d_out = output_duration(span, &regions, &cuts);
+        let timeline = TimelineMap::new(span, &regions, &cuts);
+        let d_out = timeline.output_duration();
         let total = ((d_out * f64::from(fps)).ceil() as usize).max(1);
 
         let dir = self
@@ -2143,11 +2191,17 @@ impl Session {
         let stopped = AtomicBool::new(false);
         let cancel = &self.export_cancel;
         let clock = self.clock;
+        let high_res = u64::from(out_w) * u64::from(out_h) > 2_500_000;
+        let (read_cap, enc_cap) = if high_res {
+            (2, 1)
+        } else {
+            (READ_AHEAD, ENCODE_AHEAD)
+        };
         let result = std::thread::scope(|scope| -> Result<(), String> {
-            let (frames_tx, frames_rx) = sync_channel::<Result<ReadMsg, String>>(READ_AHEAD);
-            let (rgba_tx, rgba_rx) = sync_channel::<Mp4Msg>(ENCODE_AHEAD);
+            let (frames_tx, frames_rx) = sync_channel::<Result<ReadMsg, String>>(read_cap);
+            let (rgba_tx, rgba_rx) = sync_channel::<Mp4Msg>(enc_cap);
             let (store_ref, project_ref, track_ref) = (&store, &project, &track);
-            let (regions_ref, cuts_ref, cam_ref) = (&regions, &cuts, &cam_frames);
+            let (timeline_ref, cam_ref) = (&timeline, &cam_frames);
             scope.spawn(move || {
                 read_export_frames(
                     0,
@@ -2160,9 +2214,7 @@ impl Session {
                     clock,
                     start_qpc,
                     t0,
-                    span,
-                    regions_ref,
-                    cuts_ref,
+                    timeline_ref,
                     d_out,
                     out_w,
                     out_h,
@@ -2173,7 +2225,7 @@ impl Session {
             });
             let (path, stopped_ref) = (out_path.as_str(), &stopped);
             let encoding = scope.spawn(move || -> Result<(), String> {
-                let encoder = crate::mp4::Mp4Encoder::new(
+                let mut encoder = crate::mp4::Mp4Encoder::new(
                     Path::new(path),
                     out_w,
                     out_h,
@@ -2181,18 +2233,50 @@ impl Session {
                     quality,
                     mix.is_some(),
                 )?;
-                let mix = mix.filter(|_| encoder.has_audio());
+                let mut mix = mix.filter(|_| encoder.has_audio());
                 let audio_rate = f64::from(vuoom_audio::OUTPUT_RATE);
                 let mut audio_done = 0u64;
                 for (i, msg) in rgba_rx.iter().enumerate() {
-                    match msg {
-                        Mp4Msg::Image(rgba) => {
-                            encoder.write_rgba(&rgba, i as u32)?;
-                            compositor.recycle(rgba);
+                    if cancel.load(Ordering::SeqCst) {
+                        encoder.cancel();
+                        return Err("export cancelled".into());
+                    }
+                    let write_res = match &msg {
+                        Mp4Msg::Image(rgba) => encoder.write_rgba(rgba, i as u32),
+                        Mp4Msg::Bgra(bgra) => encoder.write_bgra(bgra, i as u32),
+                        Mp4Msg::Repeat => encoder.write_repeat(i as u32),
+                    };
+                    // Runtime frame-0 HW -> SW automatic fallback: older Intel QSV, AMD AMF, or
+                    // busy NVENC sessions can succeed setup lazily and fail on WriteSample(0).
+                    if let Err(hw_err) = write_res {
+                        if i == 0 && encoder.is_hardware() {
+                            tracing::warn!(
+                                "Hardware MP4 encoder failed on frame 0 ({hw_err}); \
+                                 falling back to software H.264 encoder"
+                            );
+                            encoder.cancel();
+                            let _ = std::fs::remove_file(path);
+                            encoder = crate::mp4::Mp4Encoder::new_software(
+                                Path::new(path),
+                                out_w,
+                                out_h,
+                                fps,
+                                quality,
+                                mix.is_some(),
+                            )?;
+                            mix = mix.filter(|_| encoder.has_audio());
+                            match &msg {
+                                Mp4Msg::Image(rgba) => encoder.write_rgba(rgba, 0)?,
+                                Mp4Msg::Bgra(bgra) => encoder.write_bgra(bgra, 0)?,
+                                Mp4Msg::Repeat => encoder.write_repeat(0)?,
+                            }
+                        } else {
+                            encoder.cancel();
+                            return Err(hw_err);
                         }
-                        Mp4Msg::Repeat => {
-                            encoder.write_repeat(i as u32)?;
-                        }
+                    }
+                    if let Mp4Msg::Image(rgba) = msg {
+                        compositor.recycle(rgba);
                     }
                     if let Some(mix) = &mix {
                         let lead = crate::mp4::AUDIO_LEAD_SECS;
@@ -2210,7 +2294,8 @@ impl Session {
                     }
                     progress(i as u32 + 1, total as u32 + 1);
                 }
-                if stopped_ref.load(Ordering::SeqCst) {
+                if cancel.load(Ordering::SeqCst) || stopped_ref.load(Ordering::SeqCst) {
+                    encoder.cancel();
                     return Ok(());
                 }
                 encoder.finish()
@@ -2235,6 +2320,16 @@ impl Session {
                     }
                     Ok(ReadMsg::Frame(rf)) => {
                         let ReadFrame { frame, scene, cam } = *rf;
+                        let cam_img = cam.as_deref().map(Decoded::image);
+                        // Zero-copy 1:1 plain fast path: hand BGRA directly to NV12 encoder.
+                        if is_plain_1to1(frame.width, frame.height, out_w, out_h, &scene, cam_img) {
+                            if stream.flush(&mut emit).is_err()
+                                || rgba_tx.send(Mp4Msg::Bgra(Arc::clone(&frame.bgra))).is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         if stream
                             .push(
                                 &frame.bgra,
@@ -2245,7 +2340,7 @@ impl Session {
                                 out_h,
                                 &scene,
                                 bg,
-                                cam.as_deref().map(Decoded::image),
+                                cam_img,
                                 &mut emit,
                             )
                             .is_err()
@@ -2449,7 +2544,7 @@ impl Session {
     pub fn add_text(&self, text: String, x: f64, y: f64, t: f64) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.2);
         project.texts.push(TextAnnotation {
@@ -2473,7 +2568,7 @@ impl Session {
     pub fn add_step(&self, x: f64, y: f64, t: f64) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.2);
         project.texts.push(TextAnnotation {
@@ -2496,7 +2591,7 @@ impl Session {
     pub fn add_arrow(&self, fx: f64, fy: f64, tx: f64, ty: f64, t: f64) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.2);
         project.arrows.push(ArrowAnnotation {
@@ -2533,7 +2628,7 @@ impl Session {
     ) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.2);
         project.highlights.push(HighlightBox {
@@ -2554,7 +2649,7 @@ impl Session {
     pub fn add_highlighter(&self, x: f64, y: f64, w: f64, h: f64, t: f64) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.2);
         project.highlights.push(HighlightBox {
@@ -2576,7 +2671,7 @@ impl Session {
     pub fn add_spotlight(&self, x: f64, y: f64, w: f64, h: f64, t: f64) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.3);
         project.highlights.push(HighlightBox {
@@ -2599,7 +2694,7 @@ impl Session {
     pub fn add_mask(&self, x: f64, y: f64, w: f64, h: f64, t: f64) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.0);
         project.highlights.push(HighlightBox {
@@ -2630,7 +2725,7 @@ impl Session {
         }
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let id = next_id(project);
         let range = TimeRange::with_fade(t, default_end(t, project.source.duration), 0.2);
         project.strokes.push(StrokeAnnotation {
@@ -2649,7 +2744,7 @@ impl Session {
     pub fn set_crop(&self, crop: Option<CropRect>) -> Result<(), String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "crop");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let (old_w, old_h) = project.output_dims();
         project.crop = crop.and_then(CropRect::sanitized);
         let (new_w, new_h) = project.output_dims();
@@ -2688,7 +2783,7 @@ impl Session {
     pub fn plan_zoom_auto(&self, amount: f64) -> Result<Vec<ZoomKeyframe>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "zoomplan");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let duration = project.source.duration;
         let mut cfg = project.zoom_config;
         cfg.amount = amount.clamp(1.2, 4.0);
@@ -3137,7 +3232,7 @@ impl Session {
 
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         let factor = factor.clamp(1.5, 16.0);
 
@@ -3182,7 +3277,7 @@ impl Session {
     ) -> Result<Vec<SpeedRegion>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         let s = start.min(end).clamp(0.0, (d - 0.2).max(0.0));
         let e = end.max(start).clamp(s + 0.2, d.max(s + 0.2));
@@ -3206,7 +3301,7 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         // Drags/scrubs can stream this per pointer event, coalesce a run into one undo step.
         snapshot(&mut edited, &format!("speed:{index}"));
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         let s = start.min(end).clamp(0.0, (d - 0.2).max(0.0));
         let e = end.max(start).clamp(s + 0.2, d.max(s + 0.2));
@@ -3227,7 +3322,7 @@ impl Session {
     pub fn delete_speed_region(&self, index: usize) -> Result<Vec<SpeedRegion>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         if index >= project.speed_regions.len() {
             return Err("no such speed region".into());
         }
@@ -3239,7 +3334,7 @@ impl Session {
     pub fn add_cut(&self, start: f64, end: f64) -> Result<Vec<Trim>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         let s = start.min(end).clamp(0.0, (d - 0.1).max(0.0));
         let e = end.max(start).clamp(s + 0.1, d.max(s + 0.1));
@@ -3253,7 +3348,7 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         // Drags/scrubs can stream this per pointer event, coalesce a run into one undo step.
         snapshot(&mut edited, &format!("cut:{index}"));
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         let s = start.min(end).clamp(0.0, (d - 0.1).max(0.0));
         let e = end.max(start).clamp(s + 0.1, d.max(s + 0.1));
@@ -3267,7 +3362,7 @@ impl Session {
     pub fn delete_cut(&self, index: usize) -> Result<Vec<Trim>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         if index >= project.cuts.len() {
             return Err("no such cut".into());
         }
@@ -3305,7 +3400,7 @@ impl Session {
         const DEFAULT_LEN: f64 = 2.0;
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         let start = t.clamp(0.0, (d - vuoom_zoom::MIN_LEN).max(0.0));
         let end = (start + DEFAULT_LEN).clamp(
@@ -3346,7 +3441,7 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         // Drags/scrubs can stream this per pointer event, coalesce a run into one undo step.
         snapshot(&mut edited, &format!("zoom:{index}"));
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         if !vuoom_zoom::resize(&mut project.zooms, index, start, end, d) {
             return Err("no such zoom segment".into());
@@ -3370,7 +3465,7 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         // Focus dragging streams per pointer event, coalesce a run into one undo step.
         snapshot(&mut edited, &format!("focus:{index}"));
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let kf = project.zooms.get_mut(index).ok_or("no such zoom segment")?;
         kf.mode = match focus {
             Some((x, y)) => ZoomMode::Manual {
@@ -3393,7 +3488,7 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         // A preset click is a single deliberate change, one undo step, never coalesced.
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let kf = project.zooms.get_mut(index).ok_or("no such zoom segment")?;
         kf.style = style;
         let zooms = project.zooms.clone();
@@ -3405,7 +3500,7 @@ impl Session {
     pub fn clear_zooms(&self) -> Result<Vec<ZoomKeyframe>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         project.zooms.clear();
         resimulate(&mut edited);
         Ok(Vec::new())
@@ -3416,7 +3511,7 @@ impl Session {
     pub fn delete_zoom(&self, index: usize) -> Result<Vec<ZoomKeyframe>, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         vuoom_zoom::remove(&mut project.zooms, index).ok_or("no such zoom segment")?;
         let zooms = project.zooms.clone();
         resimulate(&mut edited);
@@ -3751,7 +3846,7 @@ impl Session {
         const NUDGE: f64 = 0.03;
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let new_id = next_id(project);
         if let Some(t) = project.texts.iter().find(|t| t.id == id).cloned() {
             let mut c = t;
@@ -3803,7 +3898,7 @@ impl Session {
         }
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         let d = project.source.duration;
         // The earliest copied start anchors to the playhead; every other item keeps its offset
         // relative to that earliest, so the set's internal timing is preserved.
@@ -3916,7 +4011,7 @@ impl Session {
             return Ok(()); // already at the boundary, nothing to do
         };
         snapshot(&mut edited, "");
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         // Remove-then-insert moves the item to `j` and shifts everything between, preserving the
         // relative order of the rest (a plain swap would only work for adjacent moves).
         match kind {
@@ -4255,8 +4350,8 @@ impl Session {
             // Fresh clip → fresh (empty) undo history.
             *edited = Edited {
                 frames: Some(Arc::new(store)),
-                project: Some(project),
-                track: Some(track),
+                project: Some(Arc::new(project)),
+                track: Some(Arc::new(track)),
                 start_qpc: base,
                 ..Edited::default()
             };
@@ -4272,10 +4367,9 @@ impl Session {
     /// brings back the edits and not just the raw take. Written to a temp file and renamed
     /// over the manifest, so a crash mid-write never leaves a torn one.
     pub fn persist_edits(&self) -> Result<(), String> {
-        let json = {
+        let project = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-            let project = edited.project.as_ref().ok_or("no recording")?;
-            project.to_json().map_err(|e| e.to_string())?
+            Arc::clone(edited.project.as_ref().ok_or("no recording")?)
         };
         let dir = self
             .current_recovery
@@ -4283,6 +4377,8 @@ impl Session {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .ok_or("no recording")?;
+        // Serialize outside the `edited` lock so autosave never stalls seeks or edits.
+        let json = project.to_json().map_err(|e| e.to_string())?;
         let path = frame_store::project_path(&dir);
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json).map_err(|e| format!("autosave: {e}"))?;
@@ -4395,8 +4491,8 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         *edited = Edited {
             frames: Some(Arc::new(store)),
-            project: Some(project),
-            track: Some(track),
+            project: Some(Arc::new(project)),
+            track: Some(Arc::new(track)),
             start_qpc,
             ..Edited::default()
         };
@@ -4439,7 +4535,7 @@ impl Session {
     {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, tag);
-        let project = edited.project.as_mut().ok_or("no recording")?;
+        let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
         f(project)
     }
 
@@ -4491,19 +4587,15 @@ fn scaled_dims(out_w: u32, out_h: u32, max_w: Option<u32>, even: bool) -> (u32, 
     }
 }
 
-/// Encode `frames` to a throwaway GIF in the temp dir and return its byte size, the
-/// measurement step of the sample-and-extrapolate size estimate.
+/// Measure the exact encoded GIF size of `frames` in memory without creating throwaway files
+/// in `%TEMP%` (zero disk I/O, zero Windows Defender AV latency during slider drags).
 fn encode_sample_bytes(
     frames: &[RgbaImage],
     settings: &GifSettings,
-    window: usize,
-    tag: &str,
+    _window: usize,
+    _tag: &str,
 ) -> Result<u64, String> {
-    let tmp = std::env::temp_dir().join(format!("vuoom-size-estimate-{window}-{tag}.gif"));
-    export_gif_native(frames, settings, &tmp).map_err(|e| e.to_string())?;
-    let bytes = std::fs::metadata(&tmp).map_err(|e| e.to_string())?.len();
-    let _ = std::fs::remove_file(&tmp);
-    Ok(bytes)
+    estimate_gif_native_bytes(frames, settings).map_err(|e| e.to_string())
 }
 
 /// Recording length (s) implied by the stored frames' QPC span. Rebuilds the source
@@ -4545,8 +4637,29 @@ fn nearest_idx(recs: &[FrameRec], clock: Clock, start_qpc: i64, t: f64) -> Optio
     if recs.is_empty() {
         return None;
     }
-    let target = start_qpc as f64 + t * clock.freq() as f64;
-    let after = recs.partition_point(|r| (r.qpc as f64) <= target);
+    // Use relative integer ticks so high uptime on macOS (1 GHz mach_absolute_time > 2^53)
+    // never loses sub-millisecond precision in f64.
+    let target_rel = (t * clock.freq() as f64).round() as i64;
+    let after = recs.partition_point(|r| r.qpc.saturating_sub(start_qpc) <= target_rel);
+    Some(after.saturating_sub(1))
+}
+
+/// Export-paced variant of [`nearest_idx`] with a tiny forward-snap tolerance (<= 3 ms at
+/// 60 fps) so 59.94 Hz displays and ±1-2 ms DWM capture jitter never trigger rhythmic
+/// 1-frame freeze + 2-frame jump micro-stutter on smooth scrolling.
+fn nearest_idx_paced(
+    recs: &[FrameRec],
+    clock: Clock,
+    start_qpc: i64,
+    t: f64,
+    fps: u32,
+) -> Option<usize> {
+    if recs.is_empty() {
+        return None;
+    }
+    let eps = (0.2 / f64::from(fps.max(1))).min(0.003);
+    let target_rel = ((t + eps) * clock.freq() as f64).round() as i64;
+    let after = recs.partition_point(|r| r.qpc.saturating_sub(start_qpc) <= target_rel);
     Some(after.saturating_sub(1))
 }
 
@@ -4774,13 +4887,13 @@ fn sort_cuts(cuts: &mut [Trim]) {
 /// segments, so preview and export reflect zoom edits immediately.
 fn resimulate(edited: &mut Edited) {
     if let Some(p) = edited.project.as_ref() {
-        edited.track = Some(simulate(
+        edited.track = Some(Arc::new(simulate(
             &p.events,
             &p.zooms,
             p.source.duration,
             p.source.fps.max(1.0),
             &p.zoom_config,
-        ));
+        )));
     }
 }
 
@@ -5048,8 +5161,8 @@ fn default_end(t: f64, duration: f64) -> f64 {
 /// Default capture-rate cap for a recording (the UI can pick another, see `set_capture_fps`).
 const DEFAULT_CAPTURE_FPS: u32 = 60;
 type ExportSnapshot<'a> = (
-    Project,
-    CameraTrack,
+    Arc<Project>,
+    Arc<CameraTrack>,
     Arc<FrameStore>,
     i64,
     &'a Compositor,
@@ -5097,9 +5210,7 @@ fn read_export_frames(
     clock: Clock,
     start_qpc: i64,
     t0: f64,
-    span: f64,
-    regions: &[SpeedRegion],
-    cuts: &[Trim],
+    timeline: &TimelineMap,
     d_out: f64,
     out_w: u32,
     out_h: u32,
@@ -5116,8 +5227,8 @@ fn read_export_frames(
             break;
         }
         let t_out = (i as f64 / f64::from(fps)).min(d_out);
-        let t_src = t0 + output_to_source(t_out, span, regions, cuts);
-        let Some(idx) = nearest_idx(store.recs(), clock, start_qpc, t_src) else {
+        let t_src = t0 + timeline.output_to_source(t_out);
+        let Some(idx) = nearest_idx_paced(store.recs(), clock, start_qpc, t_src, fps) else {
             let _ = tx.send(Err("no frames".into()));
             break;
         };
@@ -6004,8 +6115,8 @@ mod tests {
         {
             let mut e = session.edited.lock().unwrap();
             e.frames = Some(store);
-            e.project = Some(project);
-            e.track = Some(track);
+            e.project = Some(Arc::new(project));
+            e.track = Some(Arc::new(track));
             e.start_qpc = 0;
         }
 

@@ -1091,13 +1091,17 @@ impl FrameStore {
         Ok(frame)
     }
 
+    /// The index of the nearest anchor (keyframe) at or before `i`, without decoding pixels.
+    pub fn anchor_index_near(&self, i: usize) -> Option<usize> {
+        self.index.get(i)?;
+        (0..=i).rev().find(|&k| self.index[k].is_anchor())
+    }
+
     /// The nearest frame at or before `i` that decodes on its own: as good as frame `i` for
     /// a thumbnail, and a fraction of the work. Leaves the cache alone.
     pub fn keyframe_near(&self, i: usize) -> Result<StoredFrame, String> {
-        self.index.get(i).ok_or("no such frame")?;
-        let k = (0..=i)
-            .rev()
-            .find(|&k| self.index[k].is_anchor())
+        let k = self
+            .anchor_index_near(i)
             .ok_or("frame store has no keyframe")?;
         let mut rs = self.read.lock().unwrap_or_else(|e| e.into_inner());
         let bgra = self.decode_anchor(&mut rs.file, k)?;
@@ -1107,12 +1111,24 @@ impl FrameStore {
     /// Decode an anchor record (raw or compressed keyframe) to BGRA.
     fn decode_anchor(&self, file: &mut File, k: usize) -> Result<Vec<u8>, String> {
         let rec = self.index[k];
+        let expected = (rec.w as usize)
+            .checked_mul(rec.h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "frame dimensions overflow".to_string())?;
         let mut payload = Vec::new();
         read_payload(file, &rec, &mut payload)?;
         if rec.flags & FLAG_COMPRESSED == 0 {
+            if payload.len() != expected {
+                return Err(format!(
+                    "raw frame length {} does not match {}x{}x4",
+                    payload.len(),
+                    rec.w,
+                    rec.h
+                ));
+            }
             return Ok(payload);
         }
-        let mut out = vec![0u8; rec.w as usize * rec.h as usize * 4];
+        let mut out = vec![0u8; expected];
         decode_frame(&payload, rec.w, rec.h, &mut out, false)?;
         Ok(out)
     }

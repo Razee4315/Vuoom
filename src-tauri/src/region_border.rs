@@ -59,15 +59,28 @@ mod imp {
                         return;
                     }
                 };
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(wndproc),
-                    hInstance: hinstance.into(),
-                    lpszClassName: class,
-                    hbrBackground: CreateSolidBrush(COLORREF(COLOR)),
-                    ..Default::default()
-                };
-                // 0 with ERROR_CLASS_ALREADY_EXISTS is fine on the second recording.
-                let _ = RegisterClassW(&wc);
+                static CLASS_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let registered = *CLASS_READY.get_or_init(|| {
+                    let brush = CreateSolidBrush(COLORREF(COLOR));
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(wndproc),
+                        hInstance: hinstance.into(),
+                        lpszClassName: class,
+                        hbrBackground: brush,
+                        ..Default::default()
+                    };
+                    if RegisterClassW(&wc) == 0 {
+                        // Release brush if registration failed so we never leak a GDI handle.
+                        let _ = windows::Win32::Graphics::Gdi::DeleteObject(brush.into());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !registered {
+                    let _ = tx.send(None);
+                    return;
+                }
 
                 let t = THICKNESS;
                 // Entirely OUTSIDE the region, so even a same-screen capture can't see them.

@@ -419,9 +419,14 @@ impl Pacer {
         self.hold_until = self.clock.now() + wait as i64;
     }
 
-    /// Whether something changed since the last frame out.
+    /// Whether something changed since the last frame out (including owed rows from a
+    /// backpressured `undelivered` frame so the final visible screen state is never lost).
     fn pending(&self) -> bool {
-        self.seen_image && (self.rows.is_some() || self.pointer_moved || self.last_sent.is_none())
+        self.seen_image
+            && (self.rows.is_some()
+                || self.pointer_moved
+                || !matches!(self.owed, Owed::Nothing)
+                || self.last_sent.is_none())
     }
 
     /// Whether the frame-rate cap allows a frame now.
@@ -433,12 +438,20 @@ impl Pacer {
         now >= self.hold_until && self.clock.seconds_between(last, now) >= self.interval
     }
 
-    /// How long the next acquire may wait: until a pending frame is due, else the usual.
+    /// How long the next acquire may wait: until a pending frame is due (honoring both the
+    /// FPS interval and backoff `hold_until` so backoff never spins a CPU core), else `ACQUIRE_MS`.
     fn wait_ms(&self) -> u32 {
         let Some(last) = self.last_sent.filter(|_| self.pending()) else {
             return ACQUIRE_MS;
         };
-        let left = self.interval - self.clock.seconds_between(last, self.clock.now());
+        let now = self.clock.now();
+        let pace_left = self.interval - self.clock.seconds_between(last, now);
+        let hold_left = if now < self.hold_until {
+            self.clock.seconds_between(now, self.hold_until)
+        } else {
+            0.0
+        };
+        let left = pace_left.max(hold_left);
         ((left * 1000.0).ceil().max(0.0) as u32).min(ACQUIRE_MS)
     }
 
@@ -533,7 +546,18 @@ impl Pacer {
         };
         self.presented = 0;
         self.pointer_moved = false;
-        self.last_sent = Some(now);
+        // Phase-preserving pacing advance: step `last_sent` in exact interval ticks when we
+        // woke slightly past the deadline, so millisecond timer rounding doesn't accumulate
+        // cumulative drift and lower effective FPS below 60 Hz.
+        let step_ticks = (self.interval * self.clock.freq() as f64).round() as i64;
+        self.last_sent = Some(match self.last_sent {
+            Some(prev)
+                if step_ticks > 0 && now >= prev + step_ticks && now < prev + step_ticks * 2 =>
+            {
+                prev + step_ticks
+            }
+            _ => now,
+        });
         self.last_frame_qpc = Some(qpc);
         Outcome::Frame(CapturedFrame {
             width: cw,

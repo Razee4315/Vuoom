@@ -4,7 +4,8 @@
 //! recent packed frame to each connected client via a `watch` channel, so a slow client
 //! never backs up the compositor. See `docs/05-Compositing-and-Preview.md`.
 
-use futures_util::SinkExt;
+use futures_util::future::{select, Either};
+use futures_util::{SinkExt, StreamExt};
 use std::io;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
@@ -121,20 +122,34 @@ async fn serve_client(stream: TcpStream, mut rx: watch::Receiver<Message>, token
             Err(err)
         }
     };
-    let mut ws = match tokio_tungstenite::accept_hdr_async(stream, check_token).await {
+    let ws = match tokio_tungstenite::accept_hdr_async(stream, check_token).await {
         Ok(ws) => ws,
         Err(e) => {
             tracing::debug!("preview handshake rejected: {e}");
             return;
         }
     };
-    while rx.changed().await.is_ok() {
+    let (mut write, mut read) = ws.split();
+    loop {
+        let should_send = {
+            let changed = std::pin::pin!(rx.changed());
+            let incoming = std::pin::pin!(read.next());
+            match select(changed, incoming).await {
+                Either::Left((Ok(()), _)) => true,
+                Either::Left((Err(_), _)) => break,
+                Either::Right((Some(Ok(Message::Close(_))) | Some(Err(_)) | None, _)) => break,
+                Either::Right((Some(Ok(_)), _)) => false,
+            }
+        };
+        if !should_send {
+            continue;
+        }
         // A cheap clone: the message's `Bytes` payload is shared, not copied.
         let frame = rx.borrow_and_update().clone();
         if frame.is_empty() {
             continue;
         }
-        if ws.send(frame).await.is_err() {
+        if write.send(frame).await.is_err() {
             break;
         }
     }

@@ -37,6 +37,14 @@ export class PreviewClient implements PreviewSource {
   private token = "";
   private reconnectTimer: number | undefined;
   private closed = true; // true once disconnect() is called, suppresses reconnects
+  private onVisibility = (): void => {
+    if (this.closed || document.hidden || this.ws || !this.port) return;
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    this.open();
+  };
 
   /** Bind the canvas frames will be drawn into. */
   attach(canvas: HTMLCanvasElement): void {
@@ -62,6 +70,7 @@ export class PreviewClient implements PreviewSource {
     this.port = port;
     this.token = token;
     this.closed = false;
+    document.addEventListener("visibilitychange", this.onVisibility);
     this.open();
   }
 
@@ -84,10 +93,10 @@ export class PreviewClient implements PreviewSource {
   }
 
   private scheduleReconnect(): void {
-    if (this.closed || this.reconnectTimer !== undefined || !this.port) return;
+    if (this.closed || this.reconnectTimer !== undefined || !this.port || document.hidden) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = undefined;
-      if (!this.closed) this.open();
+      if (!this.closed && !document.hidden) this.open();
     }, 1000);
   }
 
@@ -109,6 +118,7 @@ export class PreviewClient implements PreviewSource {
   /** Close the connection and stop reconnecting. */
   disconnect(): void {
     this.closed = true;
+    document.removeEventListener("visibilitychange", this.onVisibility);
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;
     this.pending = null;

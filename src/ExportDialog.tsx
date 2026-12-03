@@ -129,12 +129,14 @@ export function ExportDialog(props: {
   // the REAL clip aspect, not an assumed 16:9.
   const mp4Estimate = () => {
     const q = Math.min(100, Math.max(40, quality()));
-    const bpp = 0.04 + ((q - 40) / 60) * 0.16;
+    const base1080p30 = 2_600_000 + ((q - 40) / 60) * 11_900_000;
     const h = Math.round(outWidth() / Math.max(props.aspect || 16 / 9, 0.2));
-    const bits = outWidth() * h * fps() * bpp;
+    const pxScale = Math.max(0.05, (outWidth() * h) / (1920 * 1080)) ** 0.85;
+    const fpsScale = (Math.max(1, fps()) / 30) ** 0.75;
+    const bits = base1080p30 * pxScale * fpsScale;
     // Plus the AAC soundtrack (192 kbps) when it's included.
     const audioBytes = audioOn() ? 24_000 * outDur() : 0;
-    return Math.min(Math.max(bits, 1_000_000), 50_000_000) * (outDur() / 8) + audioBytes;
+    return Math.min(Math.max(bits, 1_500_000), 65_000_000) * (outDur() / 8) + audioBytes;
   };
 
   // Live size estimate: GIF and WebP sample-and-extrapolate (debounced + latest-wins
@@ -183,11 +185,14 @@ export function ExportDialog(props: {
     const f = format();
     if (f === "mp4") {
       // Keep framed 1080p takes (e.g. 2086x1174 with Subtle frame) at native 1:1 instead of
-      // clamping to 1920 and downscaling every screen pixel.
+      // clamping to 1920 and downscaling every screen pixel. Preserve native 24 fps cadence
+      // instead of forcing 30 fps (which creates uneven 3:2 repeated-frame judder).
+      const srcFps = full().fps;
+      const is24 = srcFps >= 20 && srcFps <= 26;
       const balancedWidth = widest() <= 2300 ? widest() : Math.min(widest(), 1920);
       return p === "readme"
-        ? { fps: 30, width: balancedWidth, quality: 85 }
-        : { fps: full().fps >= 50 ? 60 : 30, width: widest(), quality: 95 };
+        ? { fps: is24 ? 24 : 30, width: balancedWidth, quality: 85 }
+        : { fps: srcFps >= 50 ? 60 : is24 ? 24 : 30, width: widest(), quality: 95 };
     }
     if (f === "webp") {
       return p === "readme"

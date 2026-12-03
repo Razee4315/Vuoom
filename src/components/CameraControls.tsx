@@ -101,31 +101,54 @@ const CAMERA_FIRST_FRAME_TIMEOUT_MS = 4000;
 export function useCameraPreview(on: () => boolean) {
   const [url, setUrl] = createSignal<string | null>(null);
   const [starting, setStarting] = createSignal(false);
-  let timer = 0;
-  let startTimer = 0;
+  let timer: number | undefined;
+  let startTimer: number | undefined;
   let gen = 0;
+  let polling = false;
   const show = (next: string | null) => {
     const prev = url();
     setUrl(next);
     if (prev) URL.revokeObjectURL(prev);
   };
+  const clearPoll = () => {
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = undefined;
+  };
+  const schedule = (g: number) => {
+    clearPoll();
+    if (g !== gen || !polling || document.hidden) return;
+    timer = window.setTimeout(() => void poll(g), FRAME_POLL_MS);
+  };
   const poll = async (g: number) => {
+    timer = undefined;
+    if (g !== gen || !polling || document.hidden) return;
     try {
       const bytes = await invoke<ArrayBuffer>("camera_preview_frame");
-      if (g !== gen || bytes.byteLength === 0) return;
-      window.clearTimeout(startTimer);
-      show(URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" })));
-      setStarting(false);
+      if (g !== gen) return;
+      if (bytes.byteLength > 0) {
+        if (startTimer !== undefined) window.clearTimeout(startTimer);
+        show(URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" })));
+        setStarting(false);
+      }
     } catch {
       /* no frame yet */
+    } finally {
+      schedule(g);
     }
   };
+  const onVisibility = () => {
+    if (document.hidden) clearPoll();
+    else if (polling) schedule(gen);
+  };
+  document.addEventListener("visibilitychange", onVisibility);
   createEffect(() => {
     const active = on();
     const choice = { on: prefs.recordCamera(), device: prefs.cameraDevice() };
     const g = ++gen;
-    window.clearInterval(timer);
-    window.clearTimeout(startTimer);
+    polling = false;
+    clearPoll();
+    if (startTimer !== undefined) window.clearTimeout(startTimer);
+    startTimer = undefined;
     if (!active) {
       setStarting(false);
       show(null);
@@ -138,7 +161,8 @@ export function useCameraPreview(on: () => boolean) {
       .then(() => invoke("set_camera_preview", { on: true }))
       .then(() => {
         if (g !== gen) return;
-        timer = window.setInterval(() => void poll(g), FRAME_POLL_MS);
+        polling = true;
+        schedule(g);
         startTimer = window.setTimeout(() => {
           if (g === gen && !url()) setStarting(false);
         }, CAMERA_FIRST_FRAME_TIMEOUT_MS);
@@ -149,8 +173,10 @@ export function useCameraPreview(on: () => boolean) {
   });
   onCleanup(() => {
     gen++;
-    window.clearInterval(timer);
-    window.clearTimeout(startTimer);
+    polling = false;
+    document.removeEventListener("visibilitychange", onVisibility);
+    clearPoll();
+    if (startTimer !== undefined) window.clearTimeout(startTimer);
     show(null);
     void invoke("set_camera_preview", { on: false }).catch(() => undefined);
   });

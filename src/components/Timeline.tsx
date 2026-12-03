@@ -397,16 +397,16 @@ export default function Timeline() {
             <div class="tl-scroll" ref={ed.refs.tlScroll} onScroll={ed.invalidateTlRect}>
               <div class="tl-inner" ref={ed.refs.tlTrack} style={{ width: ed.trackWidth() }}>
                 <div class="tl-ruler">
-                  <For each={ed.tickMarks()}>
+                  <Index each={ed.tickMarks()}>
                     {(m) => (
-                      <span class="tl-tick" classList={{ major: m.major, mid: m.mid }} style={{ left: `${ed.pct(m.t)}%` }}>
+                      <span class="tl-tick" classList={{ major: m().major, mid: m().mid }} style={{ left: `${ed.pct(m().t)}%` }}>
                         <i />
-                        <Show when={m.major}>
-                          <b>{fmt(m.t)}</b>
+                        <Show when={m().major}>
+                          <b>{fmt(m().t)}</b>
                         </Show>
                       </span>
                     )}
-                  </For>
+                  </Index>
                 </div>
 
                 <Show when={layout.filmstrip()}>

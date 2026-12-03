@@ -1006,17 +1006,28 @@ export function createEditor() {
     });
   });
 
-  // Reconcile a fresh engine snapshot into the model: an item whose snapshot is UNCHANGED
-  // keeps its object reference (Solid <For> keeps that DOM row), a CHANGED item takes the
-  // fresh object (so its row re-renders), new ids append, missing ids drop. Result is
-  // ordered like the engine's list.
+  // Reconcile a fresh engine snapshot into the model in O(N) using an id Map + WeakMap
+  // serialization cache: unchanged items keep their object reference (Solid <For> keeps
+  // that DOM row), changed items take the fresh object, new ids append, missing ids drop.
+  const annJsonCache = new WeakMap<object, string>();
+  const annJson = (obj: object): string => {
+    let s = annJsonCache.get(obj);
+    if (s === undefined) {
+      s = JSON.stringify(obj);
+      annJsonCache.set(obj, s);
+    }
+    return s;
+  };
   const reconcileAnns = (next: AnnotationSet) => {
     const cur = anns();
-    const merge = <T extends { id: number }>(curList: T[], nextList: T[]): T[] =>
-      nextList.map((nu) => {
-        const old = curList.find((x) => x.id === nu.id);
-        return old && JSON.stringify(old) === JSON.stringify(nu) ? old : nu;
+    const merge = <T extends { id: number }>(curList: T[], nextList: T[]): T[] => {
+      const byId = new Map<number, T>();
+      for (const item of curList) byId.set(item.id, item);
+      return nextList.map((nu) => {
+        const old = byId.get(nu.id);
+        return old && annJson(old) === annJson(nu) ? old : nu;
       });
+    };
     setAnns({
       texts: merge(cur.texts, next.texts),
       arrows: merge(cur.arrows, next.arrows),
@@ -3780,11 +3791,13 @@ export function createEditor() {
   // The track's client rect, cached per gesture and invalidated on scroll/resize/scale.
   // getBoundingClientRect on every pointermove is the single hottest timeline cost.
   let tlRect: DOMRect | null = null;
+  const [tlScrollLeft, setTlScrollLeft] = createSignal(0);
   const refreshTlRect = () => {
     tlRect = (tlTrackEl ?? tlEl)?.getBoundingClientRect() ?? null;
   };
   const invalidateTlRect = () => {
     tlRect = null;
+    if (tlScrollEl) setTlScrollLeft(tlScrollEl.scrollLeft);
   };
   const timeFromClientX = (clientX: number) => {
     if (!tlRect) refreshTlRect();
@@ -4288,18 +4301,21 @@ export function createEditor() {
     if (s != null && s < fitPps()) setTlScale(null);
   });
   // While zoomed, keep the playhead on screen: when it leaves the visible span, jump the
-  // wrapper so the head sits ~40% from the left. Only fires on playhead change, so manual
-  // horizontal scrolling of a paused clip is never fought.
+  // wrapper so the head sits ~40% from the left. Uses cached tlScrollLeft/tlWidth instead of
+  // forcing synchronous DOM layout reads on every playback tick.
   createEffect(() => {
     const s = tlScale();
     const ph = playhead();
     if (s == null || !tlScrollEl) return;
     const x = ph * s;
-    const view = tlScrollEl.scrollLeft;
-    const w = tlScrollEl.clientWidth;
+    const view = untrack(tlScrollLeft);
+    const w = untrack(tlWidth);
+    if (w <= 0) return;
     if (x < view + 24 || x > view + w - 24) {
       const max = Math.max(0, duration() * s - w);
-      tlScrollEl.scrollLeft = Math.max(0, Math.min(x - w * 0.4, max));
+      const nextScroll = Math.max(0, Math.min(x - w * 0.4, max));
+      tlScrollEl.scrollLeft = nextScroll;
+      setTlScrollLeft(nextScroll);
     }
   });
   const tickStep = () => {
@@ -4313,14 +4329,26 @@ export function createEditor() {
     }
     return major;
   };
+  // Virtualized ruler ticks: render only the visible viewport window + overscan so a 1-hour
+  // recording zoomed to 200 px/s renders ~150 ticks instead of 36,001 DOM nodes.
   const tickMarks = () => {
     const d = duration();
     if (d <= 0) return [];
     const major = tickStep();
     const minor = minorStep(major);
+    const pps = pxPerSec();
+    const totalCount = Math.floor(d / minor + 1e-9);
+    let iStart = 0;
+    let iEnd = totalCount;
+    if (tlScale() != null && pps > 0 && tlWidth() > 0) {
+      const overscanPx = 240;
+      const tMin = Math.max(0, (tlScrollLeft() - overscanPx) / pps);
+      const tMax = Math.min(d, (tlScrollLeft() + tlWidth() + overscanPx) / pps);
+      iStart = Math.max(0, Math.floor(tMin / minor));
+      iEnd = Math.min(totalCount, Math.ceil(tMax / minor));
+    }
     const out: { t: number; major: boolean; mid: boolean }[] = [];
-    const count = Math.floor(d / minor + 1e-9);
-    for (let i = 0; i <= count; i++) {
+    for (let i = iStart; i <= iEnd; i++) {
       const t = i * minor;
       const ratio = t / major;
       const isMajor = Math.abs(ratio - Math.round(ratio)) < 1e-6;
@@ -4721,14 +4749,19 @@ export function createEditor() {
   // the take's frames. Recovery after a crash then restores the edits, not just the raw
   // recording. Cheap (a JSON write) and skipped while recording.
   const AUTOSAVE_MS = 8000;
+  let autosaveInFlight = false;
   const autosave = window.setInterval(() => {
-    if (!hasClip() || ownsScreen(recordFlow()) || editVersion === persistedVersion) return;
+    if (autosaveInFlight || !hasClip() || ownsScreen(recordFlow()) || editVersion === persistedVersion) return;
     const v = editVersion;
+    autosaveInFlight = true;
     invoke("persist_edits")
       .then(() => {
         persistedVersion = v;
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        autosaveInFlight = false;
+      });
   }, AUTOSAVE_MS);
   onCleanup(() => clearInterval(autosave));
 
@@ -4737,10 +4770,23 @@ export function createEditor() {
   // ResizeObserver that is swapped out when the element is re-created (e.g. a panel
   // collapsing and re-opening).
   const observers = new Map<string, ResizeObserver>();
-  const observe = (key: string, el: Element, cb: (entries?: ResizeObserverEntry[]) => void) => {
+  const observe = (
+    key: string,
+    el: Element,
+    cb: (entries?: ResizeObserverEntry[]) => void,
+    devicePixels = false,
+  ) => {
     observers.get(key)?.disconnect();
     const ro = new ResizeObserver((entries) => cb(entries));
-    ro.observe(el);
+    if (devicePixels) {
+      try {
+        ro.observe(el, { box: "device-pixel-content-box" });
+      } catch {
+        ro.observe(el);
+      }
+    } else {
+      ro.observe(el);
+    }
     observers.set(key, ro);
     cb();
   };
@@ -4768,7 +4814,7 @@ export function createEditor() {
           : Math.max(64, Math.round(w * (window.devicePixelRatio || 1)));
         setStagePhysWidth(phys);
       };
-      observe("stage", el, syncStage);
+      observe("stage", el, syncStage, true);
     },
     timeline: (el: HTMLDivElement) => {
       tlEl = el;

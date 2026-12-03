@@ -26,7 +26,18 @@ export default function Stage() {
   const ed = useEditor();
   const [stageZoom, setStageZoom] = createSignal<"fit" | "100%">("fit");
   const [cropLock, setCropLock] = createSignal<number | null>(null);
+  const [dpr, setDpr] = createSignal(Math.max(1, window.devicePixelRatio || 1));
   let viewportEl: HTMLDivElement | undefined;
+
+  // React to display scale changes when moving Vuoom between monitors (e.g. 100% <-> 150%/200%).
+  createEffect(() => {
+    const cur = dpr();
+    if (typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia(`(resolution: ${cur}dppx)`);
+    const onChange = () => setDpr(Math.max(1, window.devicePixelRatio || 1));
+    mq.addEventListener("change", onChange);
+    onCleanup(() => mq.removeEventListener("change", onChange));
+  });
 
   // Authoritative composited output pixel dimensions from editor clip state.
   const sourcePx = () => {
@@ -43,10 +54,7 @@ export default function Stage() {
   });
 
   // Exact fractional CSS width so 100% maps 1 output pixel -> 1 physical display pixel.
-  const actualCssWidth = () => {
-    const dpr = Math.max(1, window.devicePixelRatio || 1);
-    return `${sourcePx().w / dpr}px`;
-  };
+  const actualCssWidth = () => `${sourcePx().w / dpr()}px`;
 
   // Effective Fit scale as a percentage of native output pixels (so Frame On vs None is clear).
   const fitPercent = () => {

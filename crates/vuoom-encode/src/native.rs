@@ -28,7 +28,7 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// Palette index reserved for "pixel unchanged from the previous frame".
 const TRANSPARENT_INDEX: u8 = 255;
@@ -72,8 +72,92 @@ fn dither_offset(x: usize, y: usize) -> i32 {
     (rank * 2 - 63) * DITHER_SPREAD / 63
 }
 
-/// Box-filter downscale to `target_w`, preserving aspect ratio. Never upscales: returns a
-/// clone when `target_w` is zero or already ≥ the source width.
+/// Number of entries in the fast linear -> sRGB lookup table (8 KB, L1-cache resident,
+/// ~2.5x finer than the smallest sRGB step near zero so every `u8` round-trips bit-exact).
+const LIN_TO_SRGB_LUT_LEN: usize = 8192;
+const LIN_TO_SRGB_LUT_MAX: f32 = (LIN_TO_SRGB_LUT_LEN - 1) as f32;
+
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = i as f32 / 255.0;
+            *slot = if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
+}
+
+fn linear_to_srgb_lut() -> &'static [u8; LIN_TO_SRGB_LUT_LEN] {
+    static LUT: OnceLock<[u8; LIN_TO_SRGB_LUT_LEN]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0u8; LIN_TO_SRGB_LUT_LEN];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let lin = i as f32 / LIN_TO_SRGB_LUT_MAX;
+            let srgb = if lin <= 0.003_130_8 {
+                lin * 12.92
+            } else {
+                1.055 * lin.powf(1.0 / 2.4) - 0.055
+            };
+            *slot = (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+        t
+    })
+}
+
+#[inline]
+fn linear_to_srgb_u8(lut: &[u8; LIN_TO_SRGB_LUT_LEN], lin: f32) -> u8 {
+    let idx = (lin.clamp(0.0, 1.0) * LIN_TO_SRGB_LUT_MAX + 0.5) as usize;
+    lut[idx.min(LIN_TO_SRGB_LUT_LEN - 1)]
+}
+
+/// Precomputed exact fractional area-filter taps for one axis (`src` -> `dst`, `dst < src`).
+struct AreaAxis {
+    /// For each destination index `d`, `(src_start, weights_start, tap_count)`.
+    spans: Vec<(usize, usize, usize)>,
+    /// Flat array of normalized positive weights (each span sums to 1.0).
+    weights: Vec<f32>,
+}
+
+fn build_area_axis(src: usize, dst: usize) -> AreaAxis {
+    let scale = src as f64 / dst as f64;
+    let mut spans = Vec::with_capacity(dst);
+    let mut weights = Vec::with_capacity(dst * (scale.ceil() as usize + 2));
+    for d in 0..dst {
+        let x0 = d as f64 * scale;
+        let x1 = ((d + 1) as f64 * scale).min(src as f64);
+        let s0 = (x0.floor() as usize).min(src - 1);
+        let s1 = ((x1.ceil() as usize).max(s0 + 1)).min(src);
+        let w_start = weights.len();
+        let inv_span = 1.0 / (x1 - x0).max(1e-12);
+        let mut sum = 0.0f64;
+        for s in s0..s1 {
+            let lo = (s as f64).max(x0);
+            let hi = ((s + 1) as f64).min(x1);
+            let w = (hi - lo).max(0.0) * inv_span;
+            weights.push(w as f32);
+            sum += w;
+        }
+        if sum > 0.0 && (sum - 1.0).abs() > 1e-6 {
+            let norm = (1.0 / sum) as f32;
+            for w in &mut weights[w_start..] {
+                *w *= norm;
+            }
+        }
+        spans.push((s0, w_start, s1 - s0));
+    }
+    AreaAxis { spans, weights }
+}
+
+/// Separable linear-light area-filter downscale to `target_w`, preserving aspect ratio.
+/// Filters horizontal then vertical in premultiplied linear `f32` via precomputed sRGB<->linear
+/// LUTs so downscaled UI text and icons retain optical weight without darkening or thinning.
+/// Never upscales: returns a clone when `target_w` is zero or already ≥ the source width.
 #[must_use]
 pub fn downscale_rgba(src: &RgbaImage, target_w: u32) -> RgbaImage {
     if target_w == 0 || target_w >= src.width || src.width == 0 || src.height == 0 {
@@ -82,34 +166,85 @@ pub fn downscale_rgba(src: &RgbaImage, target_w: u32) -> RgbaImage {
     let (sw, sh) = (src.width as usize, src.height as usize);
     let dw = target_w as usize;
     let dh = ((u64::from(src.height) * u64::from(target_w)) / u64::from(src.width)).max(1) as usize;
-    let mut out = vec![0u8; dw * dh * 4];
 
-    for dy in 0..dh {
-        let sy0 = dy * sh / dh;
-        let sy1 = (((dy + 1) * sh / dh).max(sy0 + 1)).min(sh);
-        for dx in 0..dw {
-            let sx0 = dx * sw / dw;
-            let sx1 = (((dx + 1) * sw / dw).max(sx0 + 1)).min(sw);
-            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
-            for sy in sy0..sy1 {
-                let row = sy * sw;
-                for sx in sx0..sx1 {
-                    let i = (row + sx) * 4;
-                    r += u32::from(src.pixels[i]);
-                    g += u32::from(src.pixels[i + 1]);
-                    b += u32::from(src.pixels[i + 2]);
-                    a += u32::from(src.pixels[i + 3]);
-                    n += 1;
-                }
+    let s2l = srgb_to_linear_lut();
+    let l2s = linear_to_srgb_lut();
+    let x_axis = build_area_axis(sw, dw);
+    let y_axis = build_area_axis(sh, dh);
+
+    // Pass 1: horizontal downscale (`sw × sh` sRGB u8 -> `dw × sh` premultiplied linear f32).
+    let mut tmp = vec![0.0f32; dw * sh * 4];
+    let horiz_row = |sy: usize, dst_row: &mut [f32]| {
+        let src_row = &src.pixels[sy * sw * 4..(sy + 1) * sw * 4];
+        for (dx, &(s0, w0, count)) in x_axis.spans.iter().enumerate() {
+            let ws = &x_axis.weights[w0..w0 + count];
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for (k, &w) in ws.iter().enumerate() {
+                let i = (s0 + k) * 4;
+                let pa = f32::from(src_row[i + 3]) * (1.0 / 255.0);
+                let wa = w * pa;
+                r += s2l[usize::from(src_row[i])] * wa;
+                g += s2l[usize::from(src_row[i + 1])] * wa;
+                b += s2l[usize::from(src_row[i + 2])] * wa;
+                a += wa;
             }
-            let n = n.max(1);
-            let o = (dy * dw + dx) * 4;
-            out[o] = (r / n) as u8;
-            out[o + 1] = (g / n) as u8;
-            out[o + 2] = (b / n) as u8;
-            out[o + 3] = (a / n) as u8;
+            let o = dx * 4;
+            dst_row[o] = r;
+            dst_row[o + 1] = g;
+            dst_row[o + 2] = b;
+            dst_row[o + 3] = a;
+        }
+    };
+    if sw * sh >= 65_536 {
+        tmp.par_chunks_exact_mut(dw * 4)
+            .enumerate()
+            .for_each(|(sy, dst_row)| horiz_row(sy, dst_row));
+    } else {
+        for (sy, dst_row) in tmp.chunks_exact_mut(dw * 4).enumerate() {
+            horiz_row(sy, dst_row);
         }
     }
+
+    // Pass 2: vertical downscale (`dw × sh` premultiplied linear f32 -> `dw × dh` straight sRGB u8).
+    let mut out = vec![0u8; dw * dh * 4];
+    let vert_row = |dy: usize, dst_row: &mut [u8]| {
+        let (s0, w0, count) = y_axis.spans[dy];
+        let ws = &y_axis.weights[w0..w0 + count];
+        for dx in 0..dw {
+            let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let col = dx * 4;
+            for (k, &w) in ws.iter().enumerate() {
+                let i = (s0 + k) * dw * 4 + col;
+                r += tmp[i] * w;
+                g += tmp[i + 1] * w;
+                b += tmp[i + 2] * w;
+                a += tmp[i + 3] * w;
+            }
+            let o = dx * 4;
+            if a <= 1e-6 {
+                dst_row[o] = 0;
+                dst_row[o + 1] = 0;
+                dst_row[o + 2] = 0;
+                dst_row[o + 3] = 0;
+            } else {
+                let inv_a = 1.0 / a;
+                dst_row[o] = linear_to_srgb_u8(l2s, r * inv_a);
+                dst_row[o + 1] = linear_to_srgb_u8(l2s, g * inv_a);
+                dst_row[o + 2] = linear_to_srgb_u8(l2s, b * inv_a);
+                dst_row[o + 3] = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    };
+    if dw * sh >= 65_536 {
+        out.par_chunks_exact_mut(dw * 4)
+            .enumerate()
+            .for_each(|(dy, dst_row)| vert_row(dy, dst_row));
+    } else {
+        for (dy, dst_row) in out.chunks_exact_mut(dw * 4).enumerate() {
+            vert_row(dy, dst_row);
+        }
+    }
+
     RgbaImage::new(dw as u32, dh as u32, out)
 }
 
@@ -836,6 +971,53 @@ mod tests {
         let src = solid(2, 2, [0, 0, 0, 255]);
         let out = downscale_rgba(&src, 8);
         assert_eq!((out.width, out.height), (2, 2));
+    }
+
+    #[test]
+    fn srgb_linear_luts_round_trip_every_byte_exact() {
+        let s2l = srgb_to_linear_lut();
+        let l2s = linear_to_srgb_lut();
+        for v in 0..=255u8 {
+            assert_eq!(linear_to_srgb_u8(l2s, s2l[usize::from(v)]), v, "byte {v}");
+        }
+    }
+
+    #[test]
+    fn downscale_operates_in_linear_light_without_darkening() {
+        // 4x4 black/white checkerboard downscaled 2x: linear-light average of 0.0 and 1.0
+        // is 0.5 linear (~188 sRGB), whereas gamma-space averaging darkens to ~127.
+        let mut px = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                px.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let src = RgbaImage::new(4, 4, px);
+        let out = downscale_rgba(&src, 2);
+        assert_eq!((out.width, out.height), (2, 2));
+        for chunk in out.pixels.as_chunks::<4>().0 {
+            assert!(
+                (185..=191).contains(&chunk[0])
+                    && (185..=191).contains(&chunk[1])
+                    && (185..=191).contains(&chunk[2])
+                    && chunk[3] == 255,
+                "expected ~188 sRGB (50% linear luminance), got {chunk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn downscale_handles_non_integer_ratios_and_alpha() {
+        let src = solid(100, 50, [64, 128, 220, 255]);
+        let out = downscale_rgba(&src, 37);
+        assert_eq!((out.width, out.height), (37, 18));
+        assert!(out
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|&p| p == [64, 128, 220, 255]));
     }
 
     #[test]

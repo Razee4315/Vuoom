@@ -9,11 +9,12 @@ struct Uniforms {
     dst_min: vec2<f32>,    // destination rect min (pixels)
     dst_size: vec2<f32>,   // destination rect size (pixels)
     corner_px: f32,        // rounded-corner radius (pixels)
-    _pad: f32,
+    quality: f32,          // 0 = Export (full), 1 = Preview (fast), 2 = Software (single-tap)
     bg: vec4<f32>,         // backdrop stop 0 (straight RGBA)
     bg2: vec4<f32>,        // backdrop stop 1 (straight RGBA); == bg for a solid fill
     bg_dir: vec2<f32>,     // gradient axis (unit vector, output UV space, y down)
-    _pad2: vec2<f32>,
+    use_mips: f32,         // 1 = src_tex mip chain is valid for this frame
+    bg_use_mips: f32,      // 1 = bg_tex mip chain is valid
     prev_min: vec2<f32>,   // motion blur: source crop one exposure ago (min, normalized)
     prev_size: vec2<f32>,  // ...and its size
     blur: f32,             // 1 = smear from prev_* to src_*, 0 = a single sample
@@ -21,7 +22,7 @@ struct Uniforms {
     bg_scale: vec2<f32>,   // the picture's visible UV extent, so it covers the frame
     shadow: vec4<f32>,     // the recording's shadow: offset x, y, blur (pixels), strength
     taps: vec2<f32>,       // samples across and down per output pixel (1 = a single sample)
-    src_dims: vec2<f32>,   // source texture width, height (0 on software adapter -> fast bilinear)
+    src_dims: vec2<f32>,   // source texture width, height (pixels)
     mosaic: array<vec4<f32>, 8>, // rects where the picture shows as blocks: x, y, w, h (pixels)
     mosaic_count: f32,
     mosaic_px: f32,        // a block's side (pixels)
@@ -63,26 +64,9 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
-// Linear 2-stop backdrop at this pixel. Projects the output UV onto the gradient axis and
-// normalizes by the axis's extent across the unit frame, so the stops land on opposite
-// corners for a diagonal direction. Solid fills pass bg2 == bg, so the mix is a no-op.
-fn backdrop(uv: vec2<f32>) -> vec4<f32> {
-    if u.bg_image > 0.5 {
-        // The picture, centered and scaled to cover the frame.
-        let st = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) * u.bg_scale;
-        return textureSampleLevel(bg_tex, src_samp, st, 0.0);
-    }
-    let d = u.bg_dir;
-    // Projected span of the [0,1]^2 frame onto d: [pmin, pmax], length |dx| + |dy|.
-    let pmin = min(0.0, d.x) + min(0.0, d.y);
-    let pmax = max(0.0, d.x) + max(0.0, d.y);
-    let denom = max(pmax - pmin, 1e-6);
-    let t = clamp((dot(uv, d) - pmin) / denom, 0.0, 1.0);
-    return mix(u.bg, u.bg2, t);
-}
-
-// Exact linear -> sRGB transfer for final output encoding. Source textures use hardware
-// Bgra8UnormSrgb so the TMU decodes sRGB -> linear before bilinear filtering at zero ALU cost.
+// Exact linear -> sRGB transfer for final output encoding. Source and backdrop textures use
+// hardware Bgra8UnormSrgb so the TMU decodes sRGB -> linear before bilinear/trilinear
+// filtering at zero ALU cost.
 fn linear_to_srgb_c(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
@@ -95,6 +79,32 @@ fn linear_to_srgb(c: vec4<f32>) -> vec4<f32> {
         linear_to_srgb_c(c.z),
         clamp(c.w, 0.0, 1.0),
     );
+}
+
+// Linear 2-stop backdrop at this pixel. Projects the output UV onto the gradient axis and
+// normalizes by the axis's extent across the unit frame, so the stops land on opposite
+// corners for a diagonal direction. Solid fills pass bg2 == bg, so the mix is a no-op.
+// Picture backdrops use a linear-light mip chain so scaled wallpapers never shimmer.
+fn backdrop(uv: vec2<f32>) -> vec4<f32> {
+    if u.bg_image > 0.5 {
+        // The picture, centered and scaled to cover the frame.
+        let st = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) * u.bg_scale;
+        var lod = 0.0;
+        if u.bg_use_mips > 0.5 {
+            let bg_dims = vec2<f32>(textureDimensions(bg_tex, 0));
+            let bg_span = (u.bg_scale / max(u.out_size, vec2<f32>(1.0))) * bg_dims;
+            let max_mip = f32(textureNumLevels(bg_tex) - 1u);
+            lod = clamp(log2(max(max(bg_span.x, bg_span.y), 1.0)), 0.0, max_mip);
+        }
+        return linear_to_srgb(textureSampleLevel(bg_tex, src_samp, st, lod));
+    }
+    let d = u.bg_dir;
+    // Projected span of the [0,1]^2 frame onto d: [pmin, pmax], length |dx| + |dy|.
+    let pmin = min(0.0, d.x) + min(0.0, d.y);
+    let pmax = max(0.0, d.x) + max(0.0, d.y);
+    let denom = max(pmax - pmin, 1e-6);
+    let t = clamp((dot(uv, d) - pmin) / denom, 0.0, 1.0);
+    return mix(u.bg, u.bg2, t);
 }
 
 // Lanczos-2 kernel weight (normalized distance x in [0, 2)).
@@ -147,41 +157,72 @@ fn sample_catmull_rom_linear(uv: vec2<f32>) -> vec4<f32> {
 }
 
 // High-acuity source sampler returning hardware linear-light RGBA:
-// - Software adapter or motion-blur smear: fast single hardware-linearized bilinear tap
-//   (prevents 12x9=108 fetches during zoom/pan motion blur).
-// - 1:1 unmodified pixels: exact single tap (bit-exact after linear_to_srgb round-trip).
-// - Zoomed in (upscaling): 9-tap linear-light Catmull-Rom bicubic, smoothly blended near 1:1.
-// - Shrunk (downscaling): true linear-light Lanczos-2 (reaching negative sharpening lobes
-//   when tx/ty >= 3) so thin UI strokes stay crisp inside framed/scaled exports.
+// - Software adapter (`u.quality > 1.5`): single hardware-linearized tap (trilinear mip when
+//   heavily downscaled `span_px > 2.2` and mip chain is valid).
+// - Preview mode (`u.quality > 0.5`): fast bilinear upscale, 4-tap linear-light area filter
+//   on downscale combined with mipmaps when `span_px > 2.2`.
+// - Motion-blur smear: 1-tap or 4-tap area filter (with mipmaps when `span_px > 2.2`) so
+//   the 12-tap shutter loop stays fast without aliasing.
+// - Export 1:1 unmodified pixels: exact single tap (bit-exact after linear_to_srgb round-trip).
+// - Export zoomed in (upscaling): 9-tap linear-light Catmull-Rom bicubic, smoothly blended
+//   near 1:1.
+// - Export shrunk (downscaling): linear-light Lanczos-2 at mip 0 for 1x-2.2x (razor-sharp
+//   UI text), smoothly engaging the linear-light mip chain above 2.2x (`log2(span * 0.5)`)
+//   combined with Lanczos-2 so heavy downscales (4K -> 720p/GIF) have zero Moire shimmer.
 fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
     let nx = i32(u.taps.x);
     let ny = i32(u.taps.y);
-    // Software rasterizer fallback passes src_dims == (0, 0) for fast single-tap path.
-    if u.src_dims.x <= 0.5 || u.src_dims.y <= 0.5 {
-        return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+    let dims = max(u.src_dims, vec2<f32>(1.0));
+    let span_px = span * dims;
+    let max_span = max(span_px.x, span_px.y);
+    let min_span = min(span_px.x, span_px.y);
+
+    var mip_lod = 0.0;
+    var mip_lod_single = 0.0;
+    if u.use_mips > 0.5 && max_span > 2.2 {
+        let max_mip = f32(textureNumLevels(src_tex) - 1u);
+        if max_mip > 0.0 {
+            mip_lod = clamp(log2(max_span * 0.5), 0.0, max_mip);
+            mip_lod_single = clamp(log2(max_span), 0.0, max_mip);
+        }
+    }
+
+    // Software rasterizer fast path: single hardware/trilinear tap.
+    if u.quality > 1.5 || u.src_dims.x <= 0.5 || u.src_dims.y <= 0.5 {
+        return textureSampleLevel(src_tex, src_samp, uv, mip_lod_single);
     }
     // During motion-blur smears, the 12-tap shutter loop already averages along the motion
     // vector — never invoke 9-tap Catmull-Rom inside it.
     if u.blur > 0.5 {
         if nx <= 1 && ny <= 1 {
-            return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+            return textureSampleLevel(src_tex, src_samp, uv, mip_lod_single);
         }
         let half_s = span * 0.25;
         return 0.25 * (
-            textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, -half_s.y), 0.0)
-            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, -half_s.y), 0.0)
-            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, half_s.y), 0.0)
-            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, half_s.y), 0.0)
+            textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, -half_s.y), mip_lod)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, -half_s.y), mip_lod)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, half_s.y), mip_lod)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, half_s.y), mip_lod)
         );
     }
-
-    let span_px = span * u.src_dims;
-    let max_span = max(span_px.x, span_px.y);
-    let min_span = min(span_px.x, span_px.y);
 
     // Exact 1:1: zero resampling.
     if nx <= 1 && ny <= 1 && abs(span_px.x - 1.0) <= 0.025 && abs(span_px.y - 1.0) <= 0.025 {
         return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+    }
+
+    // Interactive Preview quality: fast bilinear upscale, 4-tap mip-assisted area downscale.
+    if u.quality > 0.5 {
+        if max_span <= 1.03 && nx <= 1 && ny <= 1 {
+            return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+        }
+        let half_s = span * 0.25;
+        return 0.25 * (
+            textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, -half_s.y), mip_lod)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, -half_s.y), mip_lod)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, half_s.y), mip_lod)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, half_s.y), mip_lod)
+        );
     }
 
     // Zoom upscaling: crisp linear-light Catmull-Rom bicubic, smoothly blended into 1:1
@@ -196,14 +237,15 @@ fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
         return cr;
     }
 
-    // Mild or strong downscaling: linear-light Lanczos-2 weighted sampling across the footprint.
+    // Mild or strong downscaling: linear-light Lanczos-2 weighted sampling across the footprint
+    // at mip 0 for 1x-2.2x, or mip `mip_lod` above 2.2x for zero Moire shimmer.
     let tx = select(clamp(nx, 2, 4), 1, span_px.x <= 1.03 && nx <= 1);
     let ty = select(clamp(ny, 2, 4), 1, span_px.y <= 1.03 && ny <= 1);
     if tx <= 1 && ty <= 1 {
         if min_span < 0.98 {
             return sample_catmull_rom_linear(uv);
         }
-        return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+        return textureSampleLevel(src_tex, src_samp, uv, mip_lod_single);
     }
 
     var acc = vec4<f32>(0.0);
@@ -220,7 +262,7 @@ fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
             let wx = select(lanczos2(ux), 1.0, tx <= 1);
             let w = wx * wy;
             let at = uv + vec2<f32>(ux, uy) * span;
-            acc = acc + textureSampleLevel(src_tex, src_samp, at, 0.0) * w;
+            acc = acc + textureSampleLevel(src_tex, src_samp, at, mip_lod) * w;
             total_w = total_w + w;
         }
     }

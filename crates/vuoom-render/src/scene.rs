@@ -362,8 +362,44 @@ fn click_marks(out: &mut Vec<ResolvedHighlight>, style: ClickStyle, c: [f64; 2],
 /// Motion blur's exposure: the camera movement over this much time before a frame is
 /// smeared across it (a 180 degree shutter at 60 fps, keeping slow zooms and pans crisp).
 pub const BLUR_EXPOSURE: f64 = 1.0 / 120.0;
+/// Shortest allowed adaptive motion-blur shutter (180° at 120 fps).
+pub const MIN_SHUTTER_DT: f64 = 1.0 / 240.0;
+/// Longest allowed adaptive motion-blur shutter (~20.8 ms) so fast speed-ups (4×+) and
+/// low-fps GIF exports keep natural motion blur without turning into unreadable smears.
+pub const MAX_SHUTTER_DT: f64 = 1.0 / 48.0;
 /// Camera movement over the exposure below this many output pixels isn't blurred.
 const BLUR_MIN_PX: f64 = 1.5;
+
+/// Compute the 180° cinematic shutter duration (in source seconds) for the effective output
+/// frame rate and active speed multiplier, clamped to `[MIN_SHUTTER_DT, MAX_SHUTTER_DT]`.
+///
+/// - At 60 fps, 1× speed: `1/120 s` (matches [`BLUR_EXPOSURE`]).
+/// - At 30 fps, 1× speed or 60 fps, 2× speed: `1/60 s`.
+/// - At 120 fps, 1× speed: `1/240 s`.
+/// - At 4×+ speed or low GIF framerates: clamped at [`MAX_SHUTTER_DT`].
+#[must_use]
+pub fn shutter_dt(output_fps: f64, speed_factor: f64) -> f64 {
+    let fps = if output_fps.is_finite() && output_fps > 1.0 {
+        output_fps
+    } else {
+        60.0
+    };
+    let speed = if speed_factor.is_finite() && speed_factor > 0.0 {
+        speed_factor
+    } else {
+        1.0
+    };
+    (0.5 * speed / fps).clamp(MIN_SHUTTER_DT, MAX_SHUTTER_DT)
+}
+
+/// Active speed-region multiplier at source time `t`, or `1.0` when playing at normal speed.
+fn speed_factor_at(project: &Project, t: f64) -> f64 {
+    project
+        .speed_regions
+        .iter()
+        .find(|r| t >= r.start && t < r.end && r.factor.is_finite() && r.factor > 0.0)
+        .map_or(1.0, |r| r.factor)
+}
 
 /// Everything the compositor draws for one output frame.
 #[derive(Debug, Clone, PartialEq)]
@@ -489,8 +525,8 @@ fn fade(color: Color, opacity: f64) -> Color {
     color.with_alpha(color.a * opacity as f32)
 }
 
-/// Where the camera's crop was one [`BLUR_EXPOSURE`] before `t`, if motion blur is on and
-/// the move since then shows (some corner moved at least [`BLUR_MIN_PX`] in the output).
+/// Where the camera's crop was one adaptive shutter duration before `t`, if motion blur is
+/// on and the move since then shows (some corner moved at least [`BLUR_MIN_PX`] in the output).
 fn blur_origin(
     project: &Project,
     camera: &CameraTrack,
@@ -498,11 +534,13 @@ fn blur_origin(
     out_w: u32,
     out_h: u32,
     t: f64,
+    output_fps: f64,
 ) -> Option<NormRect> {
     if !project.motion_blur {
         return None;
     }
-    let cam = camera.at((t - BLUR_EXPOSURE).max(0.0));
+    let dt = shutter_dt(output_fps, speed_factor_at(project, t));
+    let cam = camera.at((t - dt).max(0.0));
     let content = project.effective_source_dims();
     let before = compute_layout(out_w, out_h, &project.frame, &cam, project.crop, content);
     let (prev, cur, dst) = (before.src_rect, layout.src_rect, layout.dst_rect);
@@ -519,7 +557,8 @@ fn blur_origin(
     (most >= BLUR_MIN_PX).then_some(prev)
 }
 
-/// Build the draw list for `project` at source time `t` (seconds), at the given output size.
+/// Build the draw list for `project` at source time `t` (seconds), at the given output size,
+/// using `project.source.fps` (defaulting to 60 fps) to size the 180° motion-blur shutter.
 #[must_use]
 pub fn build_scene(
     project: &Project,
@@ -528,10 +567,29 @@ pub fn build_scene(
     out_h: u32,
     t: f64,
 ) -> Scene {
+    let fps = if project.source.fps.is_finite() && project.source.fps > 1.0 {
+        project.source.fps
+    } else {
+        60.0
+    };
+    build_scene_with_fps(project, camera, out_w, out_h, t, fps)
+}
+
+/// Build the draw list for `project` at source time `t` (seconds), scaling the 180°
+/// motion-blur shutter cleanly for the caller's `output_fps` and any active speed region.
+#[must_use]
+pub fn build_scene_with_fps(
+    project: &Project,
+    camera: &CameraTrack,
+    out_w: u32,
+    out_h: u32,
+    t: f64,
+    output_fps: f64,
+) -> Scene {
     let cam = camera.at(t);
     let content = project.effective_source_dims();
     let layout = compute_layout(out_w, out_h, &project.frame, &cam, project.crop, content);
-    let blur_from = blur_origin(project, camera, &layout, out_w, out_h, t);
+    let blur_from = blur_origin(project, camera, &layout, out_w, out_h, t, output_fps);
     let ow = f64::from(out_w);
     let oh = f64::from(out_h);
 
@@ -1267,6 +1325,54 @@ mod tests {
         p.motion_blur = false;
         let still = |k: i32| at(&p, f64::from(k) * 0.05).blur_from.is_none();
         assert!((10..40).all(still));
+    }
+
+    #[test]
+    fn adaptive_shutter_scales_with_fps_and_speed_and_clamps() {
+        assert!((shutter_dt(60.0, 1.0) - BLUR_EXPOSURE).abs() < 1e-12);
+        assert!((shutter_dt(30.0, 1.0) - 1.0 / 60.0).abs() < 1e-12);
+        assert!((shutter_dt(120.0, 1.0) - MIN_SHUTTER_DT).abs() < 1e-12);
+        assert!((shutter_dt(60.0, 2.0) - 1.0 / 60.0).abs() < 1e-12);
+        // Fast speed-ups and low GIF framerates clamp instead of smearing.
+        assert!((shutter_dt(60.0, 8.0) - MAX_SHUTTER_DT).abs() < 1e-12);
+        assert!((shutter_dt(15.0, 1.0) - MAX_SHUTTER_DT).abs() < 1e-12);
+        assert!((shutter_dt(60.0, 0.25) - MIN_SHUTTER_DT).abs() < 1e-12);
+
+        // Inside a 2x speed region, the shutter spans wider camera motion than at 1x,
+        // while still respecting the upper clamp.
+        let mut p = project_with_text();
+        let zoom = vuoom_zoom::ZoomKeyframe {
+            start: 1.0,
+            end: 4.0,
+            amount: 2.0,
+            mode: vuoom_zoom::ZoomMode::Manual {
+                pos: DVec2::new(0.3, 0.3),
+            },
+            edge_snap_ratio: 0.0,
+            style: vuoom_zoom::ZoomStyle::default(),
+        };
+        let track = vuoom_zoom::simulate(&[], &[zoom], 5.0, 60.0, &p.zoom_config);
+        let t = (20..40)
+            .map(|k| f64::from(k) * 0.05)
+            .find(|&t| {
+                build_scene_with_fps(&p, &track, 1000, 1000, t, 60.0)
+                    .blur_from
+                    .is_some()
+            })
+            .expect("moving frame during zoom");
+        let s1 = build_scene_with_fps(&p, &track, 1000, 1000, t, 60.0);
+        p.speed_regions.push(vuoom_project::SpeedRegion {
+            start: 0.0,
+            end: 5.0,
+            factor: 2.0,
+        });
+        let s2 = build_scene_with_fps(&p, &track, 1000, 1000, t, 60.0);
+        let d1 = (s1.blur_from.unwrap().w - s1.layout.src_rect.w).abs();
+        let d2 = (s2.blur_from.unwrap().w - s2.layout.src_rect.w).abs();
+        assert!(
+            d2 > d1,
+            "2x speed shutter should span more motion: {d2} vs {d1}"
+        );
     }
 
     #[test]

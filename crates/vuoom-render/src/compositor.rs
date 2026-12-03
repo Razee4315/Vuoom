@@ -6,15 +6,19 @@
 //! `new()` returns `None` when no GPU adapter is available (e.g. a CI runner without a
 //! GPU), so tests skip gracefully rather than fail.
 
+use crate::cursor::{offset_polygon, pointer_parts, ARROW};
 use crate::scene::{ResolvedCaption, ResolvedCursor, ResolvedHighlight, Scene, MAX_MOSAICS};
-use crate::shapes::{build_shape_vertices, cursor_scale, pointer_vertices, ShapeVertex};
+use crate::shapes::{
+    cursor_scale, fill_pointer_vertices, fill_shape_vertices, ShapeVertex, CURSOR_BODY,
+    CURSOR_HALO, CURSOR_HALO_RADIUS, CURSOR_LIGHT_OUTLINE, CURSOR_OUTLINE, CURSOR_OUTLINE_GROW,
+    CURSOR_SHADOW, CURSOR_SHADOW_GROW, CURSOR_SHADOW_SHIFT, DOT_RADIUS,
+};
 use glyphon::{
     fontdb, Attrs, Buffer as TextBuffer, Cache as GlyphCache, Color as GlyphColor, Family,
     FontSystem, Metrics, Resolution, Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds,
     TextRenderer, Viewport, Weight,
 };
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -41,13 +45,33 @@ fn load_bundled_fonts(font_system: &mut FontSystem) {
     }
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct LabelKey {
     text: String,
     font: String,
     font_px_bits: u32,
     bold: bool,
     italic: bool,
+}
+
+impl LabelKey {
+    fn matches(&self, label: &crate::scene::ResolvedText) -> bool {
+        self.font_px_bits == (label.font_px as f32).to_bits()
+            && self.bold == label.bold
+            && self.italic == label.italic
+            && self.font == label.font
+            && self.text == label.text
+    }
+
+    fn from_label(label: &crate::scene::ResolvedText) -> Self {
+        Self {
+            text: label.text.clone(),
+            font: label.font.clone(),
+            font_px_bits: (label.font_px as f32).to_bits(),
+            bold: label.bold,
+            italic: label.italic,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -60,6 +84,17 @@ struct CaptionKey {
     from_top: bool,
 }
 
+impl CaptionKey {
+    fn matches(&self, c: &ResolvedCaption) -> bool {
+        self.font_px == c.font_px
+            && self.max_w == c.max_w
+            && self.center_x == c.center_x
+            && self.edge_y == c.edge_y
+            && self.from_top == c.from_top
+            && self.text == c.text
+    }
+}
+
 const MAX_LABEL_CACHE: usize = 64;
 
 struct TextState {
@@ -68,8 +103,21 @@ struct TextState {
     atlas: TextAtlas,
     viewport: Viewport,
     renderer: TextRenderer,
-    label_cache: HashMap<LabelKey, TextBuffer>,
+    label_cache: Vec<(LabelKey, TextBuffer)>,
     caption_cache: Option<(CaptionKey, CaptionText)>,
+}
+
+/// Rendering quality preset: interactive [`RenderQuality::Preview`] skips expensive motion
+/// blur and uses a lighter 4-tap mip-assisted area filter for snappy scrubbing, while
+/// [`RenderQuality::Export`] (the default) uses full cinematic quality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderQuality {
+    /// Low-latency interactive preview (no motion blur, 4-tap area filter + mipmaps).
+    Preview,
+    /// Full cinematic export quality (default): 12-tap motion blur, Catmull-Rom upscale,
+    /// linear-light Lanczos-2 + mipmaps.
+    #[default]
+    Export,
 }
 
 /// The backdrop fill for the area behind/around the framed recording: a linear 2-stop
@@ -112,11 +160,15 @@ struct Uniforms {
     dst_min: [f32; 2],
     dst_size: [f32; 2],
     corner_px: f32,
-    _pad: f32,
+    /// 0.0 = Export (full), 1.0 = Preview (fast), 2.0 = Software (single-tap).
+    quality: f32,
     bg: [f32; 4],
     bg2: [f32; 4],
     bg_dir: [f32; 2],
-    _pad2: [f32; 2],
+    /// 1.0 when `src_tex` mip levels are generated and valid for this frame.
+    use_mips: f32,
+    /// 1.0 when `bg_tex` has a valid mipmap chain.
+    bg_use_mips: f32,
     /// Motion blur: the source crop one exposure ago (equal to `src_*` when still).
     prev_min: [f32; 2],
     prev_size: [f32; 2],
@@ -130,14 +182,128 @@ struct Uniforms {
     shadow: [f32; 4],
     /// Samples across and down per output pixel (see [`area_taps`]).
     taps: [f32; 2],
-    /// Source texture dimensions (pixels); `[0.0, 0.0]` on software adapters to keep the
-    /// fast single-tap path.
+    /// Source texture dimensions (pixels).
     src_dims: [f32; 2],
     /// Rects (x, y, w, h in output pixels) where the picture shows as blocks.
     mosaic: [[f32; 4]; MAX_MOSAICS],
     mosaic_count: f32,
     mosaic_px: f32,
     _pad4: [f32; 2],
+}
+
+/// Lightweight GPU linear-light mipmap downsample shader (`Bgra8UnormSrgb` -> `Bgra8UnormSrgb`).
+/// Hardware TMU decodes sRGB -> linear before bilinear 2x2 filtering and ROP encodes linear -> sRGB.
+const MIP_BLIT_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let xy = corners[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(xy, 0.0, 1.0);
+    out.uv = vec2<f32>(xy.x * 0.5 + 0.5, -xy.y * 0.5 + 0.5);
+    return out;
+}
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSampleLevel(src_tex, src_samp, in.uv, 0.0);
+}
+"#;
+
+/// GPU linear-light mipmap blit pipeline (present whenever `Bgra8UnormSrgb` supports
+/// `RENDER_ATTACHMENT` + linear filtering on the active adapter).
+struct MipBlitPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+}
+
+/// Cap mip chain depth at 8 levels (covers up to 128x downscaling with minimal pass overhead).
+const MAX_MIP_LEVELS: u32 = 8;
+
+fn mip_count_for(w: u32, h: u32, enabled: bool) -> u32 {
+    if !enabled || (w <= 1 && h <= 1) {
+        return 1;
+    }
+    (w.max(h).ilog2() + 1).min(MAX_MIP_LEVELS)
+}
+
+fn build_mip_passes(
+    device: &wgpu::Device,
+    mip_blit: &MipBlitPipeline,
+    sampler: &wgpu::Sampler,
+    tex: &wgpu::Texture,
+    mip_levels: u32,
+) -> Vec<(wgpu::TextureView, wgpu::BindGroup)> {
+    let mut passes = Vec::with_capacity(mip_levels.saturating_sub(1) as usize);
+    if mip_levels <= 1 {
+        return passes;
+    }
+    let views: Vec<wgpu::TextureView> = (0..mip_levels)
+        .map(|lvl| {
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("vuoom-mip-level"),
+                base_mip_level: lvl,
+                mip_level_count: Some(1),
+                ..Default::default()
+            })
+        })
+        .collect();
+    for lvl in 1..mip_levels as usize {
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vuoom-mip-blit-bg"),
+            layout: &mip_blit.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&views[lvl - 1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        passes.push((views[lvl].clone(), bg));
+    }
+    passes
+}
+
+fn encode_mip_passes(
+    encoder: &mut wgpu::CommandEncoder,
+    mip_blit: &MipBlitPipeline,
+    passes: &[(wgpu::TextureView, wgpu::BindGroup)],
+) {
+    for (dst_view, bg) in passes {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vuoom-mip-blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&mip_blit.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 /// Spare capacity left on a composited frame's buffer, for a trailer appended in place.
@@ -296,12 +462,41 @@ struct PointerSprite {
     /// Its size at full resolution (after any shrinking to [`POINTER_MAX`]).
     width: u32,
     height: u32,
+    /// CPU-side premultiplied BGRA mip chain (same data uploaded to `_tex`), reused by the
+    /// plain-1:1 CPU cursor fast path so custom OS cursor sprites avoid GPU upload/readback.
+    levels: Vec<(Vec<u8>, u32, u32)>,
     ubuf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
-/// Premultiply BGRA pixels by their alpha, so filtering never bleeds the color of fully
-/// transparent pixels (often black) into the edges.
+#[inline]
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    let x = f32::from(v) * (1.0 / 255.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_f32(lin: f32) -> f32 {
+    if lin <= 0.0 {
+        return 0.0;
+    }
+    if lin >= 1.0 {
+        return 1.0;
+    }
+    if lin <= 0.003_130_8 {
+        lin * 12.92
+    } else {
+        (1.055 * lin.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
+/// Premultiply straight BGRA pixels by their alpha, so filtering never bleeds the color of
+/// fully transparent pixels (often black) into the edges.
+#[cfg(test)]
 fn premultiply(px: &mut [u8]) {
     for p in px.as_chunks_mut::<4>().0 {
         let a = u32::from(p[3]);
@@ -311,41 +506,85 @@ fn premultiply(px: &mut [u8]) {
     }
 }
 
-/// Half the size of a `w`×`h` premultiplied BGRA picture, averaging each 2×2 block (an odd
-/// last row or column is left out, as a GPU does). Never below 1×1.
-fn halve(px: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+/// Half the size of a `w`×`h` premultiplied linear-light `f32` BGRA picture by averaging each
+/// 2×2 block (dropping an odd last row/column, matching GPU mip sizing). Never below 1×1.
+fn halve_linear(px: &[[f32; 4]], w: u32, h: u32) -> (Vec<[f32; 4]>, u32, u32) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let (w, h) = (w as usize, h as usize);
-    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
+    let (wu, hu) = (w as usize, h as usize);
+    let mut out = Vec::with_capacity(nw as usize * nh as usize);
     for y in 0..nh as usize {
-        let rows = [(y * 2).min(h - 1), (y * 2 + 1).min(h - 1)];
+        let rows = [(y * 2).min(hu - 1), (y * 2 + 1).min(hu - 1)];
         for x in 0..nw as usize {
-            let cols = [(x * 2).min(w - 1), (x * 2 + 1).min(w - 1)];
-            for c in 0..4 {
-                let mut sum = 0u32;
-                for row in rows {
-                    for col in cols {
-                        sum += u32::from(px[(row * w + col) * 4 + c]);
-                    }
+            let cols = [(x * 2).min(wu - 1), (x * 2 + 1).min(wu - 1)];
+            let mut acc = [0.0f32; 4];
+            for row in rows {
+                for col in cols {
+                    let p = px[row * wu + col];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                    acc[3] += p[3];
                 }
-                out.push(((sum + 2) / 4) as u8);
             }
+            out.push([acc[0] * 0.25, acc[1] * 0.25, acc[2] * 0.25, acc[3] * 0.25]);
         }
     }
     (out, nw, nh)
 }
 
-/// A premultiplied picture and its mip chain, from its full size down to 1×1, the first
-/// level shrunk until its longest side fits `max`.
-fn mip_chain(mut px: Vec<u8>, mut w: u32, mut h: u32, max: u32) -> Vec<(Vec<u8>, u32, u32)> {
-    while w.max(h) > max {
-        (px, w, h) = halve(&px, w, h);
+/// Encode a premultiplied linear-light `f32` BGRA mip level to premultiplied `Bgra8Unorm`
+/// bytes for `sprite.wgsl` (`PREMULTIPLIED_ALPHA_BLENDING` into `Rgba8Unorm`).
+/// Unpremultiplying in linear light, converting linear -> sRGB, and scaling by alpha preserves
+/// optical luminance across mip levels (no mipmap darkening) while keeping translucent edges
+/// and drop shadows fringe-free over both light and dark backgrounds.
+fn encode_linear_premul_bgra8(px: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(px.len() * 4);
+    for &p in px {
+        let a = p[3].clamp(0.0, 1.0);
+        if a <= 1e-6 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let inv_a = 1.0 / a;
+            let b = (linear_to_srgb_f32(p[0] * inv_a) * a * 255.0 + 0.5) as u8;
+            let g = (linear_to_srgb_f32(p[1] * inv_a) * a * 255.0 + 0.5) as u8;
+            let r = (linear_to_srgb_f32(p[2] * inv_a) * a * 255.0 + 0.5) as u8;
+            let au = (a * 255.0 + 0.5) as u8;
+            out.extend_from_slice(&[b, g, r, au]);
+        }
     }
-    let mut levels = vec![(px, w, h)];
+    out
+}
+
+/// Convert a straight-alpha BGRA picture into a linear-light premultiplied mip chain from
+/// its full size (shrunk until its longest side fits `max`) down to 1×1.
+fn mip_chain_linear(
+    straight_bgra: &[u8],
+    mut w: u32,
+    mut h: u32,
+    max: u32,
+) -> Vec<(Vec<u8>, u32, u32)> {
+    let px_count = w as usize * h as usize;
+    let mut cur: Vec<[f32; 4]> = straight_bgra[..px_count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| {
+            let a = f32::from(p[3]) * (1.0 / 255.0);
+            [
+                srgb_u8_to_linear(p[0]) * a,
+                srgb_u8_to_linear(p[1]) * a,
+                srgb_u8_to_linear(p[2]) * a,
+                a,
+            ]
+        })
+        .collect();
+    while w.max(h) > max {
+        (cur, w, h) = halve_linear(&cur, w, h);
+    }
+    let mut levels = vec![(encode_linear_premul_bgra8(&cur), w, h)];
     while w > 1 || h > 1 {
-        let (next, nw, nh) = halve(&levels[levels.len() - 1].0, w, h);
-        (w, h) = (nw, nh);
-        levels.push((next, nw, nh));
+        (cur, w, h) = halve_linear(&cur, w, h);
+        levels.push((encode_linear_premul_bgra8(&cur), w, h));
     }
     levels
 }
@@ -387,12 +626,19 @@ struct CompositeCache {
     out_h: u32,
     src_tex: wgpu::Texture,
     src_view: wgpu::TextureView,
+    src_mip_levels: u32,
+    src_mip_passes: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    /// True once mip levels `1..src_mip_levels` match the current mip 0 frame in `src_tex`.
+    src_mips_valid: bool,
     ubuf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// The backdrop picture `bind_group` was made with.
     backdrop_generation: u64,
     shape_ubuf: wgpu::Buffer,
     shape_bind_group: wgpu::BindGroup,
+    /// Reusable CPU scratch vertex buffers to eliminate per-frame heap allocations.
+    shape_verts: Vec<ShapeVertex>,
+    layer_verts: Vec<ShapeVertex>,
     /// Growable vertex buffers reused across frames to avoid per-frame GPU allocations.
     shape_vbuf: Option<(wgpu::Buffer, u64)>,
     layer_vbuf: Option<(wgpu::Buffer, u64)>,
@@ -422,6 +668,7 @@ pub struct Compositor {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    mip_blit: Option<MipBlitPipeline>,
     shape_pipeline: wgpu::RenderPipeline,
     shape_bind_group_layout: wgpu::BindGroupLayout,
     camera_pipeline: wgpu::RenderPipeline,
@@ -430,7 +677,7 @@ pub struct Compositor {
     sprite_pipeline: wgpu::RenderPipeline,
     sprite_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Trilinear, for the mipmapped pointer picture.
+    /// Trilinear, for the mipmapped source, backdrop, and pointer textures.
     mip_sampler: wgpu::Sampler,
     /// The user's pointer picture, when one is set.
     pointer: Mutex<Option<PointerSprite>>,
@@ -463,13 +710,17 @@ struct Backdrop {
     view: wgpu::TextureView,
     width: u32,
     height: u32,
+    has_mips: bool,
     generation: u64,
 }
 
-/// Upload a BGRA picture (top row first) as the backdrop texture.
+/// Upload a BGRA picture (top row first) as a linear-light mipmapped `Bgra8UnormSrgb`
+/// backdrop texture so scaled wallpapers never shimmer.
 fn make_backdrop(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    mip_blit: Option<&MipBlitPipeline>,
+    sampler: &wgpu::Sampler,
     bgra: &[u8],
     (width, height): (u32, u32),
     generation: u64,
@@ -479,14 +730,19 @@ fn make_backdrop(
         height,
         depth_or_array_layers: 1,
     };
+    let mip_levels = mip_count_for(width, height, mip_blit.is_some());
+    let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    if mip_levels > 1 {
+        usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+    }
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("vuoom-backdrop"),
         size,
-        mip_level_count: 1,
+        mip_level_count: mip_levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+        usage,
         view_formats: &[],
     });
     queue.write_texture(
@@ -504,12 +760,23 @@ fn make_backdrop(
         },
         size,
     );
+    if mip_levels > 1 {
+        if let Some(blit) = mip_blit {
+            let passes = build_mip_passes(device, blit, sampler, &tex, mip_levels);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("vuoom-backdrop-mips"),
+            });
+            encode_mip_passes(&mut encoder, blit, &passes);
+            queue.submit(Some(encoder.finish()));
+        }
+    }
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     Backdrop {
         _tex: tex,
         view,
         width,
         height,
+        has_mips: mip_levels > 1,
         generation,
     }
 }
@@ -732,7 +999,77 @@ impl Compositor {
             ..Default::default()
         });
 
-        // ── Flat-shape pipeline (highlight boxes + arrows) ──
+        // ── GPU linear-light mipmap blit pipeline (Bgra8UnormSrgb -> Bgra8UnormSrgb) ──
+        let srgb_features =
+            adapter.get_texture_format_features(wgpu::TextureFormat::Bgra8UnormSrgb);
+        let supports_srgb_mip_blit = srgb_features.allowed_usages.contains(
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        ) && srgb_features
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+        let mip_blit = supports_srgb_mip_blit.then(|| {
+            let mip_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("vuoom-mip-blit"),
+                source: wgpu::ShaderSource::Wgsl(MIP_BLIT_WGSL.into()),
+            });
+            let mip_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vuoom-mip-blit-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let mip_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vuoom-mip-blit-pl"),
+                bind_group_layouts: &[&mip_bgl],
+                push_constant_ranges: &[],
+            });
+            let mip_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vuoom-mip-blit-pipeline"),
+                layout: Some(&mip_pl),
+                vertex: wgpu::VertexState {
+                    module: &mip_shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &mip_shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+            MipBlitPipeline {
+                pipeline: mip_pipeline,
+                bind_group_layout: mip_bgl,
+            }
+        });
+
+        // ── Anti-aliased shape pipeline (ripples, vector cursor, highlights, strokes, arrows) ──
         let shape_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vuoom-shapes"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shapes.wgsl").into()),
@@ -774,6 +1111,16 @@ impl Compositor {
                         wgpu::VertexAttribute {
                             offset: 8,
                             shader_location: 1,
+                            format: wgpu::VertexFormat::Float32x4,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 24,
+                            shader_location: 2,
+                            format: wgpu::VertexFormat::Float32x2,
+                        },
+                        wgpu::VertexAttribute {
+                            offset: 32,
+                            shader_location: 3,
                             format: wgpu::VertexFormat::Float32x4,
                         },
                     ],
@@ -965,11 +1312,19 @@ impl Compositor {
             atlas: text_atlas,
             viewport,
             renderer: text_renderer,
-            label_cache: HashMap::new(),
+            label_cache: Vec::new(),
             caption_cache: None,
         });
 
-        let backdrop = make_backdrop(&device, &queue, &BLANK_BACKDROP, (1, 1), 0);
+        let backdrop = make_backdrop(
+            &device,
+            &queue,
+            mip_blit.as_ref(),
+            &sampler,
+            &BLANK_BACKDROP,
+            (1, 1),
+            0,
+        );
         Some(Self {
             adapter: adapter_desc,
             is_software,
@@ -977,6 +1332,7 @@ impl Compositor {
             queue,
             pipeline,
             bind_group_layout,
+            mip_blit,
             shape_pipeline,
             shape_bind_group_layout,
             camera_pipeline,
@@ -1007,7 +1363,15 @@ impl Compositor {
         let (px, w, h) = usable.unwrap_or((&BLANK_BACKDROP[..], 1, 1));
         let mut slot = self.backdrop.lock().expect("backdrop poisoned");
         let generation = slot.generation + 1;
-        *slot = make_backdrop(&self.device, &self.queue, px, (w, h), generation);
+        *slot = make_backdrop(
+            &self.device,
+            &self.queue,
+            self.mip_blit.as_ref(),
+            &self.sampler,
+            px,
+            (w, h),
+            generation,
+        );
     }
 
     /// Set the picture drawn as the pointer for scenes whose pointer look is a picture:
@@ -1018,15 +1382,13 @@ impl Compositor {
             let sized = w > 0 && h > 0 && w.max(h) <= 16_384;
             sized && px.len() >= w as usize * h as usize * 4
         });
-        let sprite = usable.map(|(px, w, h)| {
-            let mut px = px[..w as usize * h as usize * 4].to_vec();
-            premultiply(&mut px);
-            self.make_pointer(mip_chain(px, w, h, POINTER_MAX))
-        });
+        let sprite =
+            usable.map(|(px, w, h)| self.make_pointer(mip_chain_linear(px, w, h, POINTER_MAX)));
         *self.pointer.lock().expect("pointer poisoned") = sprite;
     }
 
-    /// Upload a pointer picture's mip chain (largest first) as one mipmapped texture.
+    /// Upload a pointer picture's linear-light premultiplied mip chain (largest first) as
+    /// one mipmapped texture, keeping the CPU levels for the plain-1:1 CPU cursor fast path.
     fn make_pointer(&self, levels: Vec<(Vec<u8>, u32, u32)>) -> PointerSprite {
         let (width, height) = (levels[0].1, levels[0].2);
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1071,6 +1433,7 @@ impl Compositor {
             _tex: tex,
             width,
             height,
+            levels,
             ubuf,
             bind_group,
         }
@@ -1164,7 +1527,7 @@ impl Compositor {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.mip_sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1341,6 +1704,11 @@ impl Compositor {
         out_h: u32,
         backdrop: &Backdrop,
     ) -> CompositeCache {
+        let src_mip_levels = mip_count_for(src_w, src_h, self.mip_blit.is_some());
+        let mut src_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if src_mip_levels > 1 {
+            src_usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
         let src_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vuoom-source"),
             size: wgpu::Extent3d {
@@ -1348,14 +1716,20 @@ impl Compositor {
                 height: src_h,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: src_mip_levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: src_usage,
             view_formats: &[],
         });
         let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let src_mip_passes = match self.mip_blit.as_ref() {
+            Some(blit) if src_mip_levels > 1 => {
+                build_mip_passes(&self.device, blit, &self.sampler, &src_tex, src_mip_levels)
+            }
+            _ => Vec::new(),
+        };
 
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vuoom-uniforms"),
@@ -1404,11 +1778,16 @@ impl Compositor {
             out_h,
             src_tex,
             src_view,
+            src_mip_levels,
+            src_mip_passes,
+            src_mips_valid: false,
             ubuf,
             bind_group,
             backdrop_generation: backdrop.generation,
             shape_ubuf,
             shape_bind_group,
+            shape_verts: Vec::new(),
+            layer_verts: Vec::new(),
             shape_vbuf: None,
             layer_vbuf: None,
             target,
@@ -1457,7 +1836,7 @@ impl Compositor {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.mip_sampler),
                 },
             ],
         });
@@ -1566,11 +1945,9 @@ impl Compositor {
     }
 }
 
-/// Returns true when the composited output is an exact 1:1 unstyled copy of `source_bgra`
-/// (allowing callers like MP4 export to convert BGRA -> NV12 directly without GPU upload/readback
-/// or an intermediate 33 MB RGBA copy).
-#[must_use]
-pub fn is_plain_1to1(
+/// Shared check for an unstyled 1:1 frame (no padding, crop, zoom, rounded corners,
+/// motion blur, webcam bubble, labels, captions, arrows, highlights, strokes, or masks).
+fn is_plain_1to1_base(
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -1593,18 +1970,474 @@ pub fn is_plain_1to1(
         && (l.dst_rect.h - f64::from(out_h)).abs() < eps
         && scene.blur_from.is_none()
         && (scene.camera.is_none() || camera.is_none())
-        && scene.cursor.is_none()
         && scene.caption.is_none()
         && scene.texts.is_empty()
         && scene.arrows.is_empty()
         && scene.highlights.is_empty()
         && scene.spot_corners.is_empty()
         && scene.strokes.is_empty()
-        && scene.ripples.is_empty()
         && scene.key_chips.is_empty()
         && scene.key_texts.is_empty()
         && scene.masks.is_empty()
         && scene.mosaics.is_empty()
+}
+
+/// Returns true when the composited output is an exact 1:1 unstyled copy of `source_bgra`
+/// (allowing callers like MP4 export to convert BGRA -> NV12 directly without GPU upload/readback
+/// or an intermediate 33 MB RGBA copy).
+#[must_use]
+pub fn is_plain_1to1(
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    scene: &Scene,
+    camera: Option<CameraImage<'_>>,
+) -> bool {
+    is_plain_1to1_base(src_w, src_h, out_w, out_h, scene, camera)
+        && scene.cursor.is_none()
+        && scene.ripples.is_empty()
+}
+
+/// Returns true when a plain 1:1 frame only overlays a cursor and/or click ripples,
+/// enabling direct CPU software blending without a 33 MB 4K GPU upload + readback round-trip.
+fn is_plain_1to1_with_cursor(
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    scene: &Scene,
+    camera: Option<CameraImage<'_>>,
+) -> bool {
+    is_plain_1to1_base(src_w, src_h, out_w, out_h, scene, camera)
+        && scene.ripples.iter().all(|r| r.ellipse)
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sd_ellipse_cpu(px: f32, py: f32, rx: f32, ry: f32) -> f32 {
+    let qx = px / rx;
+    let qy = py / ry;
+    let k0 = qx.hypot(qy);
+    if k0 < 1e-5 {
+        return -rx.min(ry);
+    }
+    let k1 = (px / (rx * rx)).hypot(py / (ry * ry));
+    k0 * (k0 - 1.0) / k1.max(1e-6)
+}
+
+/// Exact Euclidean signed distance from point `p` to closed polygon `poly` (negative inside).
+fn sd_polygon_cpu(p: [f32; 2], poly: &[[f32; 2]]) -> f32 {
+    let n = poly.len();
+    if n < 3 {
+        return f32::INFINITY;
+    }
+    let mut d2 = (p[0] - poly[0][0]).powi(2) + (p[1] - poly[0][1]).powi(2);
+    let mut sign = 1.0_f32;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[j];
+        let b = poly[i];
+        let ex = a[0] - b[0];
+        let ey = a[1] - b[1];
+        let wx = p[0] - b[0];
+        let wy = p[1] - b[1];
+        let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey).max(1e-12)).clamp(0.0, 1.0);
+        let bx = wx - ex * t;
+        let by = wy - ey * t;
+        d2 = d2.min(bx * bx + by * by);
+        let c1 = p[1] >= b[1];
+        let c2 = p[1] < a[1];
+        let c3 = ex * wy > ey * wx;
+        if (c1 && c2 && c3) || (!c1 && !c2 && !c3) {
+            sign = -sign;
+        }
+        j = i;
+    }
+    sign * d2.sqrt()
+}
+
+#[inline]
+fn sdf_coverage(d: f32, feather: f32) -> f32 {
+    if feather <= 0.501 {
+        (0.5 - d).clamp(0.0, 1.0)
+    } else {
+        smoothstep_f32(feather, -feather, d)
+    }
+}
+
+#[inline]
+fn blend_premul_rgba(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
+    if sa <= 1e-5 {
+        return;
+    }
+    let inv_a = (1.0 - sa).max(0.0);
+    let d0 = f32::from(dst[0]) * (1.0 / 255.0);
+    let d1 = f32::from(dst[1]) * (1.0 / 255.0);
+    let d2 = f32::from(dst[2]) * (1.0 / 255.0);
+    let d3 = f32::from(dst[3]) * (1.0 / 255.0);
+    dst[0] = ((sr + d0 * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    dst[1] = ((sg + d1 * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    dst[2] = ((sb + d2 * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    dst[3] = ((sa + d3 * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+}
+
+#[inline]
+fn layer_over_premul(acc: &mut [f32; 4], color: [f32; 4], cov: f32) {
+    let sa = (color[3] * cov).clamp(0.0, 1.0);
+    if sa <= 1e-5 {
+        return;
+    }
+    let inv = 1.0 - sa;
+    acc[0] = color[0] * sa + acc[0] * inv;
+    acc[1] = color[1] * sa + acc[1] * inv;
+    acc[2] = color[2] * sa + acc[2] * inv;
+    acc[3] = sa + acc[3] * inv;
+}
+
+fn cpu_blend_ellipse(
+    rgba: &mut [u8],
+    (out_w, out_h): (u32, u32),
+    [cx, cy]: [f32; 2],
+    [rx, ry]: [f32; 2],
+    thickness: f32,
+    color: [f32; 4],
+) {
+    if rx <= 0.0 || ry <= 0.0 || color[3] <= 1e-5 {
+        return;
+    }
+    let pad = 1.5;
+    let x0 = ((cx - rx - pad).floor().max(0.0) as u32).min(out_w);
+    let y0 = ((cy - ry - pad).floor().max(0.0) as u32).min(out_h);
+    let x1 = ((cx + rx + pad).ceil().max(0.0) as u32).min(out_w);
+    let y1 = ((cy + ry + pad).ceil().max(0.0) as u32).min(out_h);
+    let r_in_x = rx - thickness;
+    let r_in_y = ry - thickness;
+    let has_hole = thickness > 0.0 && r_in_x > 0.0 && r_in_y > 0.0;
+    let wu = out_w as usize;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5 - cy;
+        let row = y as usize * wu;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5 - cx;
+            let mut d = sd_ellipse_cpu(px, py, rx, ry);
+            if has_hole {
+                d = d.max(-sd_ellipse_cpu(px, py, r_in_x, r_in_y));
+            }
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let sa = color[3] * cov;
+                let o = (row + x as usize) * 4;
+                blend_premul_rgba(
+                    &mut rgba[o..o + 4],
+                    color[0] * sa,
+                    color[1] * sa,
+                    color[2] * sa,
+                    sa,
+                );
+            }
+        }
+    }
+}
+
+fn cpu_blend_dot_cursor(rgba: &mut [u8], out_w: u32, out_h: u32, c: &ResolvedCursor) {
+    let scale = cursor_scale(c);
+    let body = c.color.map_or(CURSOR_BODY, |[r, g, b]| [r, g, b, 1.0]);
+    let luma = 0.2126 * body[0] + 0.7152 * body[1] + 0.0722 * body[2];
+    let outline_color = if luma < 0.4 {
+        CURSOR_LIGHT_OUTLINE
+    } else {
+        CURSOR_OUTLINE
+    };
+    let shadow_feather = (0.045 * scale).max(1.5) as f32;
+    let r_body = (DOT_RADIUS * scale) as f32;
+    let r_out = ((DOT_RADIUS + CURSOR_OUTLINE_GROW) * scale) as f32;
+    let r_shad = ((DOT_RADIUS + CURSOR_SHADOW_GROW) * scale) as f32;
+    let cx = c.x as f32;
+    let cy = c.y as f32;
+    let scx = (c.x + CURSOR_SHADOW_SHIFT[0] * scale) as f32;
+    let scy = (c.y + CURSOR_SHADOW_SHIFT[1] * scale) as f32;
+    let max_r = if c.shadow {
+        r_shad
+            + shadow_feather
+            + (CURSOR_SHADOW_SHIFT[0]
+                .abs()
+                .max(CURSOR_SHADOW_SHIFT[1].abs())
+                * scale) as f32
+            + 2.0
+    } else {
+        r_out + 2.0
+    };
+    let x0 = ((cx - max_r).floor().max(0.0) as u32).min(out_w);
+    let y0 = ((cy - max_r).floor().max(0.0) as u32).min(out_h);
+    let x1 = ((cx + max_r).ceil().max(0.0) as u32).min(out_w);
+    let y1 = ((cy + max_r).ceil().max(0.0) as u32).min(out_h);
+    let op = c.group_opacity() as f32;
+    let wu = out_w as usize;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = y as usize * wu;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let mut acc = [0.0f32; 4];
+            if c.shadow {
+                let ds = (px - scx).hypot(py - scy) - r_shad;
+                layer_over_premul(&mut acc, CURSOR_SHADOW, sdf_coverage(ds, shadow_feather));
+            }
+            let dist = (px - cx).hypot(py - cy);
+            layer_over_premul(
+                &mut acc,
+                outline_color,
+                (0.5 - (dist - r_out)).clamp(0.0, 1.0),
+            );
+            layer_over_premul(&mut acc, body, (0.5 - (dist - r_body)).clamp(0.0, 1.0));
+            if acc[3] > 1e-5 {
+                let o = (row + x as usize) * 4;
+                blend_premul_rgba(
+                    &mut rgba[o..o + 4],
+                    acc[0] * op,
+                    acc[1] * op,
+                    acc[2] * op,
+                    acc[3] * op,
+                );
+            }
+        }
+    }
+}
+
+fn cpu_blend_classic_cursor(rgba: &mut [u8], out_w: u32, out_h: u32, c: &ResolvedCursor) {
+    let scale = cursor_scale(c);
+    let body_color = c.color.map_or(CURSOR_BODY, |[r, g, b]| [r, g, b, 1.0]);
+    let luma = 0.2126 * body_color[0] + 0.7152 * body_color[1] + 0.0722 * body_color[2];
+    let outline_color = if luma < 0.4 {
+        CURSOR_LIGHT_OUTLINE
+    } else {
+        CURSOR_OUTLINE
+    };
+    let shadow_feather = (0.045 * scale).max(1.5) as f32;
+    let to_px = |poly: &[[f64; 2]], shift: [f64; 2]| -> Vec<[f32; 2]> {
+        poly.iter()
+            .map(|p| {
+                [
+                    (c.x + (p[0] + shift[0]) * scale) as f32,
+                    (c.y + (p[1] + shift[1]) * scale) as f32,
+                ]
+            })
+            .collect()
+    };
+    type Poly2 = Vec<[f32; 2]>;
+    let (body_polys, outline_polys, shadow_polys): (Vec<Poly2>, Vec<Poly2>, Vec<Poly2>) =
+        if let Some(parts) = pointer_parts(c.shape) {
+            let bp = parts.iter().map(|p| to_px(p, [0.0, 0.0])).collect();
+            let op = parts
+                .iter()
+                .map(|p| to_px(&offset_polygon(p, CURSOR_OUTLINE_GROW), [0.0, 0.0]))
+                .collect();
+            let sp = if c.shadow {
+                parts
+                    .iter()
+                    .map(|p| to_px(&offset_polygon(p, CURSOR_SHADOW_GROW), CURSOR_SHADOW_SHIFT))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (bp, op, sp)
+        } else {
+            let bp = vec![to_px(&ARROW, [0.0, 0.0])];
+            let op = vec![to_px(
+                &offset_polygon(&ARROW, CURSOR_OUTLINE_GROW),
+                [0.0, 0.0],
+            )];
+            let sp = if c.shadow {
+                vec![to_px(
+                    &offset_polygon(&ARROW, CURSOR_SHADOW_GROW),
+                    CURSOR_SHADOW_SHIFT,
+                )]
+            } else {
+                Vec::new()
+            };
+            (bp, op, sp)
+        };
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for poly in outline_polys.iter().chain(&shadow_polys) {
+        for &[x, y] in poly {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !min_x.is_finite() {
+        return;
+    }
+    let pad = if c.shadow { shadow_feather + 2.0 } else { 2.0 };
+    let x0 = ((min_x - pad).floor().max(0.0) as u32).min(out_w);
+    let y0 = ((min_y - pad).floor().max(0.0) as u32).min(out_h);
+    let x1 = ((max_x + pad).ceil().max(0.0) as u32).min(out_w);
+    let y1 = ((max_y + pad).ceil().max(0.0) as u32).min(out_h);
+    let op = c.group_opacity() as f32;
+    let wu = out_w as usize;
+    let union_sd = |p: [f32; 2], polys: &[Vec<[f32; 2]>]| -> f32 {
+        polys
+            .iter()
+            .fold(f32::INFINITY, |d, poly| d.min(sd_polygon_cpu(p, poly)))
+    };
+
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = y as usize * wu;
+        for x in x0..x1 {
+            let pt = [x as f32 + 0.5, py];
+            let mut acc = [0.0f32; 4];
+            if c.shadow {
+                let ds = union_sd(pt, &shadow_polys);
+                layer_over_premul(&mut acc, CURSOR_SHADOW, sdf_coverage(ds, shadow_feather));
+            }
+            let do_ = union_sd(pt, &outline_polys);
+            layer_over_premul(&mut acc, outline_color, (0.5 - do_).clamp(0.0, 1.0));
+            let db = union_sd(pt, &body_polys);
+            layer_over_premul(&mut acc, body_color, (0.5 - db).clamp(0.0, 1.0));
+            if acc[3] > 1e-5 {
+                let o = (row + x as usize) * 4;
+                blend_premul_rgba(
+                    &mut rgba[o..o + 4],
+                    acc[0] * op,
+                    acc[1] * op,
+                    acc[2] * op,
+                    acc[3] * op,
+                );
+            }
+        }
+    }
+}
+
+/// Bilinearly sample a premultiplied BGRA mip level in `[0, 1]` UV space, returning
+/// premultiplied RGBA `f32` (0 outside `[0, 1]`, matching `shaders/sprite.wgsl::texel`).
+fn sample_bgra_level_rgba(px: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) || w == 0 || h == 0 {
+        return [0.0; 4];
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let tx = (u * wf - 0.5).clamp(0.0, (wf - 1.0).max(0.0));
+    let ty = (v * hf - 0.5).clamp(0.0, (hf - 1.0).max(0.0));
+    let x0 = tx.floor() as usize;
+    let y0 = ty.floor() as usize;
+    let x1 = (x0 + 1).min(w as usize - 1);
+    let y1 = (y0 + 1).min(h as usize - 1);
+    let fx = tx - x0 as f32;
+    let fy = ty - y0 as f32;
+    let wu = w as usize;
+    let at = |x: usize, y: usize| -> [f32; 4] {
+        let i = (y * wu + x) * 4;
+        [
+            f32::from(px[i + 2]) * (1.0 / 255.0),
+            f32::from(px[i + 1]) * (1.0 / 255.0),
+            f32::from(px[i]) * (1.0 / 255.0),
+            f32::from(px[i + 3]) * (1.0 / 255.0),
+        ]
+    };
+    let c00 = at(x0, y0);
+    let c10 = at(x1, y0);
+    let c01 = at(x0, y1);
+    let c11 = at(x1, y1);
+    let mut out = [0.0f32; 4];
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    for k in 0..4 {
+        out[k] = c00[k] * w00 + c10[k] * w10 + c01[k] * w01 + c11[k] * w11;
+    }
+    out
+}
+
+fn cpu_blend_picture_cursor(
+    rgba: &mut [u8],
+    out_w: u32,
+    out_h: u32,
+    c: &ResolvedCursor,
+    pic: &PointerSprite,
+) {
+    let u = picture_uniforms(c, (pic.width, pic.height), (out_w, out_h));
+    let size_x = u.rect_size[0].max(1.0);
+    let size_y = u.rect_size[1].max(1.0);
+    let grow = u.shadow_blur * 2.0;
+    let lo_x = u.rect_min[0] + u.shadow_shift[0].min(0.0) - grow;
+    let lo_y = u.rect_min[1] + u.shadow_shift[1].min(0.0) - grow;
+    let hi_x = u.rect_min[0] + size_x + u.shadow_shift[0].max(0.0) + grow;
+    let hi_y = u.rect_min[1] + size_y + u.shadow_shift[1].max(0.0) + grow;
+    let x0 = (lo_x.floor().max(0.0) as u32).min(out_w);
+    let y0 = (lo_y.floor().max(0.0) as u32).min(out_h);
+    let x1 = (hi_x.ceil().max(0.0) as u32).min(out_w);
+    let y1 = (hi_y.ceil().max(0.0) as u32).min(out_h);
+
+    let max_lvl = pic.levels.len().saturating_sub(1);
+    let ratio = (pic.width as f32 / size_x).max(pic.height as f32 / size_y);
+    let lod = ratio.max(1.0).log2().clamp(0.0, max_lvl as f32);
+    let l0 = lod.floor() as usize;
+    let l1 = (l0 + 1).min(max_lvl);
+    let lf = lod - l0 as f32;
+    let (p0, w0, h0) = &pic.levels[l0];
+    let (p1, w1, h1) = &pic.levels[l1];
+    let sample = |su: f32, sv: f32| -> [f32; 4] {
+        let a = sample_bgra_level_rgba(p0, *w0, *h0, su, sv);
+        if l0 == l1 || lf <= 1e-4 {
+            return a;
+        }
+        let b = sample_bgra_level_rgba(p1, *w1, *h1, su, sv);
+        [
+            a[0] + (b[0] - a[0]) * lf,
+            a[1] + (b[1] - a[1]) * lf,
+            a[2] + (b[2] - a[2]) * lf,
+            a[3] + (b[3] - a[3]) * lf,
+        ]
+    };
+
+    let bx = u.shadow_blur / size_x;
+    let by = u.shadow_blur / size_y;
+    let wu = out_w as usize;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let uv_y = (py - u.rect_min[1]) / size_y;
+        let suv_y = (py - u.shadow_shift[1] - u.rect_min[1]) / size_y;
+        let row = y as usize * wu;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let uv_x = (px - u.rect_min[0]) / size_x;
+            let col = sample(uv_x, uv_y);
+            let mut shade = 0.0f32;
+            if u.shadow_alpha > 0.001 {
+                let suv_x = (px - u.shadow_shift[0] - u.rect_min[0]) / size_x;
+                let cover = sample(suv_x, suv_y)[3] * 0.4
+                    + sample(suv_x + bx, suv_y + by)[3] * 0.15
+                    + sample(suv_x - bx, suv_y + by)[3] * 0.15
+                    + sample(suv_x + bx, suv_y - by)[3] * 0.15
+                    + sample(suv_x - bx, suv_y - by)[3] * 0.15;
+                shade = u.shadow_alpha * cover;
+            }
+            let alpha = (col[3] + shade * (1.0 - col[3])) * u.opacity;
+            if alpha > 1e-5 {
+                let o = (row + x as usize) * 4;
+                blend_premul_rgba(
+                    &mut rgba[o..o + 4],
+                    col[0] * u.opacity,
+                    col[1] * u.opacity,
+                    col[2] * u.opacity,
+                    alpha,
+                );
+            }
+        }
+    }
 }
 
 struct PendingReadback {
@@ -1625,9 +2458,18 @@ pub struct ExportStream<'a> {
     slot: usize,
     pending: Option<PendingReadback>,
     last_dims: Option<(u32, u32, u32, u32)>,
+    quality: RenderQuality,
 }
 
 impl<'a> ExportStream<'a> {
+    /// Override the rendering quality used for frames pushed through this stream
+    /// (defaults to [`RenderQuality::Export`]).
+    #[must_use]
+    pub fn with_quality(mut self, quality: RenderQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
     /// Drain any in-flight GPU frame and emit it before flushing or closing.
     pub fn finish<E>(mut self, emit: &mut dyn FnMut(Vec<u8>) -> Result<(), E>) -> Result<(), E> {
         self.flush(emit)
@@ -1641,9 +2483,9 @@ impl<'a> ExportStream<'a> {
         Ok(())
     }
 
-    /// Push one frame through either the CPU fast path (when plain 1:1) or double-buffered GPU
-    /// compositing. Whenever a previously submitted frame finishes reading back, `emit` receives
-    /// its RGBA8 bytes in strict submission order.
+    /// Push one frame through either the CPU fast path (when plain 1:1 or plain 1:1 with
+    /// cursor/ripples) or double-buffered GPU compositing. Whenever a previously submitted
+    /// frame finishes reading back, `emit` receives its RGBA8 bytes in strict submission order.
     #[allow(clippy::too_many_arguments)]
     pub fn push<E>(
         &mut self,
@@ -1658,11 +2500,14 @@ impl<'a> ExportStream<'a> {
         camera: Option<CameraImage<'_>>,
         emit: &mut dyn FnMut(Vec<u8>) -> Result<(), E>,
     ) -> Result<(), E> {
-        if is_plain_1to1(src_w, src_h, out_w, out_h, scene, camera) {
+        if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
             self.flush(emit)?;
-            let rgba = self
-                .compositor
-                .fast_plain_bgra_to_rgba(source_bgra, out_w, out_h);
+            let rgba = self.compositor.fast_plain_bgra_to_rgba_with_cursor(
+                source_bgra,
+                out_w,
+                out_h,
+                scene,
+            );
             return emit(rgba);
         }
         if self
@@ -1685,6 +2530,7 @@ impl<'a> ExportStream<'a> {
             scene,
             bg,
             camera,
+            self.quality,
         );
         self.pending = Some(next);
         self.slot ^= 1;
@@ -1747,6 +2593,7 @@ impl Compositor {
             slot: 0,
             pending: None,
             last_dims: None,
+            quality: RenderQuality::Export,
         }
     }
 
@@ -1783,8 +2630,69 @@ impl Compositor {
         out
     }
 
-    /// Composite a frame and overlay the scene's shape annotations (highlight boxes and
-    /// arrows). Text is drawn by the separate glyphon pass. Returns RGBA8 bytes.
+    /// CPU fast-path for plain 1:1 frames with click ripples and/or a cursor (Dot, Classic,
+    /// or Picture), avoiding a 33 MB 4K GPU upload + readback round-trip while preserving
+    /// exact premultiplied alpha blending and analytic SDF anti-aliasing.
+    fn fast_plain_bgra_to_rgba_with_cursor(
+        &self,
+        source_bgra: &[u8],
+        out_w: u32,
+        out_h: u32,
+        scene: &Scene,
+    ) -> Vec<u8> {
+        let mut out = self.fast_plain_bgra_to_rgba(source_bgra, out_w, out_h);
+        for r in &scene.ripples {
+            let cx = (r.x + r.w / 2.0) as f32;
+            let cy = (r.y + r.h / 2.0) as f32;
+            let rx = (r.w / 2.0) as f32;
+            let ry = (r.h / 2.0) as f32;
+            let thickness = if r.filled {
+                0.0
+            } else {
+                (r.thickness_px as f32).max(1.0)
+            };
+            let color = [r.color.r, r.color.g, r.color.b, r.color.a];
+            cpu_blend_ellipse(
+                &mut out,
+                (out_w, out_h),
+                [cx, cy],
+                [rx, ry],
+                thickness,
+                color,
+            );
+        }
+        if let Some(c) = scene.cursor {
+            if c.halo {
+                let rad = (cursor_scale(&c) * CURSOR_HALO_RADIUS) as f32;
+                let [r, g, b, a] = CURSOR_HALO;
+                cpu_blend_ellipse(
+                    &mut out,
+                    (out_w, out_h),
+                    [c.x as f32, c.y as f32],
+                    [rad, rad],
+                    0.0,
+                    [r, g, b, a * c.group_opacity() as f32],
+                );
+            }
+            let pointer_guard = self.pointer.lock().expect("pointer poisoned");
+            match (c.look, pointer_guard.as_ref()) {
+                (PointerLook::Image, Some(pic)) => {
+                    cpu_blend_picture_cursor(&mut out, out_w, out_h, &c, pic);
+                }
+                (PointerLook::Dot, _) => {
+                    cpu_blend_dot_cursor(&mut out, out_w, out_h, &c);
+                }
+                (PointerLook::Classic, _) | (PointerLook::Image, None) => {
+                    cpu_blend_classic_cursor(&mut out, out_w, out_h, &c);
+                }
+            }
+        }
+        out
+    }
+
+    /// Composite a frame at full [`RenderQuality::Export`] quality and overlay the scene's
+    /// shape annotations (highlight boxes and arrows). Text is drawn by the separate glyphon
+    /// pass. Returns RGBA8 bytes.
     ///
     /// `source_id`, when given, names the pixels: a frame with the id of the last one drawn
     /// isn't uploaded again, which is most of the cost of a zoom gliding over a still screen.
@@ -1802,8 +2710,39 @@ impl Compositor {
         bg: BgFill,
         camera: Option<CameraImage<'_>>,
     ) -> Vec<u8> {
-        if is_plain_1to1(src_w, src_h, out_w, out_h, scene, camera) {
-            return self.fast_plain_bgra_to_rgba(source_bgra, out_w, out_h);
+        self.composite_scene_with_quality(
+            source_bgra,
+            source_id,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            scene,
+            bg,
+            camera,
+            RenderQuality::Export,
+        )
+    }
+
+    /// Composite a frame at the requested [`RenderQuality`] (`Preview` skips motion blur and
+    /// uses a lightweight 4-tap mip-assisted area filter; `Export` uses full cinematic quality).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_scene_with_quality(
+        &self,
+        source_bgra: &[u8],
+        source_id: Option<u64>,
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        scene: &Scene,
+        bg: BgFill,
+        camera: Option<CameraImage<'_>>,
+        quality: RenderQuality,
+    ) -> Vec<u8> {
+        if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
+            return self.fast_plain_bgra_to_rgba_with_cursor(source_bgra, out_w, out_h, scene);
         }
         let pending = self.submit_render_and_copy(
             0,
@@ -1816,7 +2755,12 @@ impl Compositor {
             scene,
             bg,
             camera,
+            quality,
         );
+        self.finish_single_readback(pending, out_w, out_h)
+    }
+
+    fn finish_single_readback(&self, pending: PendingReadback, out_w: u32, out_h: u32) -> Vec<u8> {
         let _ = self
             .device
             .poll(wgpu::PollType::WaitForSubmissionIndex(pending.sub_idx));
@@ -1855,6 +2799,7 @@ impl Compositor {
         scene: &Scene,
         bg: BgFill,
         camera: Option<CameraImage<'_>>,
+        quality: RenderQuality,
     ) -> PendingReadback {
         let lease = self.readback_slots.acquire(preferred_slot);
         let slot = lease.slot;
@@ -1896,19 +2841,31 @@ impl Compositor {
                     depth_or_array_layers: 1,
                 },
             );
+            cache.src_mips_valid = false;
+        }
+
+        let (src, dst, shadow) = (layout.src_rect, layout.dst_rect, layout.shadow);
+        let max_span = ((src.w * f64::from(src_w)) / dst.w.max(1e-6))
+            .max((src.h * f64::from(src_h)) / dst.h.max(1e-6));
+        let generate_mips = self.mip_blit.is_some()
+            && cache.src_mip_levels > 1
+            && !cache.src_mips_valid
+            && max_span > 2.0;
+        if generate_mips {
+            cache.src_mips_valid = true;
         }
 
         let prev = scene.blur_from.unwrap_or(layout.src_rect);
-        let max_taps = if scene.blur_from.is_some() {
-            MAX_TAPS_BLURRED
-        } else {
-            MAX_TAPS
-        };
-        let (src, dst, shadow) = (layout.src_rect, layout.dst_rect, layout.shadow);
-        let blur = if scene.blur_from.is_some() && !self.is_software {
+        let is_preview = quality == RenderQuality::Preview;
+        let blur = if scene.blur_from.is_some() && !self.is_software && !is_preview {
             1.0
         } else {
             0.0
+        };
+        let max_taps = if blur > 0.5 || is_preview {
+            MAX_TAPS_BLURRED
+        } else {
+            MAX_TAPS
         };
         let taps = if self.is_software {
             [1.0, 1.0]
@@ -1918,6 +2875,13 @@ impl Compositor {
                 area_taps(src.h, src_h, dst.h, max_taps),
             ]
         };
+        let quality_mode = if self.is_software {
+            2.0
+        } else if is_preview {
+            1.0
+        } else {
+            0.0
+        };
         let uniforms = Uniforms {
             out_size: [out_w as f32, out_h as f32],
             src_min: [layout.src_rect.x as f32, layout.src_rect.y as f32],
@@ -1925,11 +2889,12 @@ impl Compositor {
             dst_min: [layout.dst_rect.x as f32, layout.dst_rect.y as f32],
             dst_size: [layout.dst_rect.w as f32, layout.dst_rect.h as f32],
             corner_px: layout.corner_radius_px as f32,
-            _pad: 0.0,
+            quality: quality_mode,
             bg: bg.color,
             bg2: bg.color2,
             bg_dir: bg.dir,
-            _pad2: [0.0, 0.0],
+            use_mips: if cache.src_mips_valid { 1.0 } else { 0.0 },
+            bg_use_mips: if backdrop.has_mips { 1.0 } else { 0.0 },
             prev_min: [prev.x as f32, prev.y as f32],
             prev_size: [prev.w as f32, prev.h as f32],
             blur,
@@ -1942,11 +2907,7 @@ impl Compositor {
                 shadow.strength as f32,
             ],
             taps,
-            src_dims: if self.is_software {
-                [0.0, 0.0]
-            } else {
-                [src_w as f32, src_h as f32]
-            },
+            src_dims: [src_w as f32, src_h as f32],
             mosaic: {
                 let mut rects = [[0.0; 4]; MAX_MOSAICS];
                 for (m_slot, rect) in rects.iter_mut().zip(&scene.mosaics) {
@@ -1972,8 +2933,7 @@ impl Compositor {
             None
         };
         let mut caption_plate = None;
-        let mut labels: Vec<&crate::scene::ResolvedText> = Vec::new();
-        let mut label_keys: Vec<LabelKey> = Vec::new();
+        let mut label_indices: Vec<usize> = Vec::new();
         if let Some(text_guard) = text_guard.as_deref_mut() {
             let TextState {
                 font_system,
@@ -1989,56 +2949,63 @@ impl Compositor {
                     height: out_h,
                 },
             );
-            labels.extend(scene.texts.iter().chain(&scene.key_texts));
-            label_keys.extend(labels.iter().map(|label| LabelKey {
-                text: label.text.clone(),
-                font: label.font.clone(),
-                font_px_bits: (label.font_px as f32).to_bits(),
-                bold: label.bold,
-                italic: label.italic,
-            }));
-            if label_cache.len() > MAX_LABEL_CACHE
-                && label_keys.iter().any(|k| !label_cache.contains_key(k))
-            {
-                label_cache.clear();
-            }
-            for (label, key) in labels.iter().zip(&label_keys) {
-                if !label_cache.contains_key(key) {
-                    let metrics = Metrics::new(label.font_px as f32, label.font_px as f32 * 1.25);
-                    let mut buf = TextBuffer::new(font_system, metrics);
-                    let family = if label.font.is_empty() {
-                        Family::SansSerif
-                    } else {
-                        Family::Name(label.font.as_str())
-                    };
-                    let mut attrs = Attrs::new().family(family);
-                    if label.bold {
-                        attrs = attrs.weight(Weight::BOLD);
-                    }
-                    if label.italic {
-                        attrs = attrs.style(Style::Italic);
-                    }
-                    buf.set_text(font_system, &label.text, &attrs, Shaping::Advanced);
-                    label_cache.insert(key.clone(), buf);
+            let label_count = scene.texts.len() + scene.key_texts.len();
+            if label_count > 0 {
+                label_indices.reserve(label_count);
+                let any_miss = scene
+                    .texts
+                    .iter()
+                    .chain(&scene.key_texts)
+                    .any(|label| !label_cache.iter().any(|(k, _)| k.matches(label)));
+                if label_cache.len() > MAX_LABEL_CACHE && any_miss {
+                    label_cache.clear();
+                }
+                for label in scene.texts.iter().chain(&scene.key_texts) {
+                    let idx =
+                        if let Some(pos) = label_cache.iter().position(|(k, _)| k.matches(label)) {
+                            pos
+                        } else {
+                            let metrics =
+                                Metrics::new(label.font_px as f32, label.font_px as f32 * 1.25);
+                            let mut buf = TextBuffer::new(font_system, metrics);
+                            let family = if label.font.is_empty() {
+                                Family::SansSerif
+                            } else {
+                                Family::Name(label.font.as_str())
+                            };
+                            let mut attrs = Attrs::new().family(family);
+                            if label.bold {
+                                attrs = attrs.weight(Weight::BOLD);
+                            }
+                            if label.italic {
+                                attrs = attrs.style(Style::Italic);
+                            }
+                            buf.set_text(font_system, &label.text, &attrs, Shaping::Advanced);
+                            label_cache.push((LabelKey::from_label(label), buf));
+                            label_cache.len() - 1
+                        };
+                    label_indices.push(idx);
                 }
             }
             if let Some(c) = scene.caption.as_ref() {
-                let cap_key = CaptionKey {
-                    text: c.text.clone(),
-                    font_px: c.font_px,
-                    max_w: c.max_w,
-                    center_x: c.center_x,
-                    edge_y: c.edge_y,
-                    from_top: c.from_top,
-                };
-                if caption_cache.as_ref().is_none_or(|(k, _)| k != &cap_key) {
+                if caption_cache.as_ref().is_none_or(|(k, _)| !k.matches(c)) {
+                    let cap_key = CaptionKey {
+                        text: c.text.clone(),
+                        font_px: c.font_px,
+                        max_w: c.max_w,
+                        center_x: c.center_x,
+                        edge_y: c.edge_y,
+                        from_top: c.from_top,
+                    };
                     *caption_cache = Some((cap_key, shape_caption(font_system, c)));
                 }
                 caption_plate = caption_cache.as_ref().map(|(_, ct)| ct.plate);
             }
         }
 
-        let mut verts = build_shape_vertices(scene, caption_plate.as_ref());
+        cache.shape_verts.clear();
+        cache.layer_verts.clear();
+        fill_shape_vertices(&mut cache.shape_verts, scene, caption_plate.as_ref());
         let shape_uniforms = ShapeUniforms {
             out_size: [out_w as f32, out_h as f32],
             _pad: [0.0, 0.0],
@@ -2048,7 +3015,6 @@ impl Compositor {
 
         let pointer_guard = self.pointer.lock().expect("pointer poisoned");
         let mut picture = None;
-        let mut layer_verts = Vec::new();
         if let Some(mut c) = scene.cursor {
             let wants_picture = c.look == PointerLook::Image;
             match (wants_picture, pointer_guard.as_ref()) {
@@ -2062,7 +3028,6 @@ impl Compositor {
                     if wants_picture {
                         c.look = PointerLook::Classic;
                     }
-                    let body = pointer_vertices(&c);
                     let opacity = c.group_opacity();
                     if opacity < 0.999 {
                         let layer = cache
@@ -2077,17 +3042,24 @@ impl Compositor {
                         };
                         self.queue
                             .write_buffer(&layer.ubuf, 0, bytemuck::bytes_of(&uniforms));
-                        layer_verts = body;
+                        fill_pointer_vertices(&mut cache.layer_verts, &c);
                     } else {
-                        verts.extend(body);
+                        fill_pointer_vertices(&mut cache.shape_verts, &c);
                     }
                 }
             }
         }
 
-        let shape_bytes = self.upload_vertices(&mut cache.shape_vbuf, "vuoom-shape-verts", &verts);
-        let layer_bytes =
-            self.upload_vertices(&mut cache.layer_vbuf, "vuoom-layer-verts", &layer_verts);
+        let shape_bytes = self.upload_vertices(
+            &mut cache.shape_vbuf,
+            "vuoom-shape-verts",
+            &cache.shape_verts,
+        );
+        let layer_bytes = self.upload_vertices(
+            &mut cache.layer_vbuf,
+            "vuoom-layer-verts",
+            &cache.layer_verts,
+        );
 
         if let Some(text_guard) = text_guard.as_deref_mut() {
             let TextState {
@@ -2099,11 +3071,11 @@ impl Compositor {
                 label_cache,
                 caption_cache,
             } = text_guard;
-            let mut text_areas: Vec<TextArea> = label_keys
+            let mut text_areas: Vec<TextArea> = label_indices
                 .iter()
-                .zip(&labels)
-                .filter_map(|(key, label)| {
-                    label_cache.get(key).map(|buf| TextArea {
+                .zip(scene.texts.iter().chain(&scene.key_texts))
+                .filter_map(|(&idx, label)| {
+                    label_cache.get(idx).map(|(_, buf)| TextArea {
                         buffer: buf,
                         left: label.x as f32,
                         top: label.y as f32,
@@ -2156,6 +3128,11 @@ impl Compositor {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        if generate_mips {
+            if let Some(blit) = self.mip_blit.as_ref() {
+                encode_mip_passes(&mut encoder, blit, &cache.src_mip_passes);
+            }
+        }
         if let (Some(bytes), Some((vbuf, _)), Some(layer)) =
             (layer_bytes, &cache.layer_vbuf, &cache.pointer_layer)
         {
@@ -2176,7 +3153,7 @@ impl Compositor {
             pass.set_pipeline(&self.shape_pipeline);
             pass.set_bind_group(0, &cache.shape_bind_group, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(0..bytes));
-            pass.draw(0..layer_verts.len() as u32, 0..1);
+            pass.draw(0..cache.layer_verts.len() as u32, 0..1);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2205,7 +3182,7 @@ impl Compositor {
                 pass.set_pipeline(&self.shape_pipeline);
                 pass.set_bind_group(0, &cache.shape_bind_group, &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(0..bytes));
-                pass.draw(0..verts.len() as u32, 0..1);
+                pass.draw(0..cache.shape_verts.len() as u32, 0..1);
             }
             let sprite = match picture {
                 Some(pic) => Some(&pic.bind_group),
@@ -2446,17 +3423,40 @@ mod tests {
         premultiply(&mut px);
         assert_eq!(px, [100, 50, 25, 128, 0, 0, 0, 0]);
 
-        // A 3×2 picture halves to 1×1: the odd column is left out.
-        let px: Vec<u8> = [10u8, 20, 30, 40, 50, 60]
-            .iter()
-            .flat_map(|&v| [v; 4])
-            .collect();
-        let (small, w, h) = halve(&px, 3, 2);
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(small, [30; 4]);
+        // Linear-light mip halving avoids gamma darkening: alternating black and white pixels
+        // halve to ~188 sRGB (50% linear luminance) rather than darkened ~128.
+        let mut checker = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                checker.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let checker_levels = mip_chain_linear(&checker, 4, 4, POINTER_MAX);
+        assert_eq!(checker_levels.len(), 3); // 4x4, 2x2, 1x1
+        let mip1 = &checker_levels[1].0;
+        assert!(
+            (184..=192).contains(&mip1[0]) && mip1[3] == 255,
+            "expected ~188 linear-light mip average, got {:?}",
+            &mip1[..4]
+        );
+
+        // Translucent white edge next to transparent pixels retains full straight white
+        // without dark fringe bleeding.
+        let edge: Vec<u8> = [
+            [255u8, 255, 255, 255],
+            [255, 255, 255, 255],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let edge_levels = mip_chain_linear(&edge, 2, 2, POINTER_MAX);
+        assert_eq!(edge_levels[1].0, [128, 128, 128, 128]);
 
         // A tall picture is shrunk to fit, then mipmapped down to a single pixel.
-        let levels = mip_chain(vec![255; 40 * 1200 * 4], 40, 1200, POINTER_MAX);
+        let levels = mip_chain_linear(&vec![255; 40 * 1200 * 4], 40, 1200, POINTER_MAX);
         let sizes: Vec<(u32, u32)> = levels.iter().map(|l| (l.1, l.2)).collect();
         assert_eq!(sizes[0], (10, 300));
         assert_eq!(*sizes.last().unwrap(), (1, 1));
@@ -2700,5 +3700,259 @@ mod tests {
         drop(aborted);
         let after = compositor.composite_scene(&src_a, None, 8, 8, 8, 8, &styled_scene, bg, None);
         assert_eq!(after.len(), 8 * 8 * 4);
+    }
+
+    #[test]
+    fn gpu_mipmaps_downscale_checkerboard_in_linear_light_without_aliasing() {
+        let Some(compositor) = Compositor::new() else {
+            eprintln!("no GPU adapter (CI without a GPU), skipping");
+            return;
+        };
+        // 64x64 1px black/white checkerboard downscaled 4x to 16x16 (`span_px = 4.0 > 2.2`).
+        let mut src = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                src.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let scene = Scene {
+            layout: CompositeLayout {
+                src_rect: NormRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                },
+                dst_rect: PxRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 16.0,
+                    h: 16.0,
+                },
+                corner_radius_px: 0.0,
+                shadow: crate::layout::PxShadow::default(),
+            },
+            texts: Vec::new(),
+            arrows: Vec::new(),
+            highlights: Vec::new(),
+            spot_corners: Vec::new(),
+            strokes: Vec::new(),
+            ripples: Vec::new(),
+            key_chips: Vec::new(),
+            key_texts: Vec::new(),
+            masks: Vec::new(),
+            mosaics: Vec::new(),
+            cursor: None,
+            camera: None,
+            caption: None,
+            blur_from: None,
+        };
+        let bg = BgFill::solid([0.0, 0.0, 0.0, 1.0]);
+        for quality in [RenderQuality::Export, RenderQuality::Preview] {
+            let out = compositor.composite_scene_with_quality(
+                &src,
+                Some(1),
+                64,
+                64,
+                16,
+                16,
+                &scene,
+                bg,
+                None,
+                quality,
+            );
+            assert_eq!(out.len(), 16 * 16 * 4);
+            // Interior pixel should average to ~188 sRGB (50% linear luminance) with no Moire.
+            let i = (8 * 16 + 8) * 4;
+            let px = &out[i..i + 4];
+            assert!(
+                (170..=205).contains(&px[0])
+                    && (170..=205).contains(&px[1])
+                    && (170..=205).contains(&px[2]),
+                "quality={quality:?} expected linear-light mip average ~188, got {px:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backdrop_mipmaps_render_scaled_wallpaper_in_linear_light() {
+        let Some(compositor) = Compositor::new() else {
+            eprintln!("no GPU adapter (CI without a GPU), skipping");
+            return;
+        };
+        let mut wall = Vec::with_capacity(64 * 64 * 4);
+        for y in 0..64 {
+            for x in 0..64 {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                wall.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        compositor.set_backdrop_image(Some((&wall, 64, 64)));
+        let src = [0u8, 0, 0, 255].repeat(4 * 4);
+        // Frame occupies tiny center so corner pixels show the scaled wallpaper backdrop.
+        let scene = Scene {
+            layout: CompositeLayout {
+                src_rect: NormRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                },
+                dst_rect: PxRect {
+                    x: 6.0,
+                    y: 6.0,
+                    w: 4.0,
+                    h: 4.0,
+                },
+                corner_radius_px: 0.0,
+                shadow: crate::layout::PxShadow::default(),
+            },
+            texts: Vec::new(),
+            arrows: Vec::new(),
+            highlights: Vec::new(),
+            spot_corners: Vec::new(),
+            strokes: Vec::new(),
+            ripples: Vec::new(),
+            key_chips: Vec::new(),
+            key_texts: Vec::new(),
+            masks: Vec::new(),
+            mosaics: Vec::new(),
+            cursor: None,
+            camera: None,
+            caption: None,
+            blur_from: None,
+        };
+        let bg = BgFill {
+            image: true,
+            ..BgFill::solid([0.0, 0.0, 0.0, 1.0])
+        };
+        let out = compositor.composite_scene(&src, None, 4, 4, 16, 16, &scene, bg, None);
+        let px = &out[(2 * 16 + 2) * 4..(2 * 16 + 2) * 4 + 4];
+        assert!(
+            (170..=205).contains(&px[0]),
+            "expected ~188 linear-light mipmapped wallpaper, got {px:?}"
+        );
+        compositor.set_backdrop_image(None);
+    }
+
+    #[test]
+    fn cpu_cursor_fast_path_matches_gpu_for_dot_arrow_sprite_and_ripples() {
+        let Some(compositor) = Compositor::new() else {
+            eprintln!("no GPU adapter (CI without a GPU), skipping");
+            return;
+        };
+        let source = [30u8, 60, 90, 255].repeat(64 * 64);
+        let bg = BgFill::solid([0.0, 0.0, 0.0, 1.0]);
+        let make_scene = |cursor: Option<ResolvedCursor>, with_ripple: bool| Scene {
+            layout: CompositeLayout {
+                src_rect: NormRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1.0,
+                },
+                dst_rect: PxRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 64.0,
+                    h: 64.0,
+                },
+                corner_radius_px: 0.0,
+                shadow: crate::layout::PxShadow::default(),
+            },
+            texts: Vec::new(),
+            arrows: Vec::new(),
+            highlights: Vec::new(),
+            spot_corners: Vec::new(),
+            strokes: Vec::new(),
+            ripples: if with_ripple {
+                vec![ResolvedHighlight {
+                    x: 16.0,
+                    y: 16.0,
+                    w: 32.0,
+                    h: 32.0,
+                    thickness_px: 3.0,
+                    filled: false,
+                    ellipse: true,
+                    color: Color::rgba(1.0, 0.9, 0.2, 0.7),
+                }]
+            } else {
+                Vec::new()
+            },
+            key_chips: Vec::new(),
+            key_texts: Vec::new(),
+            masks: Vec::new(),
+            mosaics: Vec::new(),
+            cursor,
+            camera: None,
+            caption: None,
+            blur_from: None,
+        };
+
+        // Helper: force the exact same scene through the GPU pipeline for pixel comparison.
+        let run_gpu = |scene: &Scene| -> Vec<u8> {
+            let pending = compositor.submit_render_and_copy(
+                0,
+                &source,
+                None,
+                64,
+                64,
+                64,
+                64,
+                scene,
+                bg,
+                None,
+                RenderQuality::Export,
+            );
+            compositor.finish_single_readback(pending, 64, 64)
+        };
+
+        // 1. Opaque & semi-transparent Dot cursor + click ripple: exact SDF match.
+        for alpha in [1.0, 0.5] {
+            let scene = make_scene(Some(cursor_at_center(PointerLook::Dot, alpha)), true);
+            assert!(is_plain_1to1_with_cursor(64, 64, 64, 64, &scene, None));
+            assert!(!is_plain_1to1(64, 64, 64, 64, &scene, None));
+            let cpu = compositor.composite_scene(&source, None, 64, 64, 64, 64, &scene, bg, None);
+            let gpu = run_gpu(&scene);
+            let max_diff = cpu
+                .iter()
+                .zip(&gpu)
+                .map(|(&a, &b)| (i16::from(a) - i16::from(b)).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 4,
+                "Dot+ripple (alpha={alpha}) CPU vs GPU max channel diff = {max_diff}"
+            );
+        }
+
+        // 2. Classic arrow cursor (both CPU fast path and GPU anti-aliased skirt path).
+        let arrow_scene = make_scene(Some(cursor_at_center(PointerLook::Classic, 1.0)), false);
+        let cpu_arrow =
+            compositor.composite_scene(&source, None, 64, 64, 64, 64, &arrow_scene, bg, None);
+        let gpu_arrow = run_gpu(&arrow_scene);
+        // Interior body pixel (just down-right of tip (32, 32)) must be bright white on both.
+        let body_i = (42 * 64 + 36) * 4;
+        assert!(cpu_arrow[body_i] > 240 && gpu_arrow[body_i] > 240);
+
+        // 3. Picture sprite cursor with shadow + alpha.
+        let red = [0u8, 0, 255, 255].repeat(16 * 16);
+        compositor.set_pointer_image(Some((&red, 16, 16)));
+        let pic_scene = make_scene(Some(cursor_at_center(PointerLook::Image, 0.6)), false);
+        let cpu_pic =
+            compositor.composite_scene(&source, None, 64, 64, 64, 64, &pic_scene, bg, None);
+        let gpu_pic = run_gpu(&pic_scene);
+        let pic_diff = cpu_pic
+            .iter()
+            .zip(&gpu_pic)
+            .map(|(&a, &b)| (i16::from(a) - i16::from(b)).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            pic_diff <= 3,
+            "Picture sprite CPU vs GPU max channel diff = {pic_diff}"
+        );
+        compositor.set_pointer_image(None);
     }
 }

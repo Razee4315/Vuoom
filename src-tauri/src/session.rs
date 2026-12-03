@@ -9,7 +9,7 @@
 //! CI verifies it compiles.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -38,13 +38,15 @@ use vuoom_encode::{
 use vuoom_input::{normalize, zoom_marks, CaptureRegion, Clock, InputRecorder, RawEvent};
 use vuoom_preview::{pack_frame_owned, FrameMeta, PreviewServer};
 use vuoom_project::{
-    output_duration, output_to_source, source_to_output, ArrowAnnotation, ArrowStyle, AudioKind,
-    AudioTrack, Background, CameraOverlay, Caption, CaptionStyle, ClickStyle, Color, CropRect,
-    CursorStyle, FrameStyle, HighlightBox, HighlightShape, KeyTap, PointerShape, PointerShapeAt,
-    Project, Rect, Shadow, SourceInfo, SpeedRegion, StrokeAnnotation, TextAnnotation, TimeRange,
-    TimelineMap, Trim, ZoomConfig, ZoomKeyframe,
+    output_duration, source_to_output, ArrowAnnotation, ArrowStyle, AudioKind, AudioTrack,
+    Background, CameraOverlay, Caption, CaptionStyle, ClickStyle, Color, CropRect, CursorStyle,
+    FrameStyle, HighlightBox, HighlightShape, KeyTap, PointerShape, PointerShapeAt, Project, Rect,
+    Shadow, SourceInfo, SpeedRegion, StrokeAnnotation, TextAnnotation, TimeRange, TimelineMap,
+    Trim, ZoomConfig, ZoomKeyframe,
 };
-use vuoom_render::{build_scene, is_plain_1to1, BgFill, Compositor};
+use vuoom_render::{
+    build_scene, build_scene_with_fps, is_plain_1to1, BgFill, Compositor, RenderQuality,
+};
 use vuoom_zoom::{plan_zooms, simulate, CameraTrack, InputEvent, ZoomMode, ZoomStyle};
 
 /// How a new take starts out (Settings > New recordings), applied when it stops.
@@ -327,6 +329,11 @@ struct Edited {
     project: Option<Arc<Project>>,
     track: Option<Arc<CameraTrack>>,
     start_qpc: i64,
+    /// Cached measured recording FPS from `frames`, avoiding an O(N) scan over all frame
+    /// timestamps on every `clip_state()` snapshot.
+    cached_fps: Option<f64>,
+    /// Monotonic clip revision bumped whenever a clip is loaded, replaced, restored, or merged.
+    clip_rev: u64,
     /// The clip's webcam frames, opened on first use. Dropped with the clip, so no file
     /// handle outlives it (the scratch folder of an opened bundle is deleted after the next open).
     camera: Option<Arc<crate::camera::Frames>>,
@@ -465,6 +472,17 @@ pub struct Session {
     /// to `false` at the start of each export. Only one export runs at a time from the UI, so a
     /// single flag is enough, no per-export token needed.
     export_cancel: AtomicBool,
+    /// Monotonic generation token for export size estimation: bumped on every new estimate
+    /// request, dialog close / cancel, export start, or clip replacement so obsolete work
+    /// aborts immediately instead of competing with active exports or newer slider positions.
+    estimate_gen: AtomicU64,
+    /// Monotonic clip identity counter bumped on every clip load/replace/merge.
+    clip_rev: AtomicU64,
+    /// Monotonic invalidation token for the last-published preview frame cache.
+    preview_gen: AtomicU64,
+    /// Signature of the last composited preview frame pushed to `preview.sink()`, so visually
+    /// identical `seek()` calls skip disk decode, GPU compositing, and WebSocket transfer.
+    last_preview: Mutex<Option<PreviewKey>>,
     /// Set by `cancel_captions` to stop a model download or a transcription in progress.
     /// Reset when the next one starts (one runs at a time from the UI).
     captions_cancel: Arc<AtomicBool>,
@@ -539,8 +557,54 @@ impl Session {
             camera: crate::camera::Camera::default(),
             current_recovery: Mutex::new(None),
             export_cancel: AtomicBool::new(false),
+            estimate_gen: AtomicU64::new(0),
+            clip_rev: AtomicU64::new(0),
+            preview_gen: AtomicU64::new(0),
+            last_preview: Mutex::new(None),
             captions_cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    fn next_clip_rev(&self) -> u64 {
+        self.clip_rev.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Clear the preview visual-dedup cache so the next `seek()` always composites and sends a
+    /// fresh frame (called on clip changes, record-flow transitions, and WS reconnects).
+    pub fn invalidate_preview(&self) {
+        self.preview_gen.fetch_add(1, Ordering::SeqCst);
+        *self.last_preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Abort any in-flight export size estimation by advancing its generation token.
+    pub fn cancel_estimate(&self) {
+        self.estimate_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn install_edited(
+        &self,
+        store: FrameStore,
+        project: Project,
+        track: CameraTrack,
+        start_qpc: i64,
+    ) {
+        let cached_fps = recorded_fps(store.recs(), self.clock);
+        let clip_rev = self.next_clip_rev();
+        self.cancel_estimate();
+        {
+            let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
+            // Fresh clip → fresh (empty) undo history.
+            *edited = Edited {
+                frames: Some(Arc::new(store)),
+                project: Some(Arc::new(project)),
+                track: Some(Arc::new(track)),
+                start_qpc,
+                cached_fps,
+                clip_rev,
+                ..Edited::default()
+            };
+        }
+        self.invalidate_preview();
     }
 
     /// Set the capture region (monitor-relative physical px) for the next recording;
@@ -682,6 +746,7 @@ impl Session {
             .filter(|path| !self.holds_pointer(path));
         if let Some(path) = new_picture {
             load_pointer(path)?;
+            self.invalidate_preview();
         }
         self.with_project("cursor-style", |p| {
             p.cursor = style;
@@ -914,6 +979,9 @@ impl Session {
     /// The localhost port the webview connects to for the live preview.
     #[must_use]
     pub fn preview_port(&self) -> u16 {
+        // A caller querying the port is about to connect a fresh WebSocket client; drop any
+        // cached preview signature so the next `seek()` always delivers a frame to it.
+        self.invalidate_preview();
         self.preview.port()
     }
 
@@ -1113,6 +1181,9 @@ impl Session {
             sink,
             preview_on,
         );
+        let tap_busy = preview.busy_flag();
+        self.cancel_estimate();
+        self.invalidate_preview();
         // Stream frames straight to disk so recording length is bounded by disk, not RAM.
         let drain_stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&drain_stop);
@@ -1140,9 +1211,15 @@ impl Session {
                     Ok(f) => {
                         let tap_due =
                             last_tap.is_none_or(|t| t.elapsed() >= live_preview::TAP_EVERY);
-                        if tap_due && tap_on.load(Ordering::Relaxed) {
+                        if tap_due
+                            && tap_on.load(Ordering::Relaxed)
+                            && !tap_busy.load(Ordering::Acquire)
+                        {
                             last_tap = Some(std::time::Instant::now());
-                            let _ = tap_tx.try_send(live_preview::sample(&f));
+                            tap_busy.store(true, Ordering::Release);
+                            if tap_tx.try_send(live_preview::sample(&f)).is_err() {
+                                tap_busy.store(false, Ordering::Release);
+                            }
                         }
                         if write_err.is_none() {
                             since_disk_check += 1;
@@ -1444,15 +1521,7 @@ impl Session {
             return Ok(RecordingSummary { warning, ..summary });
         }
 
-        let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-        // Fresh clip → fresh (empty) undo history.
-        *edited = Edited {
-            frames: Some(Arc::new(store)),
-            project: Some(Arc::new(project)),
-            track: Some(Arc::new(track)),
-            start_qpc: session.start_qpc,
-            ..Edited::default()
-        };
+        self.install_edited(store, project, track, session.start_qpc);
 
         // Any drop is worth a log line (helps diagnose choppy takes after the fact); only a
         // material shortfall becomes a user-facing warning below.
@@ -1498,12 +1567,14 @@ impl Session {
     }
 
     /// Put a clip back as the loaded one, after a take that was to join it didn't.
-    fn restore_base(&self, base: Edited, dir: PathBuf) {
+    fn restore_base(&self, mut base: Edited, dir: PathBuf) {
+        base.clip_rev = self.next_clip_rev();
         *self.edited.lock().unwrap_or_else(|e| e.into_inner()) = base;
         *self
             .current_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(dir);
+        self.invalidate_preview();
     }
 
     /// Join a finished take onto `base`, the clip it was recorded for, and make that the
@@ -1577,18 +1648,24 @@ impl Session {
             "The added take's camera isn't shown: a clip has one camera track.".to_string()
         });
         let result = summary(&project, joined.len());
+        let cached_fps = recorded_fps(joined.recs(), self.clock);
+        let clip_rev = self.next_clip_rev();
         let mut merged = Edited {
             frames: Some(Arc::new(joined)),
             project: Some(Arc::new(project)),
             start_qpc: base_qpc,
+            cached_fps,
+            clip_rev,
             ..Edited::default()
         };
         resimulate(&mut merged);
+        self.cancel_estimate();
         *self.edited.lock().unwrap_or_else(|e| e.into_inner()) = merged;
         *self
             .current_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(dir);
+        self.invalidate_preview();
         (result, note)
     }
 
@@ -1597,6 +1674,8 @@ impl Session {
         use crate::sample::{self, FPS, HEIGHT, SECONDS, WIDTH};
         // Off the take rotation: trying the sample must never push out a real take. The
         // old clip goes first, it may be an earlier sample in this same folder.
+        self.cancel_estimate();
+        self.invalidate_preview();
         *self.edited.lock().unwrap_or_else(|e| e.into_inner()) = Edited::default();
         let dir = frame_store::sample_dir();
         let mut writer = FrameWriter::create(dir.clone())?;
@@ -1652,13 +1731,7 @@ impl Session {
             .current_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(dir);
-        *self.edited.lock().unwrap_or_else(|e| e.into_inner()) = Edited {
-            frames: Some(Arc::new(store)),
-            project: Some(Arc::new(project)),
-            track: Some(Arc::new(track)),
-            start_qpc,
-            ..Edited::default()
-        };
+        self.install_edited(store, project, track, start_qpc);
         Ok(summary)
     }
 
@@ -1674,41 +1747,70 @@ impl Session {
     /// frame down again, after it had been rendered, read back, sent and drawn at up to
     /// ten times the pixels. `None` renders at full size.
     pub fn seek(&self, t: f64, max_width: Option<u32>) -> Result<(), String> {
-        // Snapshot the consistent (project, track, frames, epoch) tuple under a short lock, then
-        // release it before the disk read + GPU composite + readback (~50-150ms at 4K) so a
-        // scrub never serializes with edits. Cloning the four together preserves a coherent
-        // snapshot the same way the export paths do.
-        let (project, track, store, start_qpc) = {
+        // Snapshot the consistent (project, track, frames, epoch, clip_rev) tuple under a
+        // short lock, then release it before the disk read + GPU composite + readback
+        // (~50-150ms at 4K) so a scrub never serializes with edits. Cloning the handles
+        // together preserves a coherent snapshot the same way the export paths do.
+        let (project, track, store, start_qpc, clip_rev) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
             (
                 Arc::clone(edited.project.as_ref().ok_or("no recording")?),
                 Arc::clone(edited.track.as_ref().ok_or("no recording")?),
                 Arc::clone(edited.frames.as_ref().ok_or("no frames")?),
                 edited.start_qpc,
+                edited.clip_rev,
             )
         };
         let compositor = self.compositor.as_ref().ok_or("no GPU compositor")?;
-        self.sync_backdrop(compositor, &project.frame);
-        self.sync_pointer(compositor, project.cursor.as_ref());
+        let preview_gen = self.preview_gen.load(Ordering::SeqCst);
         let idx = nearest_idx(store.recs(), self.clock, start_qpc, t).ok_or("no frames")?;
-        let frame = store.frame(idx)?;
+        let pixels_id = store.pixels_id_at(idx).ok_or("no frames")?;
 
         let (out_w, out_h) = project.output_dims();
         let max_width = max_width.map(|w| w.max(PREVIEW_MIN_WIDTH));
         let (out_w, out_h) = scaled_dims(out_w, out_h, max_width, false);
-        let mut scene = build_scene(&project, &track, out_w, out_h, t);
-        // Annotations are drawn live by the editor's interactive SVG overlay, not baked into
-        // the preview, a baked copy would lag the overlay during a drag and look glitchy.
-        // They ARE baked into the final GIF at export time.
-        scene.texts.clear();
-        scene.arrows.clear();
-        scene.highlights.clear();
-        scene.spot_corners.clear();
-        scene.strokes.clear();
-        // Hide masks do stay: they move with a zoom, which the overlay can't show.
+        let scene = build_preview_scene(&project, &track, out_w, out_h, t);
         let cam_frames = scene.camera.and_then(|_| self.camera_frames());
-        let cam = crate::camera::frame_for(&scene, cam_frames.as_deref());
-        let rgba = compositor.composite_scene(
+        let cam_idx = cam_frames
+            .as_deref()
+            .and_then(|cf| scene.camera.and_then(|b| cf.index_at(b.t)));
+        let bg = background_fill(&project.frame);
+        let backdrop_path = match &project.frame.background {
+            Background::Image { path } => Some(path.as_str()),
+            _ => None,
+        };
+        let pointer_path = project.cursor.as_ref().and_then(CursorStyle::image_path);
+
+        // Skip disk LZ4 decode, GPU compositing, readback, and WebSocket transfer when the
+        // resolved preview picture is visually identical to the last published frame (e.g.
+        // static screen stretches during playback, or edits to SVG-owned annotations).
+        if self
+            .last_preview
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|prev| {
+                prev.matches(
+                    clip_rev,
+                    out_w,
+                    out_h,
+                    pixels_id,
+                    cam_idx,
+                    bg,
+                    backdrop_path,
+                    pointer_path,
+                    &scene,
+                )
+            })
+        {
+            return Ok(());
+        }
+
+        self.sync_backdrop(compositor, &project.frame);
+        self.sync_pointer(compositor, project.cursor.as_ref());
+        let frame = store.frame(idx)?;
+        let cam = cam_idx.and_then(|_| crate::camera::frame_for(&scene, cam_frames.as_deref()));
+        let rgba = compositor.composite_scene_with_quality(
             &frame.bgra,
             Some(frame.pixels_id),
             frame.width,
@@ -1716,8 +1818,9 @@ impl Session {
             out_w,
             out_h,
             &scene,
-            background_fill(&project.frame),
+            bg,
             cam.as_deref().map(Decoded::image),
+            RenderQuality::Preview,
         );
         let meta = FrameMeta {
             stride: out_w * 4,
@@ -1727,15 +1830,29 @@ impl Session {
             target_time_ns: (t * 1e9) as u64,
         };
         self.preview.sink().publish(pack_frame_owned(rgba, meta));
+        if self.preview_gen.load(Ordering::SeqCst) == preview_gen {
+            *self.last_preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(PreviewKey {
+                clip_rev,
+                out_w,
+                out_h,
+                pixels_id,
+                cam_idx,
+                bg,
+                backdrop_path: backdrop_path.map(str::to_owned),
+                pointer_path: pointer_path.map(str::to_owned),
+                scene,
+            });
+        }
         Ok(())
     }
 
-    /// Request that any in-flight GIF/MP4 export abort at the next frame boundary. Idempotent
-    /// and safe to call when no export is running, the flag is reset at the start of each
-    /// export. The aborting loop deletes its partial output file (see `export_gif_impl` /
-    /// `export_mp4_impl`).
+    /// Request that any in-flight GIF/MP4 export (or export size estimate) abort at the next
+    /// frame boundary. Idempotent and safe to call when no export is running, the flag is
+    /// reset at the start of each export. The aborting loop deletes its partial output file
+    /// (see `export_gif_impl` / `export_mp4_impl`).
     pub fn cancel_export(&self) {
         self.export_cancel.store(true, Ordering::SeqCst);
+        self.cancel_estimate();
     }
 
     /// Note that the loaded take reached a file the user chose (a saved project, a GIF, an
@@ -1892,6 +2009,8 @@ impl Session {
         width: Option<u32>,
         even: bool,
     ) -> Result<ExportSnapshot<'_>, String> {
+        // Abort any in-flight size estimation so it never competes with the real export.
+        self.cancel_estimate();
         self.export_cancel.store(false, Ordering::SeqCst);
         let (project, track, store, start_qpc) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
@@ -1965,7 +2084,8 @@ impl Session {
                 let idx = nearest_idx_paced(store.recs(), clock, start_qpc, t_src, fps)
                     .ok_or("no frames")?;
                 let pixels_id = store.pixels_id_at(idx).ok_or("no frames")?;
-                let scene = build_scene(&project, &track, out_w, out_h, t_src);
+                let scene =
+                    build_scene_with_fps(&project, &track, out_w, out_h, t_src, f64::from(fps));
                 let cam_idx = cam_frames
                     .as_ref()
                     .and_then(|cf| scene.camera.and_then(|b| cf.index_at(b.t)));
@@ -2436,6 +2556,11 @@ impl Session {
         const MOTION_FUDGE: f64 = 1.15;
         const WINDOW: usize = 12;
 
+        // Every new estimate bumps the generation token so any earlier in-flight estimate
+        // immediately aborts instead of competing for disk/GPU/CPU.
+        let my_gen = self.estimate_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let is_cancelled = || self.estimate_gen.load(Ordering::SeqCst) != my_gen;
+
         // Detach the state the sampling needs under a short lock, then drop the real lock so the
         // GPU compositing + throwaway sample encodes below run unlocked (they only read, never
         // mutate `edited`). `undo`/`redo` stay empty, the helpers read only project/track/
@@ -2447,6 +2572,8 @@ impl Session {
                 project: guard.project.clone(),
                 track: guard.track.clone(),
                 start_qpc: guard.start_qpc,
+                cached_fps: guard.cached_fps,
+                clip_rev: guard.clip_rev,
                 ..Edited::default()
             }
         };
@@ -2461,15 +2588,27 @@ impl Session {
 
         let mut windows: Vec<(u64, u64, usize)> = Vec::with_capacity(starts.len());
         for (k, &start) in starts.iter().enumerate() {
+            if is_cancelled() {
+                return Err("estimate cancelled".into());
+            }
             let start = start.min(total - win);
             let indices: Vec<usize> = (start..start + win).collect();
-            let frames = self.composite_indices(&edited, fps, width, &indices)?;
+            let frames = self.composite_indices(&edited, fps, width, &indices, &is_cancelled)?;
             if frames.is_empty() {
                 continue;
             }
+            if is_cancelled() {
+                return Err("estimate cancelled".into());
+            }
             let window_bytes = measure(&frames, k, "win")?;
+            if is_cancelled() {
+                return Err("estimate cancelled".into());
+            }
             let key_bytes = measure(&frames[0..1], k, "key")?;
             windows.push((window_bytes, key_bytes, frames.len()));
+        }
+        if is_cancelled() {
+            return Err("estimate cancelled".into());
         }
         Ok(estimate_delta_total_bytes(&windows, total, MOTION_FUDGE))
     }
@@ -2490,6 +2629,7 @@ impl Session {
         fps: u32,
         width: Option<u32>,
         indices: &[usize],
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<RgbaImage>, String> {
         let compositor = self.compositor.as_ref().ok_or("no GPU compositor")?;
         let project = edited.project.as_ref().ok_or("no recording")?;
@@ -2505,8 +2645,9 @@ impl Session {
         let (out_w, out_h) = scaled_dims(out_w, out_h, width, false);
         let bg = background_fill(&project.frame);
         let (t0, span, regions, cuts) = out_mapping(project);
-        let d_out = output_duration(span, &regions, &cuts);
-        // The caller holds `edited`, so the camera track is opened here rather than cached.
+        let timeline = TimelineMap::new(span, &regions, &cuts);
+        let d_out = timeline.output_duration();
+        // The caller detached `edited`, so the camera track is opened here rather than cached.
         let dir = self
             .current_recovery
             .lock()
@@ -2516,14 +2657,28 @@ impl Session {
         let cam_frames = cam_frames.map(Arc::new);
 
         let mut images = Vec::with_capacity(indices.len());
+        let mut prev_key: Option<(FrameKey, RgbaImage)> = None;
         for &i in indices {
+            if is_cancelled() {
+                return Err("estimate cancelled".into());
+            }
             let t_out = (i as f64 / f64::from(fps)).min(d_out);
-            let t_src = t0 + output_to_source(t_out, span, &regions, &cuts);
+            let t_src = t0 + timeline.output_to_source(t_out);
             let idx = nearest_idx(store.recs(), self.clock, edited.start_qpc, t_src)
                 .ok_or("no frames")?;
+            let pixels_id = store.pixels_id_at(idx).ok_or("no frames")?;
+            let scene = build_scene_with_fps(project, track, out_w, out_h, t_src, f64::from(fps));
+            let cam_idx = cam_frames
+                .as_deref()
+                .and_then(|cf| scene.camera.and_then(|b| cf.index_at(b.t)));
+            if let Some((pk, prev_img)) = &prev_key {
+                if pk.matches(pixels_id, cam_idx, &scene) {
+                    images.push(prev_img.clone());
+                    continue;
+                }
+            }
             let frame = store.frame(idx)?;
-            let scene = build_scene(project, track, out_w, out_h, t_src);
-            let cam = crate::camera::frame_for(&scene, cam_frames.as_deref());
+            let cam = cam_idx.and_then(|_| crate::camera::frame_for(&scene, cam_frames.as_deref()));
             let rgba = compositor.composite_scene(
                 &frame.bgra,
                 Some(frame.pixels_id),
@@ -2535,7 +2690,16 @@ impl Session {
                 bg,
                 cam.as_deref().map(Decoded::image),
             );
-            images.push(RgbaImage::new(out_w, out_h, rgba));
+            let img = RgbaImage::new(out_w, out_h, rgba);
+            prev_key = Some((
+                FrameKey {
+                    pixels_id,
+                    cam_idx,
+                    scene,
+                },
+                img.clone(),
+            ));
+            images.push(img);
         }
         Ok(images)
     }
@@ -2833,9 +2997,7 @@ impl Session {
             out_width,
             out_height,
             source_fps: edited
-                .frames
-                .as_ref()
-                .and_then(|store| recorded_fps(store.recs(), self.clock))
+                .cached_fps
                 .map_or(project.source.fps, |fps| fps.max(project.source.fps)),
         })
     }
@@ -3150,6 +3312,7 @@ impl Session {
     /// framed recording. The picture is read first, so a file that isn't one is refused.
     pub fn set_background_image(&self, path: &str) -> Result<(), String> {
         load_backdrop(path)?;
+        self.invalidate_preview();
         self.with_project("", |p| {
             p.frame.background = Background::Image {
                 path: path.to_owned(),
@@ -4345,17 +4508,7 @@ impl Session {
             auto_zooms: false,
             warning: None,
         };
-        {
-            let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-            // Fresh clip → fresh (empty) undo history.
-            *edited = Edited {
-                frames: Some(Arc::new(store)),
-                project: Some(Arc::new(project)),
-                track: Some(Arc::new(track)),
-                start_qpc: base,
-                ..Edited::default()
-            };
-        }
+        self.install_edited(store, project, track, base);
         // The previous clip's file handles went with it: drop its scratch copy (gigabytes).
         if let Some(prev) = previous.filter(|p| *p != dir && frame_store::is_scratch(p)) {
             let _ = std::fs::remove_dir_all(prev);
@@ -4488,14 +4641,7 @@ impl Session {
             .current_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(dir);
-        let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-        *edited = Edited {
-            frames: Some(Arc::new(store)),
-            project: Some(Arc::new(project)),
-            track: Some(Arc::new(track)),
-            start_qpc,
-            ..Edited::default()
-        };
+        self.install_edited(store, project, track, start_qpc);
         Ok(summary)
     }
 
@@ -5170,6 +5316,66 @@ type ExportSnapshot<'a> = (
     BgFill,
 );
 
+/// Build the preview-only scene for `seek()`: SVG-owned annotations (`texts`, `arrows`,
+/// `highlights`, `spot_corners`, `strokes`) are rendered live by `Stage.tsx`'s SVG overlay
+/// and stripped here so the GPU never rasterizes them and editing them doesn't invalidate the
+/// preview bitmap cache. Hide masks, mosaics, click ripples, keystroke chips, smooth cursor,
+/// webcam bubble, captions, and motion blur stay because the GPU owns them.
+fn build_preview_scene(
+    project: &Project,
+    track: &CameraTrack,
+    out_w: u32,
+    out_h: u32,
+    t: f64,
+) -> vuoom_render::Scene {
+    let mut scene = build_scene(project, track, out_w, out_h, t);
+    scene.texts.clear();
+    scene.arrows.clear();
+    scene.highlights.clear();
+    scene.spot_corners.clear();
+    scene.strokes.clear();
+    scene
+}
+
+/// Visual-equivalence signature for the last published preview frame.
+struct PreviewKey {
+    clip_rev: u64,
+    out_w: u32,
+    out_h: u32,
+    pixels_id: u64,
+    cam_idx: Option<usize>,
+    bg: BgFill,
+    backdrop_path: Option<String>,
+    pointer_path: Option<String>,
+    scene: vuoom_render::Scene,
+}
+
+impl PreviewKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        clip_rev: u64,
+        out_w: u32,
+        out_h: u32,
+        pixels_id: u64,
+        cam_idx: Option<usize>,
+        bg: BgFill,
+        backdrop_path: Option<&str>,
+        pointer_path: Option<&str>,
+        scene: &vuoom_render::Scene,
+    ) -> bool {
+        self.clip_rev == clip_rev
+            && self.out_w == out_w
+            && self.out_h == out_h
+            && self.pixels_id == pixels_id
+            && self.cam_idx == cam_idx
+            && self.bg == bg
+            && self.backdrop_path.as_deref() == backdrop_path
+            && self.pointer_path.as_deref() == pointer_path
+            && self.scene.visually_equal(scene)
+    }
+}
+
 /// Lock-free dedup signature for one composited output frame: if pixels, webcam frame, and
 /// visually observable scene parameters match the previous frame, Stage 1 emits `ReadMsg::Repeat`
 /// without decoding BGRA, hitting the GPU, or re-converting NV12/quantizing.
@@ -5236,7 +5442,7 @@ fn read_export_frames(
             let _ = tx.send(Err("no frames".into()));
             break;
         };
-        let scene = build_scene(project, track, out_w, out_h, t_src);
+        let scene = build_scene_with_fps(project, track, out_w, out_h, t_src, f64::from(fps));
         let cam_idx = cam_frames.and_then(|cf| scene.camera.and_then(|b| cf.index_at(b.t)));
         if prev_key
             .as_ref()
@@ -6180,5 +6386,107 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_scene_strips_svg_annotations_and_keeps_gpu_overlays() {
+        let mut project = Project::new(SourceInfo {
+            path: String::new(),
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            duration: 5.0,
+        });
+        let range = TimeRange::with_fade(0.0, 5.0, 0.0);
+        project.texts.push(TextAnnotation {
+            id: 1,
+            text: "Hello".into(),
+            pos: DVec2::new(0.2, 0.3),
+            font_size: 0.05,
+            color: Color::WHITE,
+            bold: true,
+            italic: false,
+            background: true,
+            font: String::new(),
+            badge: false,
+            range,
+        });
+        project.arrows.push(ArrowAnnotation {
+            id: 2,
+            from: DVec2::new(0.1, 0.1),
+            to: DVec2::new(0.4, 0.4),
+            color: Color::WHITE,
+            thickness: 0.01,
+            style: ArrowStyle::Arrow,
+            curve: 0.0,
+            range,
+        });
+        project.highlights.push(HighlightBox {
+            id: 3,
+            rect: Rect {
+                x: 0.2,
+                y: 0.2,
+                w: 0.3,
+                h: 0.3,
+            },
+            color: Color::WHITE,
+            thickness: 0.01,
+            filled: false,
+            shape: HighlightShape::Rect,
+            radius: 0.0,
+            pixelate: false,
+            range,
+        });
+        project.highlights.push(HighlightBox {
+            id: 4,
+            rect: Rect {
+                x: 0.5,
+                y: 0.5,
+                w: 0.2,
+                h: 0.2,
+            },
+            color: Color::BLACK,
+            thickness: 0.0,
+            filled: true,
+            shape: HighlightShape::Mask,
+            radius: 0.0,
+            pixelate: false,
+            range,
+        });
+        let track = simulate(&[], &[], 5.0, 60.0, &ZoomConfig::default());
+
+        let scene_a = build_preview_scene(&project, &track, 1280, 720, 1.0);
+        assert!(scene_a.texts.is_empty());
+        assert!(scene_a.arrows.is_empty());
+        assert!(scene_a.highlights.is_empty());
+        assert!(scene_a.spot_corners.is_empty());
+        assert!(scene_a.strokes.is_empty());
+        assert_eq!(scene_a.masks.len(), 1, "hide masks remain GPU-rendered");
+
+        let bg = background_fill(&project.frame);
+        let key = PreviewKey {
+            clip_rev: 1,
+            out_w: 1280,
+            out_h: 720,
+            pixels_id: 42,
+            cam_idx: None,
+            bg,
+            backdrop_path: None,
+            pointer_path: None,
+            scene: scene_a,
+        };
+
+        // Mutating an SVG-owned text annotation produces a visually equal preview scene.
+        project.texts[0].text = "Updated".into();
+        let scene_b = build_preview_scene(&project, &track, 1280, 720, 1.0);
+        assert!(key.matches(1, 1280, 720, 42, None, bg, None, None, &scene_b));
+        // Changing dimensions, frame pixels_id, or clip_rev invalidates the preview cache.
+        assert!(!key.matches(1, 1920, 1080, 42, None, bg, None, None, &scene_b));
+        assert!(!key.matches(1, 1280, 720, 43, None, bg, None, None, &scene_b));
+        assert!(!key.matches(2, 1280, 720, 42, None, bg, None, None, &scene_b));
+        // Moving a GPU-owned hide mask invalidates the preview cache.
+        project.highlights[1].rect.x = 0.6;
+        let scene_c = build_preview_scene(&project, &track, 1280, 720, 1.0);
+        assert!(!key.matches(1, 1280, 720, 42, None, bg, None, None, &scene_c));
     }
 }

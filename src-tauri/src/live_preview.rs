@@ -84,6 +84,7 @@ pub fn sample(frame: &CapturedFrame) -> PreviewFrame {
 /// A running live-preview worker. Dropping or calling [`LivePreview::stop`] ends it.
 pub struct LivePreview {
     stop: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -105,6 +106,7 @@ impl LivePreview {
         enabled: Arc<AtomicBool>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
         let feed = Feed {
             region,
@@ -112,12 +114,22 @@ impl LivePreview {
             amount,
             mark_pointer,
             enabled,
+            busy: Arc::clone(&busy),
         };
         let handle = std::thread::spawn(move || run(&frames, &feed, &sink, &stop_worker));
         Self {
             stop,
+            busy,
             handle: Some(handle),
         }
+    }
+
+    /// Shared atomic guard indicating a sampled frame is queued or being rendered.
+    /// The capture drain checks this before calling [`sample`] so it never spends CPU
+    /// downscaling frames while the preview worker is busy.
+    #[must_use]
+    pub fn busy_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.busy)
     }
 
     /// Signal the worker to stop and wait for it to finish.
@@ -143,6 +155,16 @@ struct Feed {
     mark_pointer: bool,
     /// The panel's preview switch.
     enabled: Arc<AtomicBool>,
+    /// True while a sampled frame is queued or being rendered by this worker.
+    busy: Arc<AtomicBool>,
+}
+
+struct ClearOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// What the last published preview showed, to skip repainting an unchanged picture.
@@ -166,6 +188,7 @@ impl Shown {
 }
 
 fn run(frames: &Receiver<PreviewFrame>, feed: &Feed, sink: &FrameSink, stop: &AtomicBool) {
+    let _clear_busy = ClearOnDrop(&feed.busy);
     // The preview is the least important work of a take: let the app being recorded and
     // the frame encoder win the processor.
     crate::frame_store::lower_thread_priority();
@@ -210,10 +233,12 @@ fn run(frames: &Receiver<PreviewFrame>, feed: &Feed, sink: &FrameSink, stop: &At
         }
 
         if !enabled {
+            feed.busy.store(false, Ordering::Release);
             shown = None;
             continue;
         }
         let Some(frame) = latest.as_ref() else {
+            feed.busy.store(false, Ordering::Release);
             continue;
         };
         let cursor = cursor_norm(feed.region, feed.origin, frame.full_w, frame.full_h);
@@ -228,7 +253,9 @@ fn run(frames: &Receiver<PreviewFrame>, feed: &Feed, sink: &FrameSink, stop: &At
         last_emit = t;
         fresh = false;
         shown = Some(now);
-        if let Some(packed) = render_preview(&frame.frame, now.cam, now.marker) {
+        let packed = render_preview(&frame.frame, now.cam, now.marker);
+        feed.busy.store(false, Ordering::Release);
+        if let Some(packed) = packed {
             sink.publish(packed);
         }
     }

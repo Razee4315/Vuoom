@@ -294,6 +294,9 @@ pub fn enter_overlay(
     let _ = main.set_fullscreen(true);
     let _ = main.show();
     let _ = main.set_focus();
+    if let Ok(session) = engine.session() {
+        session.invalidate_preview();
+    }
     Ok(backdrop)
 }
 
@@ -559,14 +562,13 @@ fn resize_anchored(rect: Rect, size: (i32, i32), monitor: Rect) -> (i32, i32) {
 #[tauri::command]
 pub async fn finish_recording(
     app: AppHandle,
-    engine: tauri::State<'_, Engine>,
     hotkey: tauri::State<'_, RecordingHotkey>,
     border: tauri::State<'_, BorderState>,
 ) -> Result<RecordingSummary, String> {
     drop_hotkey(&hotkey);
     drop_border(&border);
     drag_wall::remove(&app); // stop constraining panel drags now the recording is over
-    let result = engine.session()?.stop_recording();
+    let result = run_blocking(app.clone(), "stop recording", |s| s.stop_recording()).await;
     restore_editor(&app); // always, even if stop failed
     result
 }
@@ -581,6 +583,9 @@ pub fn cancel_record_flow(
     drop_hotkey(&hotkey);
     drop_border(&border);
     drag_wall::remove(&app);
+    if let Ok(session) = app.state::<Engine>().session() {
+        session.invalidate_preview();
+    }
     restore_editor(&app);
     Ok(())
 }
@@ -678,39 +683,47 @@ pub fn default_save_dir(app: AppHandle) -> Result<String, String> {
 /// else `name (2).ext`, `name (3).ext` and so on, so saving straight to the folder never
 /// overwrites an earlier export.
 #[tauri::command]
-pub fn next_save_path(dir: String, name: String, ext: String) -> Result<String, String> {
-    let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    for n in 1..10_000 {
-        let file = if n == 1 {
-            format!("{name}.{ext}")
-        } else {
-            format!("{name} ({n}).{ext}")
-        };
-        let path = dir.join(file);
-        if !path.exists() {
-            return Ok(path.to_string_lossy().into_owned());
+pub async fn next_save_path(dir: String, name: String, ext: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        for n in 1..10_000 {
+            let file = if n == 1 {
+                format!("{name}.{ext}")
+            } else {
+                format!("{name} ({n}).{ext}")
+            };
+            let path = dir.join(file);
+            if !path.exists() {
+                return Ok(path.to_string_lossy().into_owned());
+            }
         }
-    }
-    Err("no free file name left in that folder".into())
+        Err("no free file name left in that folder".into())
+    })
+    .await
+    .map_err(|e| format!("next save path: {e}"))?
 }
 
 /// Open `dir` in File Explorer, creating it first so a fresh default folder opens too.
 #[tauri::command]
-pub fn open_folder(dir: String) -> Result<(), String> {
-    std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {dir}: {e}"))?;
-    // Finder on a Mac, File Explorer on Windows.
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "explorer"
-    };
-    std::process::Command::new(opener)
-        .arg(&dir)
-        .spawn()
-        .map_err(|e| format!("could not open {dir}: {e}"))?;
-    Ok(())
+pub async fn open_folder(dir: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("could not create {dir}: {e}"))?;
+        // Finder on a Mac, File Explorer on Windows.
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "explorer"
+        };
+        std::process::Command::new(opener)
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("could not open {dir}: {e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("open folder: {e}"))?
 }
 
 /// Show or hide the mouse cursor in the next recording.
@@ -729,17 +742,16 @@ pub fn set_capture_cursor(
 /// idle, color, opacity, shadow, and Vuoom's pointer, a dot or the user's picture) or off
 /// (`null`). A picture that can't be read is refused.
 #[tauri::command]
-pub fn set_cursor_style(
-    engine: tauri::State<'_, Engine>,
-    style: Option<CursorStyle>,
-) -> Result<(), String> {
-    engine.session()?.set_cursor_style(style)
+pub async fn set_cursor_style(app: AppHandle, style: Option<CursorStyle>) -> Result<(), String> {
+    run_blocking(app, "cursor style", move |s| s.set_cursor_style(style)).await
 }
 
 /// Read a picture chosen as the pointer: its size and a small preview for the editor.
 #[tauri::command]
 pub async fn pointer_picture(path: String) -> Result<PointerPicture, String> {
-    crate::session::pointer_picture(&path)
+    tauri::async_runtime::spawn_blocking(move || crate::session::pointer_picture(&path))
+        .await
+        .map_err(|e| format!("pointer picture: {e}"))?
 }
 
 /// How clicks are shown: the animation, its color, size, speed and opacity.
@@ -751,7 +763,9 @@ pub fn set_click_style(engine: tauri::State<'_, Engine>, style: ClickStyle) -> R
 /// Microphones (default first) and whether system sound can be recorded.
 #[tauri::command]
 pub async fn list_audio_devices() -> Result<crate::audio::AudioDevices, String> {
-    crate::audio::devices()
+    tauri::async_runtime::spawn_blocking(crate::audio::devices)
+        .await
+        .map_err(|e| format!("audio devices: {e}"))?
 }
 
 /// Choose the audio the next recording captures: the microphone (`mic_device` = endpoint
@@ -768,12 +782,8 @@ pub fn set_capture_audio(
 
 /// Start or stop the microphone check that feeds the recording UI's level meter.
 #[tauri::command]
-pub async fn set_mic_check(
-    engine: tauri::State<'_, Engine>,
-    on: bool,
-    device: Option<String>,
-) -> Result<(), String> {
-    engine.session()?.set_mic_check(on, device)
+pub async fn set_mic_check(app: AppHandle, on: bool, device: Option<String>) -> Result<(), String> {
+    run_blocking(app, "mic check", move |s| s.set_mic_check(on, device)).await
 }
 
 /// Input levels since the last call, for the meters.
@@ -930,8 +940,8 @@ pub async fn check_recovery(app: AppHandle) -> Result<Option<f64>, String> {
 /// Length (s) of an earlier take the next recording would delete although it was never
 /// saved or exported, so the UI can ask first.
 #[tauri::command]
-pub fn take_at_risk(engine: tauri::State<'_, Engine>) -> Result<Option<f64>, String> {
-    Ok(engine.session()?.take_at_risk())
+pub async fn take_at_risk(app: AppHandle) -> Result<Option<f64>, String> {
+    run_blocking(app, "take at risk", |s| Ok(s.take_at_risk())).await
 }
 
 /// Reload the recoverable session into the editor.
@@ -1675,43 +1685,46 @@ pub fn delete_cut(engine: tauri::State<'_, Engine>, index: usize) -> Result<Vec<
 
 /// Insert a manual zoom segment at time `t`; returns the updated segment list.
 #[tauri::command]
-pub async fn add_zoom(
-    engine: tauri::State<'_, Engine>,
-    t: f64,
-) -> Result<Vec<ZoomKeyframe>, String> {
-    engine.session()?.add_zoom(t)
+pub async fn add_zoom(app: AppHandle, t: f64) -> Result<Vec<ZoomKeyframe>, String> {
+    run_blocking(app, "add zoom", move |s| s.add_zoom(t)).await
 }
 
 /// Insert a zoom at time `t` aimed at the normalized point (`x`, `y`) at `amount` (the zoom
 /// tool); returns the updated segment list.
 #[tauri::command]
 pub async fn add_zoom_aimed(
-    engine: tauri::State<'_, Engine>,
+    app: AppHandle,
     t: f64,
     x: f64,
     y: f64,
     amount: f64,
 ) -> Result<Vec<ZoomKeyframe>, String> {
-    engine.session()?.add_zoom_aimed(t, x, y, amount)
+    run_blocking(app, "add zoom aimed", move |s| {
+        s.add_zoom_aimed(t, x, y, amount)
+    })
+    .await
 }
 
 /// Retime / re-level the zoom segment at `index`; returns the updated segment list.
 #[tauri::command]
 pub async fn update_zoom(
-    engine: tauri::State<'_, Engine>,
+    app: AppHandle,
     index: usize,
     start: f64,
     end: f64,
     amount: f64,
 ) -> Result<Vec<ZoomKeyframe>, String> {
-    engine.session()?.update_zoom(index, start, end, amount)
+    run_blocking(app, "update zoom", move |s| {
+        s.update_zoom(index, start, end, amount)
+    })
+    .await
 }
 
 /// Set a zoom segment's focus: pass `x` + `y` (normalized) to hold a fixed point, or
 /// omit both to follow the cursor. Returns the updated segment list.
 #[tauri::command]
 pub async fn set_zoom_focus(
-    engine: tauri::State<'_, Engine>,
+    app: AppHandle,
     index: usize,
     x: Option<f64>,
     y: Option<f64>,
@@ -1720,7 +1733,10 @@ pub async fn set_zoom_focus(
         (Some(x), Some(y)) => Some((x, y)),
         _ => None,
     };
-    engine.session()?.set_zoom_focus(index, focus)
+    run_blocking(app, "set zoom focus", move |s| {
+        s.set_zoom_focus(index, focus)
+    })
+    .await
 }
 
 /// Set a zoom segment's easing "feel": `style` is one of `"smooth"` (default), `"snappy"`,
@@ -1728,28 +1744,28 @@ pub async fn set_zoom_focus(
 /// the MCP `set_zoom_style` control command.
 #[tauri::command]
 pub async fn set_zoom_style(
-    engine: tauri::State<'_, Engine>,
+    app: AppHandle,
     index: usize,
     style: String,
 ) -> Result<Vec<ZoomKeyframe>, String> {
     let style =
         ZoomStyle::from_label(&style).ok_or_else(|| format!("unknown zoom style: {style}"))?;
-    engine.session()?.set_zoom_style(index, style)
+    run_blocking(app, "set zoom style", move |s| {
+        s.set_zoom_style(index, style)
+    })
+    .await
 }
 
 /// Remove every zoom segment; returns the (empty) segment list.
 #[tauri::command]
-pub async fn clear_zooms(engine: tauri::State<'_, Engine>) -> Result<Vec<ZoomKeyframe>, String> {
-    engine.session()?.clear_zooms()
+pub async fn clear_zooms(app: AppHandle) -> Result<Vec<ZoomKeyframe>, String> {
+    run_blocking(app, "clear zooms", |s| s.clear_zooms()).await
 }
 
 /// Delete the zoom segment at `index`; returns the updated segment list.
 #[tauri::command]
-pub async fn delete_zoom(
-    engine: tauri::State<'_, Engine>,
-    index: usize,
-) -> Result<Vec<ZoomKeyframe>, String> {
-    engine.session()?.delete_zoom(index)
+pub async fn delete_zoom(app: AppHandle, index: usize) -> Result<Vec<ZoomKeyframe>, String> {
+    run_blocking(app, "delete zoom", move |s| s.delete_zoom(index)).await
 }
 
 /// Add a text label at normalized `(x, y)` from time `t`.
@@ -1962,8 +1978,11 @@ pub fn set_frame_style(
 
 /// Use a picture file as the backdrop.
 #[tauri::command]
-pub fn set_background_image(engine: tauri::State<'_, Engine>, path: String) -> Result<(), String> {
-    engine.session()?.set_background_image(&path)
+pub async fn set_background_image(app: AppHandle, path: String) -> Result<(), String> {
+    run_blocking(app, "background image", move |s| {
+        s.set_background_image(&path)
+    })
+    .await
 }
 
 /// Set a custom solid (no `to`) or gradient backdrop.
@@ -2122,8 +2141,8 @@ pub fn set_arrow_style(
 
 /// Autosave: persist the edited project beside its frames for crash recovery.
 #[tauri::command]
-pub async fn persist_edits(engine: tauri::State<'_, Engine>) -> Result<(), String> {
-    engine.session()?.persist_edits()
+pub async fn persist_edits(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, "persist edits", |s| s.persist_edits()).await
 }
 
 /// Set an annotation's fade-in / fade-out lengths in seconds.

@@ -710,13 +710,12 @@ mod imp {
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
         MFMediaType_Audio, MFMediaType_Video, MFStartup, MFT_ENUM_HARDWARE_URL_Attribute,
         MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_FULL,
-        MF_MPEG4SINK_MOOV_BEFORE_MDAT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+        MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+        MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+        MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
     };
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
@@ -1090,13 +1089,14 @@ mod imp {
             // SAFETY: standard sink-writer setup; all pointers outlive the calls.
             unsafe {
                 let mut attrs: Option<IMFAttributes> = None;
-                ok(MFCreateAttributes(&mut attrs, 2))?;
+                ok(MFCreateAttributes(&mut attrs, 1))?;
                 let attrs = attrs.ok_or("sink writer attributes")?;
                 let hardware = u32::from(setup.hardware);
                 ok(attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware))?;
-                // Best-effort native +faststart (`moov` before `mdat`) on Win10 1803+; our
-                // post-pass guarantees it even if an older build ignores this attribute.
-                let _ = attrs.SetUINT32(&MF_MPEG4SINK_MOOV_BEFORE_MDAT, 1);
+                // Note: do NOT set MF_MPEG4SINK_MOOV_BEFORE_MDAT on MFCreateSinkWriterFromURL
+                // because URL-backed byte streams are write-only, causing Finalize() to fail
+                // with E_ACCESSDENIED (0x80070005). `finalize_mp4_faststart_and_colr` handles
+                // both `+faststart` (`moov` before `mdat`) and BT.709 `colr` injection safely.
                 let writer = MFCreateSinkWriterFromURL(
                     PCWSTR(wide.as_ptr()),
                     None::<&IMFByteStream>,

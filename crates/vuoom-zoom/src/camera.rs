@@ -67,9 +67,13 @@ fn snap_axis(v: f64, ratio: f64) -> f64 {
     if ratio <= 0.0 {
         v
     } else if v < ratio {
-        (v - (ratio - v)).max(0.0)
+        // C2-smooth quintic remap: p(0)=0, p'(0)=0, p''(0)=0, p(1)=1, p'(1)=1, p''(1)=0.
+        // Strictly monotonic and biases near-edge cursors toward 0 without any slope kink.
+        let u = (v / ratio).clamp(0.0, 1.0);
+        ratio * u * u * u * (6.0 - 8.0 * u + 3.0 * u * u)
     } else if v > 1.0 - ratio {
-        (v + (v - (1.0 - ratio))).min(1.0)
+        let u = ((1.0 - v) / ratio).clamp(0.0, 1.0);
+        1.0 - ratio * u * u * u * (6.0 - 8.0 * u + 3.0 * u * u)
     } else {
         v
     }
@@ -100,8 +104,9 @@ pub struct CameraFilter {
     center: DVec2,
     center_v: DVec2,
     pan_target: DVec2,
-    zoom: f64,
-    zoom_v: f64,
+    /// Log-scale zoom (`ln(zoom)`) for perceptually uniform zoom-in/out acceleration.
+    log_zoom: f64,
+    log_zoom_v: f64,
 }
 
 impl CameraFilter {
@@ -115,15 +120,16 @@ impl CameraFilter {
             center: DVec2::splat(0.5),
             center_v: DVec2::ZERO,
             pan_target: DVec2::splat(0.5),
-            zoom: 1.0,
-            zoom_v: 0.0,
+            log_zoom: 0.0,
+            log_zoom_v: 0.0,
         }
     }
 
     /// Advance the camera by `dt` seconds toward `target`, feeding in the latest raw cursor.
     ///
-    /// Pre-smooths the cursor, resolves the target zoom/focus (with edge-snap and the jitter
-    /// dead-zone), integrates the zoom and pan springs, and clamps the viewport on-screen.
+    /// Pre-smooths the cursor, resolves the target zoom/focus (with C2 edge-snap and a
+    /// circular soft-leash jitter dead-zone), integrates perceptual log-zoom and pan springs
+    /// without edge-clamp velocity wind-up, and clamps the viewport on-screen.
     pub fn step(
         &mut self,
         raw_cursor: DVec2,
@@ -145,35 +151,74 @@ impl CameraFilter {
             CameraTarget::Auto {
                 amount,
                 edge_snap_ratio,
-            } => (amount, snap_to_edges(self.smoothed, edge_snap_ratio), true),
-            CameraTarget::Manual { amount, focus } => (amount, focus, true),
+            } => (
+                amount.max(1.0),
+                snap_to_edges(self.smoothed, edge_snap_ratio),
+                true,
+            ),
+            CameraTarget::Manual { amount, focus } => (amount.max(1.0), focus, true),
         };
 
-        // Jitter dead-zone: only retarget when the focus leaves a box around the center,
-        // or when there is no active zoom (so we re-center cleanly on zoom-out).
-        if !active || (focus - self.center).abs().max_element() > cfg.dead_zone {
+        // Circular soft-leash dead-zone: eliminates stop-start ratcheting while still
+        // filtering micro-jitter inside `cfg.dead_zone`, and re-centers cleanly when idle.
+        if !active || cfg.dead_zone <= 0.0 {
             self.pan_target = focus;
+        } else {
+            let d = focus - self.pan_target;
+            let len = d.length();
+            if len > cfg.dead_zone {
+                self.pan_target = focus - d * (cfg.dead_zone / len);
+            }
         }
 
-        // Zoom-out a touch faster than zoom-in (matches the documented feel).
-        let zoom_hl = if target_zoom < self.zoom {
+        // Perceptual log-zoom spring: zoom-out a touch faster than zoom-in.
+        let target_log = target_zoom.ln();
+        let zoom_hl = if target_log < self.log_zoom {
             cfg.hl_zoom * 0.85
         } else {
             cfg.hl_zoom
         };
-        spring_update(&mut self.zoom, &mut self.zoom_v, target_zoom, zoom_hl, dt);
+        spring_update(
+            &mut self.log_zoom,
+            &mut self.log_zoom_v,
+            target_log,
+            zoom_hl,
+            dt,
+        );
+        let zoom = self.log_zoom.exp().max(1.0);
+
+        // Clamp pan_target inside legal viewport bounds so the pan spring never winds up
+        // velocity pushing into an unreachable edge ("sticky wall").
+        let legal_goal = clamp_camera(self.pan_target, target_zoom.max(zoom));
         spring_vec(
             &mut self.center,
             &mut self.center_v,
-            self.pan_target,
+            legal_goal,
             cfg.hl_pan,
             dt,
         );
-        self.center = clamp_camera(self.center, self.zoom);
+
+        // Clamp camera center and shed outward velocity whenever an edge stops motion.
+        let half = 0.5 / zoom;
+        let hi = 1.0 - half;
+        if self.center.x <= half {
+            self.center.x = half;
+            self.center_v.x = self.center_v.x.max(0.0);
+        } else if self.center.x >= hi {
+            self.center.x = hi;
+            self.center_v.x = self.center_v.x.min(0.0);
+        }
+        if self.center.y <= half {
+            self.center.y = half;
+            self.center_v.y = self.center_v.y.max(0.0);
+        } else if self.center.y >= hi {
+            self.center.y = hi;
+            self.center_v.y = self.center_v.y.min(0.0);
+        }
 
         CameraState {
             center: self.center,
-            zoom: self.zoom,
+            zoom,
         }
     }
 }
@@ -212,9 +257,16 @@ impl CameraTrack {
         if i < last {
             let a = self.frames[i];
             let b = self.frames[i + 1];
+            let zoom = if (a.zoom - b.zoom).abs() <= 1e-12 {
+                a.zoom
+            } else {
+                let la = a.zoom.max(1.0).ln();
+                let lb = b.zoom.max(1.0).ln();
+                (la + (lb - la) * frac).exp()
+            };
             CameraState {
                 center: a.center.lerp(b.center, frac),
-                zoom: a.zoom + (b.zoom - a.zoom) * frac,
+                zoom,
             }
         } else {
             self.frames[last]
@@ -224,8 +276,9 @@ impl CameraTrack {
 
 /// Simulate the camera over the whole clip, producing a [`CameraTrack`].
 ///
-/// Per frame: pre-smooth the raw cursor, pick the active segment's target zoom and focus
-/// (with edge-snap and a jitter dead-zone), integrate the zoom and pan springs, and clamp.
+/// Per frame: pre-smooth the linearly interpolated raw cursor, pick the active segment's
+/// target zoom and focus (with C2 edge-snap and soft-leash dead-zone), integrate the
+/// perceptual log-zoom and pan springs at >= 60 Hz, and clamp.
 #[must_use]
 pub fn simulate(
     events: &[InputEvent],
@@ -234,8 +287,9 @@ pub fn simulate(
     fps: f64,
     cfg: &ZoomConfig,
 ) -> CameraTrack {
-    // A zero/negative fps would make `dt` infinite and NaN-poison the whole track.
-    let fps = fps.max(1.0);
+    // Always simulate at least 60 Hz so sparse or low-FPS screen recordings still produce
+    // silky-smooth camera curves without C0 step kinks during 60 fps playback/export.
+    let fps = fps.max(60.0);
     let frame_count = (duration * fps).ceil().max(1.0) as usize + 1;
     let dt = 1.0 / fps;
 
@@ -246,19 +300,35 @@ pub fn simulate(
         .collect();
     samples.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut raw_cursor = samples.first().map_or(DVec2::splat(0.5), |s| s.1);
-    let mut cam = CameraFilter::new(raw_cursor);
+    let first_cursor = samples.first().map_or(DVec2::splat(0.5), |s| s.1);
+    let mut cam = CameraFilter::new(first_cursor);
 
     let mut si = 0;
     let mut frames = Vec::with_capacity(frame_count);
     for i in 0..frame_count {
         let t = i as f64 * dt;
 
-        // Advance the raw cursor to the latest sample at or before this frame.
+        // Advance past samples at or before `t` and linearly interpolate across active motion
+        // (< 60 ms gaps) to avoid 125 Hz mouse vs 60 fps beat-frequency jitter.
         while si < samples.len() && samples[si].0 <= t {
-            raw_cursor = samples[si].1;
             si += 1;
         }
+        let raw_cursor = match (
+            si.checked_sub(1).and_then(|j| samples.get(j)),
+            samples.get(si),
+        ) {
+            (Some(&(ta, a)), Some(&(tb, b))) => {
+                let span = tb - ta;
+                if span > 1e-9 && span <= 0.06 {
+                    a.lerp(b, ((t - ta) / span).clamp(0.0, 1.0))
+                } else {
+                    a
+                }
+            }
+            (Some(&(_, a)), None) => a,
+            (None, Some(&(_, b))) => b,
+            (None, None) => DVec2::splat(0.5),
+        };
 
         // Resolve this frame's target from the active keyframe, then run the shared step.
         // A per-zoom style scales the spring half-lives for the span that zoom drives;

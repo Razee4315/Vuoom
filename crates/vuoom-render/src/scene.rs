@@ -680,20 +680,23 @@ pub fn build_scene(
     // hide anything.
     let mut masks = Vec::new();
     let mut mosaics = Vec::new();
-    let whole = compute_layout(
-        out_w,
-        out_h,
-        &project.frame,
-        &CameraState::default(),
-        project.crop,
-        content,
-    );
+    let mut whole: Option<CompositeLayout> = None;
     for h in &project.highlights {
         if h.shape != HighlightShape::Mask || t < h.range.start || t >= h.range.end {
             continue;
         }
+        let whole_ref = whole.get_or_insert_with(|| {
+            compute_layout(
+                out_w,
+                out_h,
+                &project.frame,
+                &CameraState::default(),
+                project.crop,
+                content,
+            )
+        });
         let rect = [h.rect.x * ow, h.rect.y * oh, h.rect.w * ow, h.rect.h * oh];
-        let Some([x, y, w, h_px]) = follow_camera(rect, &whole, &layout) else {
+        let Some([x, y, w, h_px]) = follow_camera(rect, whole_ref, &layout) else {
             continue;
         };
         if h.pixelate && mosaics.len() < MAX_MOSAICS {
@@ -790,11 +793,9 @@ pub fn build_scene(
         /// How long a chip stays up (s) and how long it fades at the end.
         const SHOW: f64 = 1.1;
         const FADE: f64 = 0.25;
-        let visible: Vec<_> = project
-            .key_taps
-            .iter()
-            .filter(|k| t >= k.t && t < k.t + SHOW)
-            .collect();
+        let lo = project.key_taps.partition_point(|k| k.t <= t - SHOW);
+        let hi = project.key_taps.partition_point(|k| k.t <= t);
+        let visible = &project.key_taps[lo..hi];
         for (slot, k) in visible.iter().rev().take(3).enumerate() {
             let age = t - k.t;
             let o = if age > SHOW - FADE {

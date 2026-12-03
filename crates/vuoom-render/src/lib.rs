@@ -12,7 +12,7 @@ mod layout;
 mod scene;
 mod shapes;
 
-pub use compositor::{BgFill, CameraImage, Compositor};
+pub use compositor::{is_plain_1to1, BgFill, CameraImage, Compositor};
 
 pub use layout::{
     camera_src_rect, compute_layout, content_rect, CompositeLayout, NormRect, PxRect, PxShadow,

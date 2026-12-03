@@ -58,14 +58,19 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let c = texel(uv);
 
     // The shadow: the picture's coverage, shifted and blurred over five taps.
-    let s_uv = (in.px - u.shadow_shift - u.rect_min) / size;
-    let b = u.shadow_blur / size;
-    let cover = texel(s_uv).a * 0.4
-        + texel(s_uv + vec2<f32>(b.x, b.y)).a * 0.15
-        + texel(s_uv + vec2<f32>(-b.x, b.y)).a * 0.15
-        + texel(s_uv + vec2<f32>(b.x, -b.y)).a * 0.15
-        + texel(s_uv + vec2<f32>(-b.x, -b.y)).a * 0.15;
-    let shade = u.shadow_alpha * cover;
+    // Skipped completely when shadow_alpha == 0 (e.g. full-screen pointer-layer fade),
+    // saving 5 texture fetches per pixel across the entire frame.
+    var shade = 0.0;
+    if u.shadow_alpha > 0.001 {
+        let s_uv = (in.px - u.shadow_shift - u.rect_min) / size;
+        let b = u.shadow_blur / size;
+        let cover = texel(s_uv).a * 0.4
+            + texel(s_uv + vec2<f32>(b.x, b.y)).a * 0.15
+            + texel(s_uv + vec2<f32>(-b.x, b.y)).a * 0.15
+            + texel(s_uv + vec2<f32>(b.x, -b.y)).a * 0.15
+            + texel(s_uv + vec2<f32>(-b.x, -b.y)).a * 0.15;
+        shade = u.shadow_alpha * cover;
+    }
 
     // The picture over its shadow (black, so it adds only coverage).
     let alpha = c.a + shade * (1.0 - c.a);

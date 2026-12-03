@@ -64,7 +64,18 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 
     let local = clamp((in.px - u.rect_min) / u.rect_size, vec2<f32>(0.0), vec2<f32>(1.0));
     let uv = u.uv_min + local * u.uv_size;
-    let col = textureSampleLevel(cam_tex, cam_samp, uv, 0.0).rgb;
+    // 4-tap rotated-grid supersample eliminates aliasing/shimmer when a 1080p webcam
+    // feed is shrunk ~6x into a compact bubble.
+    let du = abs(u.uv_size.x) / max(u.rect_size.x, 1.0);
+    let dv = abs(u.uv_size.y) / max(u.rect_size.y, 1.0);
+    var col = vec3<f32>(0.0);
+    if inside > 0.0 {
+        let s0 = textureSampleLevel(cam_tex, cam_samp, uv + vec2<f32>(0.125 * du, 0.375 * dv), 0.0).rgb;
+        let s1 = textureSampleLevel(cam_tex, cam_samp, uv + vec2<f32>(-0.125 * du, -0.375 * dv), 0.0).rgb;
+        let s2 = textureSampleLevel(cam_tex, cam_samp, uv + vec2<f32>(0.375 * du, -0.125 * dv), 0.0).rgb;
+        let s3 = textureSampleLevel(cam_tex, cam_samp, uv + vec2<f32>(-0.375 * du, 0.125 * dv), 0.0).rgb;
+        col = 0.25 * (s0 + s1 + s2 + s3);
+    }
 
     // A thin light rim lifts the bubble off dark backdrops.
     let rim_w = max(1.0, u.rect_size.y * 0.012);

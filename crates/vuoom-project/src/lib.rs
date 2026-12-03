@@ -27,7 +27,9 @@ pub use cursor::{
     PointerShape, PointerShapeAt,
 };
 pub use frame::{AspectRatio, Background, FrameStyle, Shadow};
-pub use timeline::{output_duration, output_segments, output_to_source, source_to_output};
+pub use timeline::{
+    output_duration, output_segments, output_to_source, source_to_output, TimelineMap,
+};
 pub use timing::TimeRange;
 
 // Re-export the zoom types so a Project is self-describing from one crate.

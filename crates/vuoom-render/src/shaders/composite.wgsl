@@ -81,25 +81,11 @@ fn backdrop(uv: vec2<f32>) -> vec4<f32> {
     return mix(u.bg, u.bg2, t);
 }
 
-// Exact sRGB <-> linear transfer helpers so resampling blends in linear light rather than
-// gamma-encoded space (which otherwise cuts thin UI text stroke weight nearly in half).
-fn srgb_to_linear_c(c: f32) -> f32 {
-    let x = clamp(c, 0.0, 1.0);
-    return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
-}
-
+// Exact linear -> sRGB transfer for final output encoding. Source textures use hardware
+// Bgra8UnormSrgb so the TMU decodes sRGB -> linear before bilinear filtering at zero ALU cost.
 fn linear_to_srgb_c(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
-}
-
-fn srgb_to_linear(c: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(
-        srgb_to_linear_c(c.x),
-        srgb_to_linear_c(c.y),
-        srgb_to_linear_c(c.z),
-        c.w,
-    );
 }
 
 fn linear_to_srgb(c: vec4<f32>) -> vec4<f32> {
@@ -124,9 +110,9 @@ fn lanczos2(x: f32) -> f32 {
     return (sin(pix) / pix) * (sin(pix * 0.5) / (pix * 0.5));
 }
 
-// 9-tap exact 4x4 Catmull-Rom bicubic upsampler in linear light (replaces soft bilinear
-// when zoomed in so UI text and lines stay crisp).
-fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
+// 9-tap exact 4x4 Catmull-Rom bicubic upsampler in hardware linear light (replaces soft
+// bilinear when zoomed in so UI text and lines stay razor-sharp without dark halos).
+fn sample_catmull_rom_linear(uv: vec2<f32>) -> vec4<f32> {
     let dims = u.src_dims;
     let inv = vec2<f32>(1.0) / dims;
     let tex_pos = uv * dims - vec2<f32>(0.5);
@@ -147,43 +133,67 @@ fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     let tc12 = (center + off12) * inv;
     let tc3 = (center + vec2<f32>(2.0)) * inv;
 
-    let r0 = w0.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc0.y), 0.0))
-        + w12.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc0.y), 0.0))
-        + w3.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc0.y), 0.0));
-    let r1 = w0.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc12.y), 0.0))
-        + w12.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc12.y), 0.0))
-        + w3.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc12.y), 0.0));
-    let r2 = w0.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc3.y), 0.0))
-        + w12.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc3.y), 0.0))
-        + w3.x * srgb_to_linear(textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc3.y), 0.0));
+    let r0 = w0.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc0.y), 0.0)
+        + w12.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc0.y), 0.0)
+        + w3.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc0.y), 0.0);
+    let r1 = w0.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc12.y), 0.0)
+        + w12.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc12.y), 0.0)
+        + w3.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc12.y), 0.0);
+    let r2 = w0.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc0.x, tc3.y), 0.0)
+        + w12.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc12.x, tc3.y), 0.0)
+        + w3.x * textureSampleLevel(src_tex, src_samp, vec2<f32>(tc3.x, tc3.y), 0.0);
 
-    return linear_to_srgb(w0.y * r0 + w12.y * r1 + w3.y * r2);
+    return max(w0.y * r0 + w12.y * r1 + w3.y * r2, vec4<f32>(0.0));
 }
 
-// High-acuity source sampler:
-// - 1:1 unmodified pixels: exact single tap (bit-exact identity, zero transfer round-trip).
-// - Zoomed in (upscaling): 9-tap linear-light Catmull-Rom bicubic.
-// - Shrunk (downscaling): linear-light Lanczos-2 weighted area sampling so thin UI strokes
-//   keep contrast and crispness even inside a padded Frame or scaled preview.
-fn sample_area(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
+// High-acuity source sampler returning hardware linear-light RGBA:
+// - Software adapter or motion-blur smear: fast single hardware-linearized bilinear tap
+//   (prevents 12x9=108 fetches during zoom/pan motion blur).
+// - 1:1 unmodified pixels: exact single tap (bit-exact after linear_to_srgb round-trip).
+// - Zoomed in (upscaling): 9-tap linear-light Catmull-Rom bicubic, smoothly blended near 1:1.
+// - Shrunk (downscaling): true linear-light Lanczos-2 (reaching negative sharpening lobes
+//   when tx/ty >= 3) so thin UI strokes stay crisp inside framed/scaled exports.
+fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
     let nx = i32(u.taps.x);
     let ny = i32(u.taps.y);
     // Software rasterizer fallback passes src_dims == (0, 0) for fast single-tap path.
     if u.src_dims.x <= 0.5 || u.src_dims.y <= 0.5 {
         return textureSampleLevel(src_tex, src_samp, uv, 0.0);
     }
+    // During motion-blur smears, the 12-tap shutter loop already averages along the motion
+    // vector — never invoke 9-tap Catmull-Rom inside it.
+    if u.blur > 0.5 {
+        if nx <= 1 && ny <= 1 {
+            return textureSampleLevel(src_tex, src_samp, uv, 0.0);
+        }
+        let half_s = span * 0.25;
+        return 0.25 * (
+            textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, -half_s.y), 0.0)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, -half_s.y), 0.0)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-half_s.x, half_s.y), 0.0)
+            + textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(half_s.x, half_s.y), 0.0)
+        );
+    }
+
     let span_px = span * u.src_dims;
     let max_span = max(span_px.x, span_px.y);
     let min_span = min(span_px.x, span_px.y);
 
-    // Exact 1:1: zero resampling, bit-exact passthrough.
+    // Exact 1:1: zero resampling.
     if nx <= 1 && ny <= 1 && abs(span_px.x - 1.0) <= 0.025 && abs(span_px.y - 1.0) <= 0.025 {
         return textureSampleLevel(src_tex, src_samp, uv, 0.0);
     }
 
-    // Zoom upscaling (hardware GPU, outside motion-blur smear): crisp Catmull-Rom bicubic.
-    if max_span < 0.98 && u.blur < 0.5 {
-        return sample_catmull_rom(uv);
+    // Zoom upscaling: crisp linear-light Catmull-Rom bicubic, smoothly blended into 1:1
+    // across [0.94, 0.99] so zoom transitions never visibly pop.
+    if max_span < 0.99 {
+        let cr = sample_catmull_rom_linear(uv);
+        if max_span > 0.94 {
+            let bl = textureSampleLevel(src_tex, src_samp, uv, 0.0);
+            let t = smoothstep(0.94, 0.99, max_span);
+            return mix(cr, bl, t);
+        }
+        return cr;
     }
 
     // Mild or strong downscaling: linear-light Lanczos-2 weighted sampling across the footprint.
@@ -191,32 +201,30 @@ fn sample_area(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
     let ty = select(clamp(ny, 2, 4), 1, span_px.y <= 1.03 && ny <= 1);
     if tx <= 1 && ty <= 1 {
         if min_span < 0.98 {
-            return sample_catmull_rom(uv);
+            return sample_catmull_rom_linear(uv);
         }
         return textureSampleLevel(src_tex, src_samp, uv, 0.0);
     }
 
     var acc = vec4<f32>(0.0);
     var total_w = 0.0;
-    // Spread slightly wider than 1.0 output pixel (1.4x) so Lanczos-2 captures both the
-    // center peak and crisp negative-lobe edge definition without over-ringing 1px text.
-    let spread = vec2<f32>(
-        select(1.4, 0.0, tx <= 1),
-        select(1.4, 0.0, ty <= 1),
-    );
+    // Span [-1.45, +1.45] output-pixel radii when tx/ty >= 3 so outer taps evaluate Lanczos-2's
+    // negative sharpening lobe (1.0 < |x| < 2.0) for crisp downscaled UI text without ringing.
+    let extent_x = select(select(1.0, 2.9, tx >= 3), 0.0, tx <= 1);
+    let extent_y = select(select(1.0, 2.9, ty >= 3), 0.0, ty <= 1);
     for (var j = 0; j < ty; j = j + 1) {
-        let oy = select((f32(j) + 0.5) / f32(ty) - 0.5, 0.0, ty <= 1);
-        let wy = select(lanczos2(oy * 2.4), 1.0, ty <= 1);
+        let uy = select(((f32(j) + 0.5) / f32(ty) - 0.5) * extent_y, 0.0, ty <= 1);
+        let wy = select(lanczos2(uy), 1.0, ty <= 1);
         for (var i = 0; i < tx; i = i + 1) {
-            let ox = select((f32(i) + 0.5) / f32(tx) - 0.5, 0.0, tx <= 1);
-            let wx = select(lanczos2(ox * 2.4), 1.0, tx <= 1);
+            let ux = select(((f32(i) + 0.5) / f32(tx) - 0.5) * extent_x, 0.0, tx <= 1);
+            let wx = select(lanczos2(ux), 1.0, tx <= 1);
             let w = wx * wy;
-            let at = uv + vec2<f32>(ox * spread.x, oy * spread.y) * span;
-            acc = acc + srgb_to_linear(textureSampleLevel(src_tex, src_samp, at, 0.0)) * w;
+            let at = uv + vec2<f32>(ux, uy) * span;
+            acc = acc + textureSampleLevel(src_tex, src_samp, at, 0.0) * w;
             total_w = total_w + w;
         }
     }
-    return linear_to_srgb(acc / max(total_w, 1e-5));
+    return max(acc / max(total_w, 1e-5), vec4<f32>(0.0));
 }
 
 // The point of the recording pixel `px` shows: itself, or the middle of its block inside a
@@ -244,34 +252,47 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     // is already in output pixels, so the edge is one unit wide.
     let inside = clamp(0.5 - d, 0.0, 1.0);
 
-    var bg = backdrop(in.uv);
-    if u.shadow.w > 0.0 {
-        // The recording's shadow on the backdrop: its own outline, moved by the offset
-        // and faded across the blur.
-        let ds = sd_rounded_box(px - center - u.shadow.xy, half, u.corner_px);
-        let shade = u.shadow.w * (1.0 - smoothstep(-u.shadow.z, u.shadow.z, ds));
-        bg = vec4<f32>(bg.rgb * (1.0 - shade), bg.a);
-    }
-    if inside <= 0.0 {
-        return bg;
+    var bg = vec4<f32>(0.0);
+    if inside < 1.0 {
+        bg = backdrop(in.uv);
+        if u.shadow.w > 0.0 {
+            // The recording's shadow on the backdrop: its own outline, moved by the offset
+            // and faded across the blur.
+            let ds = sd_rounded_box(px - center - u.shadow.xy, half, u.corner_px);
+            let shade = u.shadow.w * (1.0 - smoothstep(-u.shadow.z, u.shadow.z, ds));
+            bg = vec4<f32>(bg.rgb * (1.0 - shade), bg.a);
+        }
+        // Subtle 1-LSB IGN dither on gradients/shadows eliminates 8-bit contour banding on
+        // dark Studio backdrops while keeping flat solid backdrops bit-exact.
+        if u.bg_image < 0.5 && (u.shadow.w > 0.0 || any(u.bg.rgb != u.bg2.rgb)) {
+            let n = fract(52.9829189 * fract(dot(floor(px), vec2<f32>(0.06711056, 0.00583715))));
+            let dither = (n - 0.5) / 255.0;
+            bg = vec4<f32>(clamp(bg.rgb + vec3<f32>(dither), vec3<f32>(0.0), vec3<f32>(1.0)), bg.a);
+        }
+        if inside <= 0.0 {
+            return bg;
+        }
     }
 
     // Map the pixel within the destination rect into the source crop.
     let local = (mosaic_point(px) - u.dst_min) / u.dst_size;
-    var col: vec4<f32>;
+    var col_lin: vec4<f32>;
     if u.blur > 0.5 {
-        // Motion blur: average what this pixel saw as the camera moved from where it was
-        // one exposure ago to where it is now, like a real shutter during a zoom or pan.
+        // Motion blur in linear light: average what this pixel saw along the shutter path.
         var acc = vec4<f32>(0.0);
         for (var i = 0; i < BLUR_TAPS; i = i + 1) {
             let k = f32(i) / f32(BLUR_TAPS - 1);
             let crop_min = mix(u.prev_min, u.src_min, k);
             let crop_size = mix(u.prev_size, u.src_size, k);
-            acc = acc + sample_area(crop_min + local * crop_size, crop_size / u.dst_size);
+            acc = acc + sample_area_linear(crop_min + local * crop_size, crop_size / u.dst_size);
         }
-        col = acc / f32(BLUR_TAPS);
+        col_lin = acc / f32(BLUR_TAPS);
     } else {
-        col = sample_area(u.src_min + local * u.src_size, u.src_size / u.dst_size);
+        col_lin = sample_area_linear(u.src_min + local * u.src_size, u.src_size / u.dst_size);
+    }
+    let col = linear_to_srgb(col_lin);
+    if inside >= 1.0 {
+        return col;
     }
     return mix(bg, col, inside);
 }

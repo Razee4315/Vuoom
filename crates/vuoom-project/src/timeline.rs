@@ -94,6 +94,60 @@ fn segments(source_duration: f64, regions: &[SpeedRegion], cuts: &[Trim]) -> Vec
     segs
 }
 
+/// Precomputed, allocation-free timeline mapper for hot loops (export, playback, scrubbing).
+#[derive(Debug, Clone)]
+pub struct TimelineMap {
+    source_duration: f64,
+    /// `(src_start, src_end, factor, out_start, out_end)` for every segment in order.
+    segs: Vec<(f64, f64, f64, f64, f64)>,
+    total_output: f64,
+}
+
+impl TimelineMap {
+    #[must_use]
+    pub fn new(source_duration: f64, regions: &[SpeedRegion], cuts: &[Trim]) -> Self {
+        let raw = segments(source_duration, regions, cuts);
+        let mut acc = 0.0;
+        let mut segs = Vec::with_capacity(raw.len());
+        for (s, e, f) in raw {
+            let out_len = (e - s) / f;
+            segs.push((s, e, f, acc, acc + out_len));
+            acc += out_len;
+        }
+        Self {
+            source_duration,
+            segs,
+            total_output: acc,
+        }
+    }
+
+    #[must_use]
+    pub fn output_duration(&self) -> f64 {
+        self.total_output
+    }
+
+    #[must_use]
+    pub fn output_to_source(&self, t_out: f64) -> f64 {
+        for &(s, e, f, out_start, out_end) in &self.segs {
+            if out_end - out_start > 1e-12 && t_out <= out_end {
+                return (s + (t_out - out_start) * f).min(e);
+            }
+        }
+        self.source_duration
+    }
+
+    #[must_use]
+    pub fn source_to_output(&self, t_src: f64) -> f64 {
+        let t = t_src.clamp(0.0, self.source_duration);
+        for &(s, e, f, out_start, _) in &self.segs {
+            if t < e {
+                return out_start + (t - s).max(0.0) / f;
+            }
+        }
+        self.total_output
+    }
+}
+
 /// The played timeline as `(src_start, src_end, factor)` spans in playback order, covering
 /// `[0, source_duration]`. Cuts appear with an infinite factor (zero output length).
 #[must_use]

@@ -119,15 +119,13 @@ fn click_segments(events: &[InputEvent], duration: f64, cfg: &ZoomConfig) -> Vec
     for c in &clusters {
         let centroid = c.centroid();
         let mut last_activity = c.last_t;
-        for e in events {
-            if !e.is_activity() {
-                continue;
-            }
+        let start_idx = events.partition_point(|e| e.t() <= last_activity);
+        for e in &events[start_idx..] {
             let te = e.t();
-            if te <= last_activity {
-                continue;
-            }
             if te > last_activity + cfg.hold {
+                break;
+            }
+            if !e.is_activity() {
                 continue;
             }
             let near = match e.pos() {

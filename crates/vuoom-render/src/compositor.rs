@@ -15,8 +15,9 @@ use glyphon::{
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::mem::MaybeUninit;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use vuoom_project::{Color, PointerLook};
 
 const FONT_ANTON: &[u8] = include_bytes!("../../../assets/fonts/Anton-Regular.ttf");
@@ -146,8 +147,61 @@ const READBACK_SPARE: usize = 64;
 /// under it can't be read.
 const MOSAIC_CELL: f32 = 0.022;
 
-/// Finished frames kept to be filled again (see [`Compositor::recycle`]).
+/// Finished frames kept to be filled again (see [`Compositor::recycle`]), bounded by both
+/// count and total bytes (`SPARE_BYTES_CAP`) so 4K frames don't pin excess RAM on 8 GB PCs.
 const SPARE_FRAMES: usize = 4;
+const SPARE_BYTES_CAP: usize = 64 * 1024 * 1024;
+
+/// Coordinates exclusive access to the two GPU readback staging slots so concurrent
+/// single-frame previews/estimates and `ExportStream` never collide on the same staging buffer.
+struct ReadbackSlotPool {
+    busy: Mutex<[bool; 2]>,
+    ready: Condvar,
+}
+
+struct SlotLease {
+    pool: Arc<ReadbackSlotPool>,
+    slot: usize,
+}
+
+impl ReadbackSlotPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            busy: Mutex::new([false, false]),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, preferred: usize) -> SlotLease {
+        let p = preferred & 1;
+        let alt = p ^ 1;
+        let mut busy = self.busy.lock().expect("readback slot pool poisoned");
+        let slot = loop {
+            if !busy[p] {
+                busy[p] = true;
+                break p;
+            }
+            if !busy[alt] {
+                busy[alt] = true;
+                break alt;
+            }
+            busy = self.ready.wait(busy).expect("readback slot pool poisoned");
+        };
+        SlotLease {
+            pool: Arc::clone(self),
+            slot,
+        }
+    }
+}
+
+impl Drop for SlotLease {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.pool.busy.lock() {
+            busy[self.slot] = false;
+            self.pool.ready.notify_one();
+        }
+    }
+}
 
 /// Most samples per axis the composite shader takes for one output pixel.
 const MAX_TAPS: f64 = 4.0;
@@ -314,6 +368,14 @@ fn picture_uniforms(c: &ResolvedCursor, pic: (u32, u32), out: (u32, u32)) -> Spr
     }
 }
 
+/// Lazily-allocated full-screen offscreen layer for fading a see-through vector cursor as one.
+struct PointerLayer {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    ubuf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 /// Size-keyed GPU resources reused across same-dimension `composite_scene` calls. Everything
 /// here depends only on the input/output dimensions, so during an export (constant dims) it is
 /// built once and every frame streams its per-frame data in via `queue.write_*`. Recreated when
@@ -336,12 +398,9 @@ struct CompositeCache {
     layer_vbuf: Option<(wgpu::Buffer, u64)>,
     target: wgpu::Texture,
     target_view: wgpu::TextureView,
-    /// The pointer drawn on its own, opaque, when it is to be shown see-through: faded
-    /// onto `target` as one, so its outline never shows through its body.
-    _layer: wgpu::Texture,
-    layer_view: wgpu::TextureView,
-    layer_ubuf: wgpu::Buffer,
-    layer_bind_group: wgpu::BindGroup,
+    /// Allocated only when a see-through vector cursor (`group_opacity < 0.999`) is rendered,
+    /// saving ~33 MB VRAM at 4K on ordinary opaque-cursor frames.
+    pointer_layer: Option<PointerLayer>,
     /// Double-buffered readback staging buffers so `ExportStream` can overlap GPU render +
     /// readback of frame N+1 with CPU encode of frame N.
     readback: [Arc<wgpu::Buffer>; 2],
@@ -389,6 +448,8 @@ pub struct Compositor {
     is_software: bool,
     /// Finished frames to fill again (see [`Compositor::recycle`]).
     spare_frames: Mutex<Vec<Vec<u8>>>,
+    /// Exclusive leases for the two readback staging slots.
+    readback_slots: Arc<ReadbackSlotPool>,
 }
 
 /// A backdrop placeholder: one opaque black pixel.
@@ -532,10 +593,15 @@ impl Compositor {
 
     /// Hand back a frame [`Self::composite_scene`] or [`ExportStream`] returned, for its
     /// memory to be used again: a 4K frame is 33 MB, and a fresh allocation has every page
-    /// faulted in by the OS.
+    /// faulted in by the OS. Bounded by both count and byte cap (`SPARE_BYTES_CAP`) so 4K
+    /// exports don't pin excess RAM on 8 GB machines.
     pub fn recycle(&self, frame: Vec<u8>) {
         if let Ok(mut spare) = self.spare_frames.lock() {
-            if spare.len() < SPARE_FRAMES {
+            let cur_bytes: usize = spare.iter().map(Vec::capacity).sum();
+            let cap = frame.capacity();
+            if spare.len() < SPARE_FRAMES
+                && (spare.is_empty() || cur_bytes.saturating_add(cap) <= SPARE_BYTES_CAP)
+            {
                 spare.push(frame);
             }
         }
@@ -923,6 +989,7 @@ impl Compositor {
             text,
             cache: Mutex::new(None),
             spare_frames: Mutex::new(Vec::new()),
+            readback_slots: ReadbackSlotPool::new(),
             camera_cache: Mutex::new(None),
             backdrop: Mutex::new(backdrop),
         })
@@ -1196,22 +1263,72 @@ impl Compositor {
         width: u32,
         height: u32,
     ) -> Vec<u8> {
-        let unpadded = width * 4;
-        let len = (unpadded * height) as usize;
+        let unpadded = width as usize * 4;
+        let len = unpadded * height as usize;
         let mut out = self.take_spare_buffer(len);
         let slice = buffer.slice(..);
         let data = slice.get_mapped_range();
-        if padded == unpadded {
+        if padded as usize == unpadded {
             // No row padding (widths that are a multiple of 64): one straight copy.
             out.extend_from_slice(&data[..len]);
+        } else if len >= 262_144 {
+            let padded_u = padded as usize;
+            let spare = &mut out.spare_capacity_mut()[..len];
+            spare
+                .par_chunks_mut(unpadded)
+                .enumerate()
+                .for_each(|(row, dst_row)| {
+                    let start = row * padded_u;
+                    let src_row = &data[start..start + unpadded];
+                    // SAFETY: src_row and dst_row have identical length `unpadded`, and
+                    // MaybeUninit<u8> has the same layout as u8.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_row.as_ptr(),
+                            dst_row.as_mut_ptr().cast::<u8>(),
+                            unpadded,
+                        );
+                    }
+                });
+            // SAFETY: every row in `0..height` wrote all `unpadded` bytes (`len` total).
+            unsafe {
+                out.set_len(len);
+            }
         } else {
-            for row in 0..height {
-                let start = (row * padded) as usize;
-                out.extend_from_slice(&data[start..start + unpadded as usize]);
+            let padded_u = padded as usize;
+            for row in 0..height as usize {
+                let start = row * padded_u;
+                out.extend_from_slice(&data[start..start + unpadded]);
             }
         }
         drop(data);
         out
+    }
+
+    fn build_pointer_layer(&self, out_w: u32, out_h: u32) -> PointerLayer {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vuoom-pointer-layer"),
+            size: wgpu::Extent3d {
+                width: out_w,
+                height: out_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let ubuf = self.sprite_uniforms("vuoom-layer-uniforms");
+        let bind_group = self.bind_sprite(&ubuf, &view, &self.sampler);
+        PointerLayer {
+            _tex: tex,
+            view,
+            ubuf,
+            bind_group,
+        }
     }
 
     /// Build the size-keyed resources for `composite_scene` at the given dimensions. Per-frame
@@ -1234,7 +1351,7 @@ impl Compositor {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -1266,24 +1383,6 @@ impl Compositor {
         let target = self.offscreen(out_w, out_h);
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let layer = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vuoom-pointer-layer"),
-            size: wgpu::Extent3d {
-                width: out_w,
-                height: out_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let layer_view = layer.create_view(&wgpu::TextureViewDescriptor::default());
-        let layer_ubuf = self.sprite_uniforms("vuoom-layer-uniforms");
-        let layer_bind_group = self.bind_sprite(&layer_ubuf, &layer_view, &self.sampler);
-
         let padded_bpr = (out_w * 4).div_ceil(256) * 256;
         let make_readback = |label| {
             Arc::new(self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1314,10 +1413,7 @@ impl Compositor {
             layer_vbuf: None,
             target,
             target_view,
-            _layer: layer,
-            layer_view,
-            layer_ubuf,
-            layer_bind_group,
+            pointer_layer: None,
             readback,
             padded_bpr,
             source_id: None,
@@ -1470,7 +1566,11 @@ impl Compositor {
     }
 }
 
-fn is_plain_1to1(
+/// Returns true when the composited output is an exact 1:1 unstyled copy of `source_bgra`
+/// (allowing callers like MP4 export to convert BGRA -> NV12 directly without GPU upload/readback
+/// or an intermediate 33 MB RGBA copy).
+#[must_use]
+pub fn is_plain_1to1(
     src_w: u32,
     src_h: u32,
     out_w: u32,
@@ -1508,6 +1608,7 @@ fn is_plain_1to1(
 }
 
 struct PendingReadback {
+    _lease: SlotLease,
     buf: Arc<wgpu::Buffer>,
     sub_idx: wgpu::SubmissionIndex,
     /// `0` = pending, `1` = mapped ok, `2` = mapping failed.
@@ -1611,6 +1712,14 @@ fn consume_pending<E>(
     let _ = compositor
         .device
         .poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx));
+    // Spin briefly on non-blocking Poll before falling back to Wait so we don't stall on
+    // frame N+1 already submitted to the other staging buffer.
+    for _ in 0..8 {
+        if p.status.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        let _ = compositor.device.poll(wgpu::PollType::Poll);
+    }
     if p.status.load(Ordering::Acquire) == 0 {
         let _ = compositor.device.poll(wgpu::PollType::Wait);
     }
@@ -1618,9 +1727,13 @@ fn consume_pending<E>(
     let rgba = if ok {
         compositor.extract_mapped_rgba(&p.buf, p.padded_bpr, p.width, p.height)
     } else {
-        compositor.take_spare_buffer((p.width * p.height * 4) as usize)
+        let len = (p.width as usize) * (p.height as usize) * 4;
+        let mut fallback = compositor.take_spare_buffer(len);
+        fallback.resize(len, 0);
+        fallback
     };
     p.buf.unmap();
+    drop(p._lease);
     emit(rgba)
 }
 
@@ -1637,13 +1750,15 @@ impl Compositor {
         }
     }
 
-    /// Parallel CPU fast-path for unstyled 1:1 frames (zero GPU upload/shader/readback).
+    /// Parallel CPU fast-path for unstyled 1:1 frames (zero GPU upload/shader/readback and
+    /// zero single-threaded zero-fill overhead).
     fn fast_plain_bgra_to_rgba(&self, source_bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
         let len = (w as usize) * (h as usize) * 4;
         let mut out = self.take_spare_buffer(len);
-        out.resize(len, 0);
         if source_bgra.len() >= len {
-            out.par_chunks_mut(65_536)
+            let spare = &mut out.spare_capacity_mut()[..len];
+            spare
+                .par_chunks_mut(65_536)
                 .zip(source_bgra[..len].par_chunks(65_536))
                 .for_each(|(dst, src)| {
                     for (d, s) in dst
@@ -1652,9 +1767,18 @@ impl Compositor {
                         .iter_mut()
                         .zip(src.as_chunks::<4>().0)
                     {
-                        *d = [s[2], s[1], s[0], s[3]];
+                        d[0] = MaybeUninit::new(s[2]);
+                        d[1] = MaybeUninit::new(s[1]);
+                        d[2] = MaybeUninit::new(s[0]);
+                        d[3] = MaybeUninit::new(s[3]);
                     }
                 });
+            // SAFETY: `len` is a multiple of 4 and every 4-byte chunk in `0..len` was initialized.
+            unsafe {
+                out.set_len(len);
+            }
+        } else {
+            out.resize(len, 0);
         }
         out
     }
@@ -1693,7 +1817,12 @@ impl Compositor {
             bg,
             camera,
         );
-        let _ = self.device.poll(wgpu::PollType::Wait);
+        let _ = self
+            .device
+            .poll(wgpu::PollType::WaitForSubmissionIndex(pending.sub_idx));
+        if pending.status.load(Ordering::Acquire) == 0 {
+            let _ = self.device.poll(wgpu::PollType::Wait);
+        }
         let ok = pending.status.load(Ordering::Acquire) == 1;
         let out = if ok {
             self.extract_mapped_rgba(
@@ -1703,16 +1832,20 @@ impl Compositor {
                 pending.height,
             )
         } else {
-            self.take_spare_buffer((out_w as usize) * (out_h as usize) * 4)
+            let len = (out_w as usize) * (out_h as usize) * 4;
+            let mut fallback = self.take_spare_buffer(len);
+            fallback.resize(len, 0);
+            fallback
         };
         pending.buf.unmap();
+        drop(pending._lease);
         out
     }
 
     #[allow(clippy::too_many_arguments)]
     fn submit_render_and_copy(
         &self,
-        slot: usize,
+        preferred_slot: usize,
         source_bgra: &[u8],
         source_id: Option<u64>,
         src_w: u32,
@@ -1723,6 +1856,8 @@ impl Compositor {
         bg: BgFill,
         camera: Option<CameraImage<'_>>,
     ) -> PendingReadback {
+        let lease = self.readback_slots.acquire(preferred_slot);
+        let slot = lease.slot;
         let layout = &scene.layout;
 
         let mut cache_guard = self.cache.lock().expect("composite cache poisoned");
@@ -1829,76 +1964,79 @@ impl Compositor {
         let mut camera_guard = self.camera_cache.lock().expect("camera cache poisoned");
         let bubble = self.prepare_camera(&mut camera_guard, scene, camera, (out_w, out_h));
 
-        let mut text_guard = self.text.lock().expect("text state poisoned");
-        let TextState {
-            font_system,
-            swash_cache,
-            atlas,
-            viewport,
-            renderer,
-            label_cache,
-            caption_cache,
-        } = &mut *text_guard;
-        viewport.update(
-            &self.queue,
-            Resolution {
-                width: out_w,
-                height: out_h,
-            },
-        );
-        let labels: Vec<&crate::scene::ResolvedText> =
-            scene.texts.iter().chain(&scene.key_texts).collect();
-        let label_keys: Vec<LabelKey> = labels
-            .iter()
-            .map(|label| LabelKey {
+        let has_text =
+            !scene.texts.is_empty() || !scene.key_texts.is_empty() || scene.caption.is_some();
+        let mut text_guard = if has_text {
+            Some(self.text.lock().expect("text state poisoned"))
+        } else {
+            None
+        };
+        let mut caption_plate = None;
+        let mut labels: Vec<&crate::scene::ResolvedText> = Vec::new();
+        let mut label_keys: Vec<LabelKey> = Vec::new();
+        if let Some(text_guard) = text_guard.as_deref_mut() {
+            let TextState {
+                font_system,
+                viewport,
+                label_cache,
+                caption_cache,
+                ..
+            } = text_guard;
+            viewport.update(
+                &self.queue,
+                Resolution {
+                    width: out_w,
+                    height: out_h,
+                },
+            );
+            labels.extend(scene.texts.iter().chain(&scene.key_texts));
+            label_keys.extend(labels.iter().map(|label| LabelKey {
                 text: label.text.clone(),
                 font: label.font.clone(),
                 font_px_bits: (label.font_px as f32).to_bits(),
                 bold: label.bold,
                 italic: label.italic,
-            })
-            .collect();
-        if label_cache.len() > MAX_LABEL_CACHE
-            && label_keys.iter().any(|k| !label_cache.contains_key(k))
-        {
-            label_cache.clear();
-        }
-        for (label, key) in labels.iter().zip(&label_keys) {
-            if !label_cache.contains_key(key) {
-                let metrics = Metrics::new(label.font_px as f32, label.font_px as f32 * 1.25);
-                let mut buf = TextBuffer::new(font_system, metrics);
-                let family = if label.font.is_empty() {
-                    Family::SansSerif
-                } else {
-                    Family::Name(label.font.as_str())
+            }));
+            if label_cache.len() > MAX_LABEL_CACHE
+                && label_keys.iter().any(|k| !label_cache.contains_key(k))
+            {
+                label_cache.clear();
+            }
+            for (label, key) in labels.iter().zip(&label_keys) {
+                if !label_cache.contains_key(key) {
+                    let metrics = Metrics::new(label.font_px as f32, label.font_px as f32 * 1.25);
+                    let mut buf = TextBuffer::new(font_system, metrics);
+                    let family = if label.font.is_empty() {
+                        Family::SansSerif
+                    } else {
+                        Family::Name(label.font.as_str())
+                    };
+                    let mut attrs = Attrs::new().family(family);
+                    if label.bold {
+                        attrs = attrs.weight(Weight::BOLD);
+                    }
+                    if label.italic {
+                        attrs = attrs.style(Style::Italic);
+                    }
+                    buf.set_text(font_system, &label.text, &attrs, Shaping::Advanced);
+                    label_cache.insert(key.clone(), buf);
+                }
+            }
+            if let Some(c) = scene.caption.as_ref() {
+                let cap_key = CaptionKey {
+                    text: c.text.clone(),
+                    font_px: c.font_px,
+                    max_w: c.max_w,
+                    center_x: c.center_x,
+                    edge_y: c.edge_y,
+                    from_top: c.from_top,
                 };
-                let mut attrs = Attrs::new().family(family);
-                if label.bold {
-                    attrs = attrs.weight(Weight::BOLD);
+                if caption_cache.as_ref().is_none_or(|(k, _)| k != &cap_key) {
+                    *caption_cache = Some((cap_key, shape_caption(font_system, c)));
                 }
-                if label.italic {
-                    attrs = attrs.style(Style::Italic);
-                }
-                buf.set_text(font_system, &label.text, &attrs, Shaping::Advanced);
-                label_cache.insert(key.clone(), buf);
+                caption_plate = caption_cache.as_ref().map(|(_, ct)| ct.plate);
             }
         }
-        let caption_plate = if let Some(c) = scene.caption.as_ref() {
-            let cap_key = CaptionKey {
-                text: c.text.clone(),
-                font_px: c.font_px,
-                max_w: c.max_w,
-                center_x: c.center_x,
-                edge_y: c.edge_y,
-                from_top: c.from_top,
-            };
-            if caption_cache.as_ref().is_none_or(|(k, _)| k != &cap_key) {
-                *caption_cache = Some((cap_key, shape_caption(font_system, c)));
-            }
-            caption_cache.as_ref().map(|(_, ct)| ct.plate)
-        } else {
-            None
-        };
 
         let mut verts = build_shape_vertices(scene, caption_plate.as_ref());
         let shape_uniforms = ShapeUniforms {
@@ -1927,6 +2065,9 @@ impl Compositor {
                     let body = pointer_vertices(&c);
                     let opacity = c.group_opacity();
                     if opacity < 0.999 {
+                        let layer = cache
+                            .pointer_layer
+                            .get_or_insert_with(|| self.build_pointer_layer(out_w, out_h));
                         let full = [out_w as f32, out_h as f32];
                         let uniforms = SpriteUniforms {
                             out_size: full,
@@ -1934,11 +2075,8 @@ impl Compositor {
                             opacity: opacity as f32,
                             ..SpriteUniforms::default()
                         };
-                        self.queue.write_buffer(
-                            &cache.layer_ubuf,
-                            0,
-                            bytemuck::bytes_of(&uniforms),
-                        );
+                        self.queue
+                            .write_buffer(&layer.ubuf, 0, bytemuck::bytes_of(&uniforms));
                         layer_verts = body;
                     } else {
                         verts.extend(body);
@@ -1951,67 +2089,80 @@ impl Compositor {
         let layer_bytes =
             self.upload_vertices(&mut cache.layer_vbuf, "vuoom-layer-verts", &layer_verts);
 
-        let mut text_areas: Vec<TextArea> = label_keys
-            .iter()
-            .zip(&labels)
-            .filter_map(|(key, label)| {
-                label_cache.get(key).map(|buf| TextArea {
-                    buffer: buf,
-                    left: label.x as f32,
-                    top: label.y as f32,
-                    scale: 1.0,
-                    bounds: TextBounds {
-                        left: 0,
-                        top: 0,
-                        right: out_w as i32,
-                        bottom: out_h as i32,
-                    },
-                    default_color: GlyphColor::rgba(
-                        (label.color.r * 255.0) as u8,
-                        (label.color.g * 255.0) as u8,
-                        (label.color.b * 255.0) as u8,
-                        (label.color.a * 255.0) as u8,
-                    ),
-                    custom_glyphs: &[],
+        if let Some(text_guard) = text_guard.as_deref_mut() {
+            let TextState {
+                font_system,
+                swash_cache,
+                atlas,
+                viewport,
+                renderer,
+                label_cache,
+                caption_cache,
+            } = text_guard;
+            let mut text_areas: Vec<TextArea> = label_keys
+                .iter()
+                .zip(&labels)
+                .filter_map(|(key, label)| {
+                    label_cache.get(key).map(|buf| TextArea {
+                        buffer: buf,
+                        left: label.x as f32,
+                        top: label.y as f32,
+                        scale: 1.0,
+                        bounds: TextBounds {
+                            left: 0,
+                            top: 0,
+                            right: out_w as i32,
+                            bottom: out_h as i32,
+                        },
+                        default_color: GlyphColor::rgba(
+                            (label.color.r * 255.0) as u8,
+                            (label.color.g * 255.0) as u8,
+                            (label.color.b * 255.0) as u8,
+                            (label.color.a * 255.0) as u8,
+                        ),
+                        custom_glyphs: &[],
+                    })
                 })
-            })
-            .collect();
-        if scene.caption.is_some() {
-            if let Some((_, c)) = caption_cache.as_ref() {
-                text_areas.push(TextArea {
-                    buffer: &c.buffer,
-                    left: c.left,
-                    top: c.top,
-                    scale: 1.0,
-                    bounds: TextBounds {
-                        left: 0,
-                        top: 0,
-                        right: out_w as i32,
-                        bottom: out_h as i32,
-                    },
-                    default_color: GlyphColor::rgb(255, 255, 255),
-                    custom_glyphs: &[],
-                });
+                .collect();
+            if scene.caption.is_some() {
+                if let Some((_, c)) = caption_cache.as_ref() {
+                    text_areas.push(TextArea {
+                        buffer: &c.buffer,
+                        left: c.left,
+                        top: c.top,
+                        scale: 1.0,
+                        bounds: TextBounds {
+                            left: 0,
+                            top: 0,
+                            right: out_w as i32,
+                            bottom: out_h as i32,
+                        },
+                        default_color: GlyphColor::rgb(255, 255, 255),
+                        custom_glyphs: &[],
+                    });
+                }
             }
+            let _ = renderer.prepare(
+                &self.device,
+                &self.queue,
+                font_system,
+                atlas,
+                viewport,
+                text_areas,
+                swash_cache,
+            );
         }
-        let _ = renderer.prepare(
-            &self.device,
-            &self.queue,
-            font_system,
-            atlas,
-            viewport,
-            text_areas,
-            swash_cache,
-        );
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        if let (Some(bytes), Some((vbuf, _))) = (layer_bytes, &cache.layer_vbuf) {
+        if let (Some(bytes), Some((vbuf, _)), Some(layer)) =
+            (layer_bytes, &cache.layer_vbuf, &cache.pointer_layer)
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vuoom-pointer-layer"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &cache.layer_view,
+                    view: &layer.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -2058,14 +2209,21 @@ impl Compositor {
             }
             let sprite = match picture {
                 Some(pic) => Some(&pic.bind_group),
-                None => layer_bytes.map(|_| &cache.layer_bind_group),
+                None => {
+                    layer_bytes.and_then(|_| cache.pointer_layer.as_ref().map(|l| &l.bind_group))
+                }
             };
             if let Some(bind_group) = sprite {
                 pass.set_pipeline(&self.sprite_pipeline);
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
-            let _ = renderer.render(atlas, viewport, &mut pass);
+            if let Some(text_guard) = text_guard.as_deref_mut() {
+                let _ =
+                    text_guard
+                        .renderer
+                        .render(&text_guard.atlas, &text_guard.viewport, &mut pass);
+            }
         }
 
         let buf = Arc::clone(&cache.readback[slot & 1]);
@@ -2091,7 +2249,9 @@ impl Compositor {
             },
         );
         let sub_idx = self.queue.submit(Some(encoder.finish()));
-        atlas.trim();
+        if let Some(text_guard) = text_guard.as_deref_mut() {
+            text_guard.atlas.trim();
+        }
 
         let status = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let status_cb = Arc::clone(&status);
@@ -2099,6 +2259,7 @@ impl Compositor {
             status_cb.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
         });
         PendingReadback {
+            _lease: lease,
             buf,
             sub_idx,
             status,

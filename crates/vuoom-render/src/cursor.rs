@@ -72,15 +72,34 @@ fn active_drag_span(events: &[InputEvent], t: f64) -> Option<(f64, f64)> {
     None
 }
 
-/// Nearest button-down / button-up boundary times surrounding `t`: `(prev_anchor, next_anchor)`.
-fn surrounding_anchors(events: &[InputEvent], t: f64) -> (Option<f64>, Option<f64>) {
+/// Nearest button-down / button-up boundary times within `max_window` seconds of `t`:
+/// `(prev_anchor, next_anchor)`. Bounded to the local window so long recordings remain O(1).
+fn surrounding_anchors(
+    events: &[InputEvent],
+    t: f64,
+    max_window: f64,
+) -> (Option<f64>, Option<f64>) {
     let i = events.partition_point(|e| e.t() < t);
-    let prev = events[..i]
-        .iter()
-        .rev()
-        .find(|e| is_anchor(e))
-        .map(InputEvent::t);
-    let next = events[i..].iter().find(|e| is_anchor(e)).map(InputEvent::t);
+    let mut prev = None;
+    for e in events[..i].iter().rev() {
+        if t - e.t() > max_window {
+            break;
+        }
+        if is_anchor(e) {
+            prev = Some(e.t());
+            break;
+        }
+    }
+    let mut next = None;
+    for e in &events[i..] {
+        if e.t() - t > max_window {
+            break;
+        }
+        if is_anchor(e) {
+            next = Some(e.t());
+            break;
+        }
+    }
     (prev, next)
 }
 
@@ -131,7 +150,7 @@ pub fn smooth_pos(events: &[InputEvent], t: f64, sigma: f64) -> Option<DVec2> {
     if active_drag_span(events, t).is_some() {
         return raw_pos_with_gap(events, t, DRAG_MOTION_GAP);
     }
-    let (prev_anchor, next_anchor) = surrounding_anchors(events, t);
+    let (prev_anchor, next_anchor) = surrounding_anchors(events, t, sigma * 2.0 + 0.05);
     // Taper sigma smoothly to zero at every click / drag boundary so button-down and
     // button-up are exact position anchors (zero cursor-vs-ripple split).
     let d_prev = prev_anchor.map_or(f64::INFINITY, |a| (t - a).max(0.0));
@@ -170,7 +189,7 @@ pub fn press_at(events: &[InputEvent], t: f64) -> f64 {
         }
         if matches!(e, InputEvent::Click { .. }) {
             return if age < PRESS_DOWN {
-                age / PRESS_DOWN
+                smoothstep(age / PRESS_DOWN)
             } else {
                 let u = (age - PRESS_DOWN) / PRESS_UP;
                 1.0 - u * u * (3.0 - 2.0 * u)

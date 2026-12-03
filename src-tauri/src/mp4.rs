@@ -436,13 +436,6 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
     let tmp = path.with_extension("faststart.tmp");
     let write_res = (|| -> Result<(), String> {
         let mut out = File::create(&tmp).map_err(|e| format!("create faststart tmp: {e}"))?;
-        let mut copy_box = |b: TopBox| -> Result<(), String> {
-            file.seek(SeekFrom::Start(b.offset))
-                .map_err(|e| format!("seek copy: {e}"))?;
-            let mut limited = (&mut file).take(b.size);
-            std::io::copy(&mut limited, &mut out).map_err(|e| format!("copy box: {e}"))?;
-            Ok(())
-        };
         let mut inserted_moov = false;
         for (i, &b) in boxes.iter().enumerate() {
             if i == moov_idx {
@@ -453,7 +446,10 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
                     .map_err(|e| format!("write moov: {e}"))?;
                 inserted_moov = true;
             }
-            copy_box(b)?;
+            file.seek(SeekFrom::Start(b.offset))
+                .map_err(|e| format!("seek copy: {e}"))?;
+            let mut limited = (&mut file).take(b.size);
+            std::io::copy(&mut limited, &mut out).map_err(|e| format!("copy box: {e}"))?;
         }
         if !inserted_moov {
             out.write_all(&moov)
@@ -703,7 +699,7 @@ mod imp {
     use super::{bgra_to_nv12, bitrate, finalize_mp4_faststart_and_colr, rgba_to_nv12};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::{Interface, GUID, PCWSTR};
     use windows::Win32::Foundation::{S_FALSE, S_OK};
     use windows::Win32::Media::MediaFoundation::{
         CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
@@ -902,10 +898,15 @@ mod imp {
     unsafe fn is_actual_hardware_mft(writer: &IMFSinkWriter, stream: u32) -> bool {
         // SAFETY: querying the stream's transform service and checking its hardware URL attribute.
         unsafe {
-            let Ok(mft) = writer.GetServiceForStream::<IMFTransform>(stream, &GUID::zeroed())
-            else {
+            let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            if writer
+                .GetServiceForStream(stream, &GUID::zeroed(), &IMFTransform::IID, &mut raw)
+                .is_err()
+                || raw.is_null()
+            {
                 return false;
-            };
+            }
+            let mft = IMFTransform::from_raw(raw);
             let Ok(attrs) = mft.GetAttributes() else {
                 return false;
             };

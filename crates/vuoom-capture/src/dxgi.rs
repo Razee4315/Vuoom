@@ -155,7 +155,7 @@ enum Outcome {
 /// The CPU-readable copy of the recorded area: a staging texture the size of the crop, kept
 /// for the whole capture. Each new desktop image copies its changed rows into it on the GPU;
 /// the CPU reads back only those rows, and only when the next frame is due.
-struct Readback {
+pub(super) struct Readback {
     device: d3d::ID3D11Device,
     context: d3d::ID3D11DeviceContext,
     texture: d3d::ID3D11Texture2D,
@@ -164,7 +164,13 @@ struct Readback {
 }
 
 impl Readback {
-    fn new(frame: &DxgiDuplicationFrame<'_>, width: u32, height: u32) -> Result<Self, String> {
+    pub(super) fn new(
+        device: &d3d::ID3D11Device,
+        context: &d3d::ID3D11DeviceContext,
+        source: &d3d::D3D11_TEXTURE2D_DESC,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
         let desc = d3d::D3D11_TEXTURE2D_DESC {
             Width: width,
             Height: height,
@@ -174,17 +180,17 @@ impl Readback {
             BindFlags: 0,
             CPUAccessFlags: d3d::D3D11_CPU_ACCESS_READ.0 as u32,
             MiscFlags: 0,
-            ..*frame.texture_desc()
+            ..*source
         };
-        let device = frame.device().clone();
+
         let mut texture = None;
         // SAFETY: a plain texture description; the out-pointer lives for the call.
         unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
             .map_err(|e| e.to_string())?;
         let texture = texture.ok_or("no staging texture")?;
         Ok(Self {
-            context: frame.device_context().clone(),
-            device,
+            context: context.clone(),
+            device: device.clone(),
             texture,
             width,
             height,
@@ -192,12 +198,12 @@ impl Readback {
     }
 
     /// Whether this readback fits a crop of `width`×`height` on `frame`'s device.
-    fn fits(&self, frame: &DxgiDuplicationFrame<'_>, width: u32, height: u32) -> bool {
-        self.width == width && self.height == height && self.device == *frame.device()
+    pub(super) fn fits(&self, device: &d3d::ID3D11Device, width: u32, height: u32) -> bool {
+        self.width == width && self.height == height && self.device == *device
     }
 
     /// GPU copy of rows `rows` of the crop at (`x0`, `y0`) of `frame` into the readback.
-    fn copy(&self, frame: &DxgiDuplicationFrame<'_>, x0: u32, y0: u32, rows: (u32, u32)) {
+    pub(super) fn copy(&self, texture: &d3d::ID3D11Texture2D, x0: u32, y0: u32, rows: (u32, u32)) {
         let src = d3d::D3D11_BOX {
             left: x0,
             top: y0 + rows.0,
@@ -206,7 +212,7 @@ impl Readback {
             bottom: y0 + rows.1,
             back: 1,
         };
-        let (dst, tex) = (&self.texture, frame.texture());
+        let (dst, tex) = (&self.texture, texture);
         // SAFETY: both textures live for the call and the box lies inside the source frame.
         unsafe {
             self.context
@@ -218,7 +224,7 @@ impl Readback {
     }
 
     /// Read rows `rows` into `out` (a tightly packed BGRA image of the crop's size).
-    fn read(&self, rows: (u32, u32), out: &mut [u8]) -> Result<(), String> {
+    pub(super) fn read(&self, rows: (u32, u32), out: &mut [u8]) -> Result<(), String> {
         let mut mapped = d3d::D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: the staging texture was created CPU-readable; it is unmapped below.
         unsafe {
@@ -226,6 +232,14 @@ impl Readback {
                 .Map(&self.texture, 0, d3d::D3D11_MAP_READ, 0, Some(&mut mapped))
         }
         .map_err(|e| e.to_string())?;
+        struct Mapping<'a>(&'a Readback);
+        impl Drop for Mapping<'_> {
+            fn drop(&mut self) {
+                // SAFETY: created immediately after a successful Map on this texture.
+                unsafe { self.0.context.Unmap(&self.0.texture, 0) };
+            }
+        }
+        let _mapping = Mapping(self);
         let row = self.width as usize * 4;
         let pitch = mapped.RowPitch as usize;
         for y in rows.0 as usize..rows.1 as usize {
@@ -236,8 +250,6 @@ impl Readback {
             };
             out[y * row..(y + 1) * row].copy_from_slice(src);
         }
-        // SAFETY: mapped above.
-        unsafe { self.context.Unmap(&self.texture, 0) };
         Ok(())
     }
 }
@@ -472,10 +484,16 @@ impl Pacer {
             Some(r) => clamp_region(r, w, h),
             None => (0, 0, w, h),
         };
-        let fits = |r: &Readback| r.fits(frame, cw, ch);
+        let fits = |r: &Readback| r.fits(frame.device(), cw, ch);
         let fresh = !self.readback.as_ref().is_some_and(fits);
         if fresh {
-            self.readback = Some(Readback::new(frame, cw, ch)?);
+            self.readback = Some(Readback::new(
+                frame.device(),
+                frame.device_context(),
+                frame.texture_desc(),
+                cw,
+                ch,
+            )?);
             self.clean = vec![0; cw as usize * ch as usize * 4];
             self.rows = None;
             // A new size: the next frame is new all over, whatever it reports.
@@ -490,7 +508,7 @@ impl Pacer {
             changed_rows(frame.duplication(), &info, (x0, y0, cw, ch))
         };
         if let (Some(rows), Some(rb)) = (rows, self.readback.as_ref()) {
-            rb.copy(frame, x0, y0, rows);
+            rb.copy(frame.texture(), x0, y0, rows);
             self.rows = Some(union(self.rows, rows));
         }
         Ok(())
@@ -613,16 +631,25 @@ pub(crate) fn run(
         sent_any: false,
         spare: None,
     };
-    let mut failures = 0u64;
+    let mut retries = 0;
     while !stop.load(Ordering::Relaxed) {
         let Some(api) = dup.as_mut() else {
-            std::thread::sleep(REOPEN_WAIT);
+            if retries >= 20 {
+                return Err("desktop duplication could not recover after 20 attempts".into());
+            }
+            retries += 1;
+            std::thread::park_timeout(REOPEN_WAIT);
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             dup = open(monitor).ok();
             continue;
         };
         match pacer.next(api, &out.recycle) {
             Outcome::Frame(frame) => match out.tx.try_send(frame) {
-                Ok(()) => {}
+                Ok(()) => {
+                    retries = 0;
+                }
                 Err(TrySendError::Full(frame)) => {
                     pacer.undelivered(frame);
                     let n = out.dropped.fetch_add(1, Ordering::Relaxed) + 1;
@@ -634,14 +661,16 @@ pub(crate) fn run(
             },
             Outcome::Nothing => {}
             Outcome::Lost => {
-                dup = dup.take().and_then(|d| d.recreate().ok());
+                dup = None;
+                pacer.readback = None;
+                pacer.seen_image = false;
+                pacer.rows = None;
+                pacer.pointer = Pointer::default();
+                pacer.pointer_rows = None;
+                pacer.owed = Owed::Everything;
             }
             Outcome::Failed(e) => {
-                failures += 1;
-                if failures == 1 || failures.is_multiple_of(100) {
-                    tracing::warn!("desktop duplication frame failed ({failures}x): {e}");
-                }
-                std::thread::sleep(Duration::from_millis(20));
+                return Err(e);
             }
         }
     }

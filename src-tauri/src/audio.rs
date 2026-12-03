@@ -6,11 +6,13 @@
 //! clean-up plays a processed copy cached beside the recording (`mic.denoise.wav`, ...).
 //! See `docs/14-Audio.md` and `docs/16-Voice-Cleanup.md`.
 
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 
 use serde::Serialize;
-use vuoom_audio::{Anchor, MixTrack, Pcm, Plan, Recorder, Segment, Source};
+use vuoom_audio::{Anchor, Pcm, Recorder, Source};
 use vuoom_project::{output_segments, AudioKind, AudioTrack, Project, SpeedRegion, Trim};
 
 /// Sidecar holding the take's audio anchor (for re-aligning a recovered take).
@@ -147,14 +149,23 @@ static CLEANING: Mutex<()> = Mutex::new(());
 /// A track's audio as it plays: the recording itself or, with voice clean-up on, its
 /// processed copy (made on first use and cached beside the recording).
 pub fn track_pcm(dir: &Path, t: &AudioTrack) -> Result<Pcm, String> {
+    load_audio(dir, t, vuoom_audio::wav::read, |pcm, _| Ok(pcm))
+}
+
+fn load_audio<T>(
+    dir: &Path,
+    t: &AudioTrack,
+    open: impl Fn(&Path) -> Result<T, String>,
+    cleaned: impl FnOnce(Pcm, Option<&Path>) -> Result<T, String>,
+) -> Result<T, String> {
     let raw = dir.join(t.kind.file_name());
     let Some(name) = t.cleaned_file_name() else {
-        return vuoom_audio::wav::read(&raw);
+        return open(&raw);
     };
     let cached = dir.join(name);
     let _one = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
     if is_fresh(&cached, &raw) {
-        match vuoom_audio::wav::read(&cached) {
+        match open(&cached) {
             Ok(pcm) => return Ok(pcm),
             Err(e) => tracing::warn!("cached clean-up unreadable, redoing it: {e}"),
         }
@@ -162,13 +173,20 @@ pub fn track_pcm(dir: &Path, t: &AudioTrack) -> Result<Pcm, String> {
     let pcm = vuoom_audio::clean::clean(&vuoom_audio::wav::read(&raw)?, t.denoise, t.level);
     // Written aside and renamed, so a half-written copy is never mistaken for a cache.
     let part = cached.with_extension("wav.part");
-    let saved = std::fs::write(&part, vuoom_audio::wav::encode(&pcm))
-        .and_then(|()| std::fs::rename(&part, &cached));
+    let saved = (|| {
+        let mut writer = vuoom_audio::WavWriter::create(&part, pcm.rate, pcm.channels)?;
+        for chunk in pcm.samples.chunks(32 * 1024) {
+            writer.write(chunk)?;
+        }
+        writer.finish()?;
+        std::fs::rename(&part, &cached).map_err(|e| e.to_string())
+    })();
     if let Err(e) = saved {
         tracing::warn!("{:?} clean-up not cached: {e}", t.kind);
         let _ = std::fs::remove_file(&part);
+        return cleaned(pcm, None);
     }
-    Ok(pcm)
+    cleaned(pcm, Some(&cached))
 }
 
 /// Join an added take's audio onto a project's: `base` tracks in `base_dir` and `take` tracks
@@ -254,21 +272,169 @@ pub fn recover(dir: &Path, project: &mut Project, first_frame_qpc: i64) {
     }
 }
 
-/// Read one track for mixing, with its gain and offset; `None` (logged) if unreadable.
-fn load_track(dir: &Path, t: &AudioTrack) -> Option<(Pcm, f32, f64)> {
-    match track_pcm(dir, t) {
-        Ok(pcm) => Some((pcm, t.effective_gain(), t.offset)),
-        Err(e) => {
-            tracing::warn!("{:?} audio skipped in export: {e}", t.kind);
-            None
+/// A seekable PCM WAV. Keep at most one page of input plus one interpolation frame.
+struct WavStream {
+    file: File,
+    data: u64,
+    frames: u64,
+    rate: u32,
+    stride: usize,
+    page: Vec<u8>,
+    first: u64,
+}
+
+impl WavStream {
+    fn open(path: &Path) -> io::Result<Self> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid 16-bit PCM WAV");
+        let mut file = File::open(path)?;
+        let end = file.metadata()?.len();
+        let mut header = [0; 12];
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Err(invalid());
+        }
+        let mut format = None;
+        loop {
+            let mut chunk = [0; 8];
+            file.read_exact(&mut chunk)?;
+            let size = u64::from(u32::from_le_bytes(chunk[4..].try_into().unwrap()));
+            let body = file.stream_position()?;
+            match &chunk[..4] {
+                b"fmt " => {
+                    if size < 16 {
+                        return Err(invalid());
+                    }
+                    let mut fmt = [0; 16];
+                    file.read_exact(&mut fmt)?;
+                    let tag = u16::from_le_bytes([fmt[0], fmt[1]]);
+                    let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                    let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                    if !matches!(tag, 1 | 0xfffe)
+                        || fmt[14..16] != [16, 0]
+                        || channels == 0
+                        || rate == 0
+                    {
+                        return Err(invalid());
+                    }
+                    format = Some((channels, rate));
+                }
+                b"data" => {
+                    let (channels, rate) = format.ok_or_else(invalid)?;
+                    let stride = usize::from(channels) * 2;
+                    let available = end.saturating_sub(body);
+                    let bytes = if size == 0 {
+                        available
+                    } else {
+                        size.min(available)
+                    };
+                    return Ok(Self {
+                        file,
+                        data: body,
+                        frames: bytes / stride as u64,
+                        rate,
+                        stride,
+                        first: u64::MAX,
+                        page: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+            file.seek(SeekFrom::Start(
+                body.checked_add(size + (size & 1)).ok_or_else(invalid)?,
+            ))?;
+        }
+    }
+
+    fn sample(&mut self, time: f64) -> io::Result<(f32, f32)> {
+        let position = time * f64::from(self.rate);
+        let frame = position as u64;
+        if time < 0.0 || frame >= self.frames {
+            return Ok((0.0, 0.0));
+        }
+        let next = (frame + 1).min(self.frames - 1);
+        if frame < self.first || next - self.first >= (self.page.len() / self.stride) as u64 {
+            let page_frames = (65536 / self.stride).max(1) as u64;
+            self.first = frame / page_frames * page_frames;
+            let count = (self.frames - self.first).min(page_frames + 1);
+            self.page.resize(count as usize * self.stride, 0);
+            self.file
+                .seek(SeekFrom::Start(self.data + self.first * self.stride as u64))?;
+            self.file.read_exact(&mut self.page)?;
+        }
+        let fraction = (position - frame as f64) as f32;
+        let at = |i, ch| {
+            let j = (i - self.first) as usize * self.stride + ch;
+            f32::from(i16::from_le_bytes([self.page[j], self.page[j + 1]])) / 32768.0
+        };
+        let lerp = |ch| {
+            let a = at(frame, ch);
+            a + (at(next, ch) - a) * fraction
+        };
+        let left = lerp(0);
+        Ok((left, if self.stride == 2 { left } else { lerp(2) }))
+    }
+}
+
+enum Samples {
+    File(WavStream),
+    // Clean-up still returns its processed samples if the cache could not be written.
+    Memory(Pcm),
+    Failed,
+}
+
+struct Track {
+    samples: Samples,
+    gain: f32,
+    offset: f64,
+}
+
+impl Track {
+    fn open(dir: &Path, track: &AudioTrack) -> Result<Self, String> {
+        let open = |path: &Path| {
+            WavStream::open(path)
+                .map(Samples::File)
+                .map_err(|e| e.to_string())
+        };
+        let samples = load_audio(dir, track, open, |pcm, path| {
+            Ok(path
+                .and_then(|p| open(p).ok())
+                .unwrap_or(Samples::Memory(pcm)))
+        })?;
+        Ok(Self {
+            samples,
+            gain: track.effective_gain(),
+            offset: track.offset,
+        })
+    }
+
+    fn sample(&mut self, source: f64) -> (f32, f32) {
+        let t = source - self.offset;
+        match &mut self.samples {
+            Samples::File(wav) => match wav.sample(t) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("audio track read failed during export: {e}");
+                    self.samples = Samples::Failed;
+                    (0., 0.)
+                }
+            },
+            Samples::Memory(pcm) => vuoom_audio::mix::sample_stereo(pcm, t),
+            Samples::Failed => (0., 0.),
         }
     }
 }
 
-/// The audible tracks of a project, loaded and ready to mix for the played timeline.
+struct AudibleSpan {
+    start: u64,
+    end: u64,
+    source: f64,
+}
+
+/// Audible spans use the same accumulated-time rounding and edge envelope as the PCM mixer.
 pub struct Mix {
-    tracks: Vec<(Pcm, f32, f64)>,
-    plan: Plan,
+    tracks: Mutex<Vec<Track>>,
+    spans: Vec<AudibleSpan>,
+    frames: u64,
 }
 
 impl Mix {
@@ -283,46 +449,77 @@ impl Mix {
         regions: &[SpeedRegion],
         cuts: &[Trim],
     ) -> Option<Self> {
-        let tracks: Vec<(Pcm, f32, f64)> = project
+        let tracks: Vec<_> = project
             .audio
             .iter()
             .filter(|t| t.effective_gain() > 0.0)
-            .filter_map(|t| load_track(dir, t))
+            .filter_map(|t| {
+                Track::open(dir, t)
+                    .map_err(|e| tracing::warn!("{:?} audio skipped in export: {e}", t.kind))
+                    .ok()
+            })
             .collect();
         if tracks.is_empty() {
             return None;
         }
-        let segments: Vec<Segment> = output_segments(span, regions, cuts)
-            .into_iter()
-            .map(|(s, e, factor)| Segment {
-                src_start: t0 + s,
-                src_end: t0 + e,
-                factor,
-            })
-            .collect();
+        let mut spans = Vec::new();
+        let mut seconds = 0.0;
+        let mut frames = 0;
+        for (s, e, factor) in output_segments(span, regions, cuts) {
+            let (source, end) = (t0 + s, t0 + e);
+            if !factor.is_finite() || factor <= 0.0 || end <= source {
+                continue;
+            }
+            let start = frames;
+            seconds += (end - source) / factor;
+            frames = (seconds * f64::from(vuoom_audio::OUTPUT_RATE)).round() as u64;
+            if frames > start && (factor - 1.0).abs() < 1e-6 {
+                spans.push(AudibleSpan {
+                    start,
+                    end: frames,
+                    source,
+                });
+            }
+        }
         Some(Self {
-            tracks,
-            plan: Plan::new(&segments, vuoom_audio::OUTPUT_RATE),
+            tracks: Mutex::new(tracks),
+            spans,
+            frames,
         })
     }
 
-    /// Total output frames at [`vuoom_audio::OUTPUT_RATE`].
     pub fn frames(&self) -> u64 {
-        self.plan.frames()
+        self.frames
     }
 
-    /// Interleaved stereo samples for output frames `[start, start + n)`.
     pub fn render(&self, start: u64, n: usize) -> Vec<i16> {
-        let tracks: Vec<MixTrack<'_>> = self
-            .tracks
-            .iter()
-            .map(|(pcm, gain, offset)| MixTrack {
-                pcm,
-                gain: *gain,
-                offset: *offset,
-            })
-            .collect();
-        self.plan.render(&tracks, start, n)
+        let mut out = vec![0; 2 * n];
+        let mut tracks = self.tracks.lock().unwrap_or_else(|p| p.into_inner());
+        let rate = f64::from(vuoom_audio::OUTPUT_RATE);
+        let fade = (vuoom_audio::mix::FADE_SECS * rate) as u64;
+        let end = start.saturating_add(n as u64);
+        let first = self.spans.partition_point(|sp| sp.end <= start);
+        for sp in self.spans[first..].iter().take_while(|sp| sp.start < end) {
+            for f in sp.start.max(start)..sp.end.min(end) {
+                let source = sp.source + (f - sp.start) as f64 / rate;
+                let edge = (f - sp.start).min(sp.end - 1 - f);
+                let envelope = if edge < fade {
+                    (edge as f32 + 0.5) / fade as f32
+                } else {
+                    1.0
+                };
+                let mut stereo = (0.0, 0.0);
+                for track in tracks.iter_mut() {
+                    let (l, r) = track.sample(source);
+                    stereo.0 += l * track.gain;
+                    stereo.1 += r * track.gain;
+                }
+                let i = (f - start) as usize * 2;
+                out[i] = vuoom_audio::mix::to_i16(stereo.0 * envelope);
+                out[i + 1] = vuoom_audio::mix::to_i16(stereo.1 * envelope);
+            }
+        }
+        out
     }
 }
 

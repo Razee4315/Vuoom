@@ -190,10 +190,57 @@ impl SampleKind {
 }
 
 /// Convert one packet of device-format audio to 16-bit samples with `out_ch` channels
-/// (1: average of all inputs; 2: front left/right with any center mixed in).
+/// (1: average of all inputs; 2: speaker-weighted stereo).
 #[must_use]
 pub fn convert(data: &[u8], kind: SampleKind, in_ch: usize, out_ch: u16) -> Vec<i16> {
+    convert_masked(data, kind, in_ch, out_ch, 0)
+}
+
+/// WAVEFORMATEXTENSIBLE interleaves channels in order of ascending speaker bit.
+fn stereo_weights(channels: usize, mask: u32) -> Vec<(f32, f32)> {
+    let mask = if mask.count_ones() as usize == channels {
+        mask
+    } else {
+        match channels {
+            4 => 0x33, // quad
+            5 => 0x37,
+            7 => 0x70f, // 6.1 with back center and side pair
+            8 => 0x63f, // 7.1
+            _ => 1u32
+                .checked_shl(channels as u32)
+                .map_or(u32::MAX, |v| v - 1),
+        }
+    };
+    let side = std::f32::consts::FRAC_1_SQRT_2;
+    let mut weights: Vec<_> = (0..32)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| match i {
+            0 => (1.0, 0.0),
+            1 => (0.0, 1.0),
+            3 => (0.0, 0.0), // LFE is omitted from a full-range stereo fold-down.
+            4 | 6 | 9 | 12 | 15 => (side, 0.0),
+            5 | 7 | 10 | 14 | 17 => (0.0, side),
+            _ => (side, side),
+        })
+        .collect();
+    weights.resize(channels, (side, side));
+    let left: f32 = weights.iter().map(|w| w.0).sum();
+    let right: f32 = weights.iter().map(|w| w.1).sum();
+    let scale = left.max(right).max(1.0);
+    for (l, r) in &mut weights {
+        *l /= scale;
+        *r /= scale;
+    }
+    weights
+}
+
+fn convert_masked(data: &[u8], kind: SampleKind, in_ch: usize, out_ch: u16, mask: u32) -> Vec<i16> {
     let in_ch = in_ch.max(1);
+    let weights = if in_ch > 2 && out_ch == 2 {
+        stereo_weights(in_ch, mask)
+    } else {
+        Vec::new()
+    };
     let frame = kind.bytes() * in_ch;
     let mut out = Vec::with_capacity(data.len() / frame.max(1) * usize::from(out_ch));
     for f in data.chunks_exact(frame) {
@@ -205,9 +252,18 @@ pub fn convert(data: &[u8], kind: SampleKind, in_ch: usize, out_ch: u16) -> Vec<
             let v = crate::mix::to_i16(ch(0));
             out.extend([v, v]);
         } else {
-            let center = if in_ch >= 3 { ch(2) * 0.707 } else { 0.0 };
-            out.push(crate::mix::to_i16(ch(0) + center));
-            out.push(crate::mix::to_i16(ch(1) + center));
+            let (l, r) = if weights.is_empty() {
+                (ch(0), ch(1))
+            } else {
+                weights
+                    .iter()
+                    .enumerate()
+                    .fold((0.0, 0.0), |(l, r), (i, (wl, wr))| {
+                        let sample = ch(i);
+                        (l + sample * wl, r + sample * wr)
+                    })
+            };
+            out.extend([crate::mix::to_i16(l), crate::mix::to_i16(r)]);
         }
     }
     out
@@ -215,7 +271,7 @@ pub fn convert(data: &[u8], kind: SampleKind, in_ch: usize, out_ch: u16) -> Vec<
 
 #[cfg(windows)]
 mod imp {
-    use super::{bump_level, convert, placement, Anchor, Device, SampleKind, Source};
+    use super::{bump_level, convert_masked, placement, Anchor, Device, SampleKind, Source};
     use crate::wav::WavWriter;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -343,16 +399,18 @@ mod imp {
     ///
     /// # Safety
     /// `p` must point at a valid `WAVEFORMATEX` (extended when its tag says so).
-    unsafe fn read_format(p: *const WAVEFORMATEX) -> (WAVEFORMATEX, Option<GUID>) {
+    unsafe fn read_format(p: *const WAVEFORMATEX) -> (WAVEFORMATEX, Option<GUID>, u32) {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let f = std::ptr::read_unaligned(p);
             let tag = f.wFormatTag;
-            let sub = (tag == FORMAT_EXTENSIBLE).then(|| {
+            let (sub, mask) = if tag == FORMAT_EXTENSIBLE && f.cbSize >= 22 {
                 let ext = std::ptr::read_unaligned(p.cast::<WAVEFORMATEXTENSIBLE>());
-                ext.SubFormat
-            });
-            (f, sub)
+                (Some(ext.SubFormat), ext.dwChannelMask)
+            } else {
+                (None, 0)
+            };
+            (f, sub, mask)
         }
     }
 
@@ -390,6 +448,7 @@ mod imp {
         capture: IAudioCaptureClient,
         rate: u32,
         channels: usize,
+        mask: u32,
         kind: SampleKind,
     }
 
@@ -408,7 +467,7 @@ mod imp {
             let fmt = client
                 .GetMixFormat()
                 .map_err(|e| format!("audio format: {e}"))?;
-            let (head, sub) = read_format(fmt);
+            let (head, sub, mask) = read_format(fmt);
             let parsed = parse_format(head, sub);
             let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, fmt, None);
             CoTaskMemFree(Some(fmt as *const _));
@@ -423,6 +482,7 @@ mod imp {
                 capture,
                 rate,
                 channels,
+                mask,
                 kind,
             })
         }
@@ -496,7 +556,7 @@ mod imp {
                         vec![0i16; frames as usize * usize::from(out_ch)]
                     } else {
                         let bytes = std::slice::from_raw_parts(data, len);
-                        convert(bytes, stream.kind, stream.channels, out_ch)
+                        convert_masked(bytes, stream.kind, stream.channels, out_ch, stream.mask)
                     };
                     let _ = stream.capture.ReleaseBuffer(frames);
                     (samples, flags & bad_time == 0, qpc)
@@ -654,7 +714,19 @@ mod tests {
         let data = f32_bytes(&[0.1, 0.2, 0.3, 0.0, 0.0, 0.0]);
         let out = convert(&data, SampleKind::F32, 6, 2);
         assert_eq!(out.len(), 2);
-        assert!(out[0] > 3_276 && out[1] > 6_553);
+        let side = std::f32::consts::FRAC_1_SQRT_2;
+        for (sample, front) in out.iter().zip([0.1, 0.2]) {
+            let expected = crate::mix::to_i16((front + 0.3 * side) / (1.0 + side * 2.0));
+            assert!(sample.abs_diff(expected) <= 1);
+        }
+        let rear = convert_masked(
+            &f32_bytes(&[0., 0., 0., 0., 1., 0.]),
+            SampleKind::F32,
+            6,
+            2,
+            0x60f,
+        );
+        assert!(rear[0] > 0 && rear[1] == 0);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 
 use crate::clock::Clock;
 use crate::event::{MouseButton, RawEvent, RawEventKind};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 thread_local! {
     static TX: RefCell<Option<Sender<RawEvent>>> = const { RefCell::new(None) };
+    static BUTTONS: Cell<u8> = const { Cell::new(0) };
+    static LAST_SHAPE: Cell<Option<u32>> = const { Cell::new(None) };
     static CLOCK: Clock = Clock::new();
 }
 
@@ -63,11 +65,33 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             _ => None,
         };
         if let Some(kind) = kind {
+            let dragging = BUTTONS.with(|buttons| {
+                let held = match kind {
+                    RawEventKind::ButtonDown(b) => buttons.get() | (1 << b as u8),
+                    RawEventKind::ButtonUp(b) => buttons.get() & !(1 << b as u8),
+                    _ => buttons.get(),
+                };
+                buttons.set(held);
+                held != 0
+            });
             emit(kind, info.pt.x, info.pt.y);
-        }
-        // The pointer changes shape as it moves over things: note each change.
-        if let Some(shape) = crate::cursor_watch::changed() {
-            emit(RawEventKind::Cursor(shape), info.pt.x, info.pt.y);
+            let due = LAST_SHAPE.with(|last| {
+                // MSLLHOOKSTRUCT.time is a wrapping millisecond timestamp.
+                if dragging
+                    || kind != RawEventKind::Move
+                    || last.get().is_none_or(|t| info.time.wrapping_sub(t) >= 25)
+                {
+                    last.set(Some(info.time));
+                    true
+                } else {
+                    false
+                }
+            });
+            if due {
+                if let Some(shape) = crate::cursor_watch::changed() {
+                    emit(RawEventKind::Cursor(shape), info.pt.x, info.pt.y);
+                }
+            }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)

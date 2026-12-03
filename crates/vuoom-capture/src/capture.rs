@@ -94,7 +94,7 @@ pub(crate) fn clamp_region(r: CropRegion, w: u32, h: u32) -> (u32, u32, u32, u32
 
 /// Crop a tightly-packed BGRA buffer to `region`, into `out` (replacing what it held),
 /// returning the crop's `(w, h)`.
-#[cfg_attr(not(windows), allow(dead_code))] // macOS crops in the stream (`sourceRect`)
+#[cfg(test)]
 pub(crate) fn crop_bgra(
     full: &[u8],
     w: u32,
@@ -141,6 +141,8 @@ pub enum CaptureError {
 /// Which capture API delivers a session's frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
+    /// No backend acknowledged startup.
+    Unavailable,
     /// DXGI Desktop Duplication (Windows displays).
     DesktopDuplication,
     /// Windows Graphics Capture (windows, and displays Duplication can't record).
@@ -159,12 +161,6 @@ impl Backend {
     pub fn hides_excluded_windows(self) -> bool {
         matches!(self, Self::DesktopDuplication | Self::ScreenCaptureKit)
     }
-
-    /// What a session reports when the platform never said which API it opened.
-    #[cfg(target_os = "macos")]
-    pub(crate) const DEFAULT: Self = Self::ScreenCaptureKit;
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) const DEFAULT: Self = Self::GraphicsCapture;
 }
 
 /// A handle to stop a running capture session.
@@ -176,6 +172,8 @@ pub struct CaptureHandle {
     /// that the take is choppy, see [`CaptureHandle::dropped`].
     dropped: Arc<AtomicU64>,
     backend: Backend,
+    worker: std::thread::Thread,
+    failure: Arc<std::sync::Mutex<Option<String>>>,
     /// Frame buffers the consumer is done with, on their way back to the capture.
     recycle: SyncSender<Vec<u8>>,
 }
@@ -190,6 +188,16 @@ impl CaptureHandle {
     /// Signal the capture thread to stop on its next frame.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.worker.unpark();
+    }
+
+    /// Most recent startup or terminal capture failure, if any.
+    #[must_use]
+    pub fn error(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Frames dropped so far because the bounded channel was full (drain couldn't keep up).
@@ -230,16 +238,21 @@ pub enum CaptureSource {
 
 /// How long `spawn_capture` waits to hear which backend runs (opening a display is quick;
 /// this only bounds a stuck driver).
-const BACKEND_WAIT: Duration = Duration::from_secs(3);
+const BACKEND_WAIT: Duration = Duration::from_secs(15);
 
 /// Recycled frame buffers waiting for the capture to pick them up. One comes back per
 /// frame sent, so a couple is plenty.
-const RECYCLE_CAP: usize = 4;
+const RECYCLE_CAP: usize = 2;
 
 /// Frames buffered between the capture thread and the disk-drain consumer. Small on
 /// purpose: it only needs to absorb brief write jitter, and each slot is a full BGRA screen
 /// (several MB), so a large bound would be a large RAM ceiling.
-const CHANNEL_CAP: usize = 8;
+fn queue_capacity(crop: Option<CropRegion>) -> usize {
+    // Full displays and resizable windows have no fixed dimensions until capture opens.
+    let (w, h) = crop.map_or((3840, 2160), |r| (r.w, r.h));
+    let bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+    ((128 << 20) / bytes.max(1)).clamp(4, 24) as usize
+}
 
 /// Spawn display capture on a background thread; returns the frame receiver and a
 /// [`CaptureHandle`] to stop it. When `crop` is set, frames are cropped to that
@@ -254,7 +267,7 @@ pub fn spawn_capture(
 ) -> (Receiver<CapturedFrame>, CaptureHandle) {
     // Bounded so a stalled/dead drain applies backpressure (drop-newest, see the handler)
     // instead of growing RAM without limit, each buffered frame is a full BGRA screen.
-    let (tx, rx) = sync_channel(CHANNEL_CAP);
+    let (tx, rx) = sync_channel(queue_capacity(crop));
     let stop = Arc::new(AtomicBool::new(false));
     // Shared drop counter: the handler increments it whenever the bounded channel is full and
     // the caller reads it back through the returned `CaptureHandle` to warn about a choppy take.
@@ -263,7 +276,9 @@ pub fn spawn_capture(
     let (ready_tx, ready_rx) = channel();
     let (recycle_tx, recycle) = sync_channel(RECYCLE_CAP);
     let source = source.clone();
-    std::thread::spawn(move || {
+    let failure = Arc::new(std::sync::Mutex::new(None));
+    let thread_failure = Arc::clone(&failure);
+    let worker = std::thread::spawn(move || {
         let out = Output {
             tx,
             dropped,
@@ -271,16 +286,25 @@ pub fn spawn_capture(
         };
         let result = crate::os::run(&source, out, stop, crop, opts, &ready_tx);
         if let Err(e) = result {
+            *thread_failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
             tracing::error!("screen capture stopped: {e}");
         }
     });
-    let backend = ready_rx
-        .recv_timeout(BACKEND_WAIT)
-        .unwrap_or(Backend::DEFAULT);
+    let backend = ready_rx.recv_timeout(BACKEND_WAIT).unwrap_or_else(|e| {
+        stop_handle.store(true, Ordering::Relaxed);
+        worker.thread().unpark();
+        failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert_with(|| format!("capture startup: {e}"));
+        Backend::Unavailable
+    });
     let handle = CaptureHandle {
         stop: stop_handle,
         dropped: dropped_handle,
         backend,
+        worker: worker.thread().clone(),
+        failure,
         recycle: recycle_tx,
     };
     (rx, handle)

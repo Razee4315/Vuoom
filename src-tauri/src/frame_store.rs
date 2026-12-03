@@ -162,6 +162,13 @@ pub fn lower_thread_priority() {
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn lower_thread_priority() {}
 
+#[derive(Default)]
+struct StripScratch {
+    xor: Vec<u8>,
+    compressed: Vec<u8>,
+    used: usize,
+}
+
 /// Compress `cur` (optionally as an XOR delta against `prev`, same dimensions) into the
 /// strip container: `u8 n`, `n × u32 compressed len`, then the concatenated LZ4 blocks.
 ///
@@ -173,40 +180,46 @@ fn encode_frame(
     prev: Option<&[u8]>,
     (w, h): (u32, u32),
     band: Option<(u32, u32)>,
+    strips: &mut Vec<StripScratch>,
 ) -> Vec<u8> {
     use rayon::prelude::*;
-    let ranges = strip_ranges(w, h, strip_count(h));
+    let count = strip_count(h);
+    strips.resize_with(count, StripScratch::default);
     let row = w as usize * 4;
-    // Only a delta can skip strips (a keyframe stores every pixel).
-    let band = band
-        .filter(|_| prev.is_some())
-        .map(|(top, bottom)| (top as usize * row, bottom as usize * row));
-    let in_band = |r: &std::ops::Range<usize>| band.is_none_or(|(a, b)| r.start < b && a < r.end);
-    let blocks: Vec<Vec<u8>> = encode_pool().install(|| {
-        ranges
-            .par_iter()
-            .map_init(Vec::new, |scratch: &mut Vec<u8>, r| {
-                let Some(p) = prev else {
-                    return lz4_flex::block::compress(&cur[r.clone()]);
-                };
-                let (now, before) = (&cur[r.clone()], &p[r.clone()]);
-                if !in_band(r) || now == before {
-                    return Vec::new();
+    encode_pool().install(|| {
+        strips.par_iter_mut().enumerate().for_each(|(k, strip)| {
+            let top = (k * h as usize / count) as u32;
+            let bottom = ((k + 1) * h as usize / count) as u32;
+            let range = top as usize * row..bottom as usize * row;
+            let now = &cur[range.clone()];
+            let input = if let Some(prev) = prev {
+                if band.is_some_and(|(a, b)| b <= top || a >= bottom) || now == &prev[range.clone()]
+                {
+                    strip.used = 0;
+                    return;
                 }
-                scratch.clear();
-                scratch.extend(now.iter().zip(before).map(|(a, b)| a ^ b));
-                lz4_flex::block::compress(scratch)
-            })
-            .collect()
+                strip.xor.clear();
+                strip
+                    .xor
+                    .extend(now.iter().zip(&prev[range]).map(|(a, b)| a ^ b));
+                strip.xor.as_slice()
+            } else {
+                now
+            };
+            let needed = lz4_flex::block::get_maximum_output_size(input.len());
+            strip.compressed.resize(needed, 0);
+            strip.used = lz4_flex::block::compress_into(input, &mut strip.compressed)
+                .expect("strip output sized to LZ4 bound");
+        })
     });
-    let body: usize = blocks.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(1 + blocks.len() * 4 + body);
-    out.push(blocks.len() as u8);
-    for block in &blocks {
-        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    let body: usize = strips.iter().map(|s| s.used).sum();
+    let mut out = Vec::with_capacity(1 + count * 4 + body);
+    out.push(count as u8);
+    for strip in strips.iter() {
+        out.extend_from_slice(&(strip.used as u32).to_le_bytes());
     }
-    for block in &blocks {
-        out.extend_from_slice(block);
+    for strip in strips.iter() {
+        out.extend_from_slice(&strip.compressed[..strip.used]);
     }
     out
 }
@@ -603,6 +616,8 @@ const DISK_QUEUE: usize = 16;
 
 /// Appends to `frames.raw` on its own thread, so writing never holds up encoding.
 struct DiskWriter {
+    completed: std::sync::mpsc::Receiver<usize>,
+    pending: usize,
     tx: Option<SyncSender<Vec<u8>>>,
     thread: Option<JoinHandle<Result<(), String>>>,
     /// Why writing stopped, for [`Self::write`] to report on the next frame.
@@ -612,6 +627,7 @@ struct DiskWriter {
 impl DiskWriter {
     fn new(file: File) -> Self {
         let (tx, rx) = sync_channel::<Vec<u8>>(DISK_QUEUE);
+        let (done, completed) = std::sync::mpsc::channel();
         let failed = Arc::new(Mutex::new(None));
         let note = Arc::clone(&failed);
         let thread = std::thread::spawn(move || -> Result<(), String> {
@@ -627,11 +643,14 @@ impl DiskWriter {
                         *note.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
                     }
                 }
+                let _ = done.send(bytes.len());
             }
             result?;
             out.flush().map_err(|e| format!("frame flush: {e}"))
         });
         Self {
+            completed,
+            pending: 0,
             tx: Some(tx),
             thread: Some(thread),
             failed,
@@ -639,7 +658,12 @@ impl DiskWriter {
     }
 
     /// Queue `bytes` for the disk. Fails once an earlier write has.
-    fn write(&self, bytes: Vec<u8>) -> Result<(), String> {
+    fn write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        self.pending -= self.completed.try_iter().sum::<usize>();
+        while self.pending != 0 && self.pending + bytes.len() > (96 << 20) {
+            self.pending -= self.completed.recv().map_err(|_| "frame writer closed")?;
+        }
+        self.pending += bytes.len();
         let failed = self.failed.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = failed.clone() {
             return Err(e);
@@ -677,6 +701,8 @@ impl Drop for DiskWriter {
 pub struct FrameWriter {
     dir: PathBuf,
     disk: DiskWriter,
+    strips: Vec<StripScratch>,
+    disk_allowance: u64,
     /// Append-only index: one `REC_SIZE` record per frame, flushed a few times a second.
     idx: BufWriter<File>,
     offset: u64,
@@ -715,6 +741,8 @@ impl FrameWriter {
         Ok(Self {
             dir,
             disk: DiskWriter::new(file),
+            strips: Vec::new(),
+            disk_allowance: 0,
             idx: BufWriter::new(idx),
             offset: 0,
             since_flush: 0,
@@ -729,6 +757,24 @@ impl FrameWriter {
     /// frame replaced as "previous", or a duplicate's), for the capture to reuse.
     pub fn take_spare(&mut self) -> Option<Vec<u8>> {
         self.spare.take()
+    }
+
+    /// Reserve space against the encoded byte count. Include queued writes because
+    /// the filesystem may not have charged those bytes to its free-space count yet.
+    fn reserve_disk(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes > self.disk_allowance {
+            let pending = self.disk.pending as u64 + (1 << 20); // disk worker's BufWriter
+            let floor = (512 << 20) + pending;
+            let available = free_space_bytes(&self.dir)
+                .unwrap_or(u64::MAX)
+                .saturating_sub(floor);
+            if bytes > available {
+                return Err("low on space writing frames".into());
+            }
+            self.disk_allowance = available.min(bytes.max(32 << 20));
+        }
+        self.disk_allowance -= bytes;
+        Ok(())
     }
 
     /// Append one frame. Three shapes, cheapest first:
@@ -768,6 +814,7 @@ impl FrameWriter {
             });
         let rec = if is_dup {
             // A duplicate never touches `frames.raw`, so it cannot fail on a full disk.
+            self.reserve_disk(REC_SIZE as u64)?;
             let p = self.prev.as_ref().unwrap();
             let rec = FrameRec {
                 qpc: f.qpc,
@@ -787,7 +834,7 @@ impl FrameWriter {
                 None
             };
             let dims = (f.width, f.height);
-            let packed = encode_frame(&f.bgra, prev_px, dims, band);
+            let packed = encode_frame(&f.bgra, prev_px, dims, band, &mut self.strips);
             let (bytes, flags) = if (packed.len() as u64) < raw_len {
                 let delta = if prev_px.is_some() { FLAG_DELTA } else { 0 };
                 (packed, FLAG_COMPRESSED | delta)
@@ -795,6 +842,7 @@ impl FrameWriter {
                 (f.bgra.clone(), 0)
             };
             let written = bytes.len();
+            self.reserve_disk(written as u64 + REC_SIZE as u64)?;
             self.disk.write(bytes)?;
             let rec = FrameRec {
                 qpc: f.qpc,
@@ -831,7 +879,7 @@ impl FrameWriter {
         // `open` trims the excess, so this interleaving is always safe.
         self.since_flush += 1;
         if self.since_flush >= INDEX_FLUSH_EVERY {
-            let _ = self.idx.flush();
+            self.idx.flush().map_err(|e| format!("frame index: {e}"))?;
             self.since_flush = 0;
         }
         Ok(())
@@ -909,7 +957,7 @@ struct ReadState {
     file: File,
     /// Small LRU cache: recent frames stay hot for backward/random scrubbing, while
     /// sequential playback/export decodes frame `i` as a cheap delta on top of `i - 1`.
-    cache: VecDeque<(usize, StoredFrame)>,
+    cache: VecDeque<(u64, Arc<Vec<u8>>)>,
     /// Total BGRA bytes currently tracked across unique cached buffers.
     cache_bytes: usize,
     /// Reusable compressed-payload read buffer so sequential decoding avoids per-frame allocs.
@@ -917,28 +965,23 @@ struct ReadState {
 }
 
 impl ReadState {
-    fn get(&mut self, i: usize) -> Option<StoredFrame> {
-        let pos = self.cache.iter().position(|(ci, _)| *ci == i)?;
+    fn get(&mut self, offset: u64) -> Option<Arc<Vec<u8>>> {
+        let pos = self.cache.iter().position(|(id, _)| *id == offset)?;
         let entry = self.cache.remove(pos)?;
-        let out = entry.1.clone();
+        let pixels = Arc::clone(&entry.1);
         self.cache.push_back(entry);
-        Some(out)
+        Some(pixels)
     }
 
-    fn insert(&mut self, i: usize, frame: StoredFrame) {
-        if let Some(pos) = self.cache.iter().position(|(ci, _)| *ci == i) {
-            if let Some((_, old)) = self.cache.remove(pos) {
-                self.cache_bytes = self.cache_bytes.saturating_sub(old.bgra.len());
-            }
-        }
-        self.cache_bytes = self.cache_bytes.saturating_add(frame.bgra.len());
-        self.cache.push_back((i, frame));
+    // Only called after a cache miss. Duplicate records share one offset and entry.
+    fn insert(&mut self, offset: u64, pixels: Arc<Vec<u8>>) {
+        self.cache_bytes += pixels.capacity();
+        self.cache.push_back((offset, pixels));
         while self.cache.len() > CACHE_MAX_FRAMES
             || (self.cache.len() > 1 && self.cache_bytes > CACHE_MAX_BYTES)
         {
-            if let Some((_, evicted)) = self.cache.pop_front() {
-                self.cache_bytes = self.cache_bytes.saturating_sub(evicted.bgra.len());
-            }
+            let (_, pixels) = self.cache.pop_front().unwrap();
+            self.cache_bytes -= pixels.capacity();
         }
     }
 }
@@ -1035,8 +1078,8 @@ impl FrameStore {
     pub fn frame(&self, i: usize) -> Result<StoredFrame, String> {
         self.index.get(i).ok_or("no such frame")?;
         let mut rs = self.read.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(f) = rs.get(i) {
-            return Ok(f);
+        if let Some(pixels) = rs.get(self.index[i].offset) {
+            return Ok(self.stored(i, pixels));
         }
         // Walk back to the nearest anchor or cached frame (whichever is closer).
         let mut start = i;
@@ -1046,7 +1089,11 @@ impl FrameStore {
                 break;
             }
             start -= 1;
-            if let Some(pos) = rs.cache.iter().position(|(ci, _)| *ci == start) {
+            if let Some(pos) = rs
+                .cache
+                .iter()
+                .position(|(id, _)| *id == self.index[start].offset)
+            {
                 cached_pos = Some(pos);
                 break;
             }
@@ -1055,18 +1102,9 @@ impl FrameStore {
             return Err("frame store has no keyframe".into());
         }
         let replay = &self.index[start + 1..=i];
-        // Only duplicates in between: the cached pixels are this frame's too.
-        if let Some(pos) = cached_pos {
-            if replay.iter().all(|r| r.flags & FLAG_DUP != 0) {
-                let bgra = Arc::clone(&rs.cache[pos].1.bgra);
-                let frame = self.stored(i, bgra);
-                rs.insert(i, frame.clone());
-                return Ok(frame);
-            }
-        }
         // Decode the starting frame into a working buffer, then replay forward to `i`.
         let mut buf = match cached_pos {
-            Some(pos) => (*rs.cache[pos].1.bgra).clone(),
+            Some(pos) => (*rs.cache[pos].1).clone(),
             None => self.decode_anchor(&mut rs.file, start)?,
         };
         let mut scratch = std::mem::take(&mut rs.scratch);
@@ -1087,7 +1125,7 @@ impl FrameStore {
         }
         rs.scratch = scratch;
         let frame = self.stored(i, Arc::new(buf));
-        rs.insert(i, frame.clone());
+        rs.insert(self.index[i].offset, Arc::clone(&frame.bgra));
         Ok(frame)
     }
 

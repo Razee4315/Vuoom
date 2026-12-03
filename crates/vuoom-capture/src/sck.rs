@@ -30,8 +30,8 @@ use objc2_core_video::{
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCShareableContent,
-    SCStream, SCStreamConfiguration, SCStreamFrameInfoStatus, SCStreamOutput, SCStreamOutputType,
-    SCWindow,
+    SCStream, SCStreamConfiguration, SCStreamDelegate, SCStreamFrameInfoStatus, SCStreamOutput,
+    SCStreamOutputType, SCWindow,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TrySendError};
@@ -227,6 +227,7 @@ struct Sink {
     clock: Clock,
     /// Set when the consumer hung up: the take is over.
     dead: Arc<AtomicBool>,
+    error: Mutex<Option<String>>,
     /// Frames delivered so far (a screenshot waits for one).
     delivered: AtomicU64,
 }
@@ -362,6 +363,15 @@ define_class!(
     struct ScreenOutput;
 
     unsafe impl NSObjectProtocol for ScreenOutput {}
+
+    unsafe impl SCStreamDelegate for ScreenOutput {
+        #[unsafe(method(stream:didStopWithError:))]
+        fn stream_stopped(&self, _stream: &SCStream, error: &NSError) {
+            *self.ivars().error.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(error.localizedDescription().to_string());
+            self.ivars().dead.store(true, Ordering::Release);
+        }
+    }
 
     unsafe impl SCStreamOutput for ScreenOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
@@ -516,7 +526,6 @@ pub(crate) fn run(
     opts: CaptureOptions,
     ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
-    let _ = ready.send(Backend::ScreenCaptureKit);
     if !screen_access() {
         return Err(CaptureError::Start(PERMISSION_ERROR.into()));
     }
@@ -534,6 +543,7 @@ pub(crate) fn run(
         pacer: Mutex::new(FramePacer::new(opts.max_fps, clock.freq())),
         clock,
         dead: Arc::clone(&dead),
+        error: Mutex::new(None),
         delivered: AtomicU64::new(0),
     };
     let output = ScreenOutput::new(sink);
@@ -544,7 +554,7 @@ pub(crate) fn run(
             SCStream::alloc(),
             &plan.filter,
             &config,
-            None,
+            Some(ProtocolObject::from_ref(&*output)),
         );
         stream
             .addStreamOutput_type_sampleHandlerQueue_error(
@@ -555,16 +565,27 @@ pub(crate) fn run(
             .map_err(|e| CaptureError::Start(e.localizedDescription().to_string()))?;
         wait_done(|b| stream.startCaptureWithCompletionHandler(Some(b)))
             .map_err(CaptureError::Start)?;
+        let _ = ready.send(Backend::ScreenCaptureKit);
         tracing::info!(
             width = config.width(),
             height = config.height(),
             fps = opts.max_fps,
             "ScreenCaptureKit stream started"
         );
-        while !stop.load(Ordering::Relaxed) && !dead.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !dead.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(25));
         }
-        let _ = wait_done(|b| stream.stopCaptureWithCompletionHandler(Some(b)));
+        if let Some(e) = output
+            .ivars()
+            .error
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            return Err(CaptureError::Start(e));
+        }
+        wait_done(|b| stream.stopCaptureWithCompletionHandler(Some(b)))
+            .map_err(CaptureError::Start)?;
     }
     // The output's sender drops with it, which ends the consumer's channel.
     drop(output);

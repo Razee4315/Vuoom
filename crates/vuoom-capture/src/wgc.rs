@@ -2,7 +2,7 @@
 //! Duplication for displays it can record ([`crate::dxgi`]). Fills in `crate::os::run`.
 
 use crate::capture::{
-    crop_bgra, Backend, CaptureError, CaptureOptions, CaptureSource, CapturedFrame, CropRegion,
+    clamp_region, Backend, CaptureError, CaptureOptions, CaptureSource, CapturedFrame, CropRegion,
     FramePacer, Output,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,9 +65,8 @@ struct Handler {
     pacer: FramePacer,
     /// Frame buffers the consumer is done with (see [`CaptureHandle::recycle`]).
     recycle: Receiver<Vec<u8>>,
-    /// Unpacks frames that arrive with row padding. Kept for the whole take: a frame is
-    /// megabytes, and a fresh buffer has every page zeroed by the OS on first touch.
-    unpadded: Vec<u8>,
+    staging: Option<crate::dxgi::Readback>,
+    spare: Vec<u8>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -92,7 +91,8 @@ impl GraphicsCaptureApiHandler for Handler {
             dropped,
             pacer: FramePacer::new(max_fps, clock.freq()),
             recycle,
-            unpadded: Vec::new(),
+            staging: None,
+            spare: Vec::new(),
         })
     }
 
@@ -131,17 +131,31 @@ impl GraphicsCaptureApiHandler for Handler {
             .filter(|&t| (t - i128::from(now)).abs() < freq)
             .map(|t| t as i64)
             .unwrap_or(now);
-        let buffer = frame.buffer()?;
-        let full = buffer.as_nopadding_buffer(&mut self.unpadded);
-        let mut bgra = self.recycle.try_recv().unwrap_or_default();
-        let (w, h) = match self.crop {
-            Some(r) => crop_bgra(full, width, height, r, &mut bgra),
-            None => {
-                bgra.clear();
-                bgra.extend_from_slice(full);
-                (width, height)
-            }
+        let (x, y, w, h) = self
+            .crop
+            .map_or((0, 0, width, height), |r| clamp_region(r, width, height));
+        if !self
+            .staging
+            .as_ref()
+            .is_some_and(|s| s.fits(frame.device(), w, h))
+        {
+            self.staging = Some(crate::dxgi::Readback::new(
+                frame.device(),
+                frame.device_context(),
+                frame.desc(),
+                w,
+                h,
+            )?);
+        }
+        let staging = self.staging.as_ref().unwrap();
+        staging.copy(frame.as_raw_texture(), x, y, (0, h));
+        let mut bgra = if self.spare.is_empty() {
+            self.recycle.try_recv().unwrap_or_default()
+        } else {
+            std::mem::take(&mut self.spare)
         };
+        bgra.resize(w as usize * h as usize * 4, 0);
+        staging.read((0, h), &mut bgra)?;
         // Bounded, drop-newest: never block this WGC callback thread and never let full
         // BGRA frames pile up in RAM. If the drain lags we drop the newest frame (and warn);
         // if the drain has died (e.g. a disk write failed) the channel disconnects, so stop
@@ -156,7 +170,8 @@ impl GraphicsCaptureApiHandler for Handler {
         };
         match self.tx.try_send(captured) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
+            Err(TrySendError::Full(frame)) => {
+                self.spare = frame.bgra;
                 let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(60) {
                     tracing::warn!("frame drain can't keep up, dropped {n} frame(s) so far");
@@ -170,6 +185,30 @@ impl GraphicsCaptureApiHandler for Handler {
     fn on_closed(&mut self) -> Result<(), Self::Error> {
         Ok(())
     }
+}
+
+fn supervise(
+    control: windows_capture::capture::CaptureControl<
+        Handler,
+        <Handler as GraphicsCaptureApiHandler>::Error,
+    >,
+    stop: &AtomicBool,
+    ready: &Sender<Backend>,
+) -> Result<(), CaptureError> {
+    let _ = ready.send(Backend::GraphicsCapture);
+    while !stop.load(Ordering::Relaxed) && !control.is_finished() {
+        std::thread::park_timeout(Duration::from_millis(200));
+    }
+    let result = if control.is_finished() {
+        control.wait()
+    } else {
+        control.stop()
+    };
+    result.map_err(|e| CaptureError::Start(e.to_string()))?;
+    if !stop.load(Ordering::Relaxed) {
+        return Err(CaptureError::Start("graphics capture closed".into()));
+    }
+    Ok(())
 }
 
 /// Resolve a window by HWND among the enumerable top-level windows.
@@ -192,6 +231,7 @@ pub(crate) fn run_window(
     crop: Option<CropRegion>,
     hwnd: isize,
     opts: CaptureOptions,
+    ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
     let window = pick_window(hwnd)?;
     let border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
@@ -207,10 +247,18 @@ pub(crate) fn run_window(
         update_interval(opts.max_fps),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        (out.tx, stop, crop, out.dropped, opts.max_fps, out.recycle),
+        (
+            out.tx,
+            stop.clone(),
+            crop,
+            out.dropped,
+            opts.max_fps,
+            out.recycle,
+        ),
     );
-    Handler::start(settings).map_err(|e| CaptureError::Start(e.to_string()))?;
-    Ok(())
+    let control =
+        Handler::start_free_threaded(settings).map_err(|e| CaptureError::Start(e.to_string()))?;
+    supervise(control, &stop, ready)
 }
 
 fn pick_monitor(name: Option<&str>) -> Result<Monitor, CaptureError> {
@@ -240,6 +288,7 @@ pub(crate) fn run_display(
     crop: Option<CropRegion>,
     monitor: Option<&str>,
     opts: CaptureOptions,
+    ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
     let monitor = pick_monitor(monitor)?;
     // Capture without the OS "being captured" highlight where the platform allows it
@@ -259,10 +308,18 @@ pub(crate) fn run_display(
         update_interval(opts.max_fps),
         DirtyRegionSettings::Default,
         ColorFormat::Bgra8,
-        (out.tx, stop, crop, out.dropped, opts.max_fps, out.recycle),
+        (
+            out.tx,
+            stop.clone(),
+            crop,
+            out.dropped,
+            opts.max_fps,
+            out.recycle,
+        ),
     );
-    Handler::start(settings).map_err(|e| CaptureError::Start(e.to_string()))?;
-    Ok(())
+    let control =
+        Handler::start_free_threaded(settings).map_err(|e| CaptureError::Start(e.to_string()))?;
+    supervise(control, &stop, ready)
 }
 
 /// Whether a recording of this display (by device name; primary if `None`) would use
@@ -284,15 +341,17 @@ fn run_monitor(
     ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
     let picked = pick_monitor(monitor)?;
+    let mut active = false;
     let started = || {
+        active = true;
         let _ = ready.send(Backend::DesktopDuplication);
     };
     match crate::dxgi::run(picked, &out, &stop, crop, opts, started) {
         Ok(()) => Ok(()),
+        Err(e) if active => Err(CaptureError::Start(e)),
         Err(e) => {
             tracing::info!("desktop duplication unavailable ({e}), using graphics capture");
-            let _ = ready.send(Backend::GraphicsCapture);
-            run_display(out, stop, crop, monitor, opts)
+            run_display(out, stop, crop, monitor, opts, ready)
         }
     }
 }
@@ -310,9 +369,6 @@ pub(crate) fn run(
         CaptureSource::Monitor { name } => {
             run_monitor(out, stop, crop, name.as_deref(), opts, ready)
         }
-        CaptureSource::Window { hwnd } => {
-            let _ = ready.send(Backend::GraphicsCapture);
-            run_window(out, stop, crop, *hwnd, opts)
-        }
+        CaptureSource::Window { hwnd } => run_window(out, stop, crop, *hwnd, opts, ready),
     }
 }

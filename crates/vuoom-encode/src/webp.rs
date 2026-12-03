@@ -76,7 +76,11 @@ impl OwnedAnimEncoder {
         Ok(())
     }
 
-    fn assemble(self, end_timestamp_ms: i32) -> Result<Vec<u8>, EncodeError> {
+    fn assemble_to_writer<W: Write>(
+        self,
+        end_timestamp_ms: i32,
+        w: &mut W,
+    ) -> Result<(), EncodeError> {
         // Flush the final frame duration by passing a null picture at the end timestamp.
         // SAFETY: `self.0` is live; passing null `frame` and null `config` terminates the stream.
         let ok = unsafe {
@@ -92,7 +96,14 @@ impl OwnedAnimEncoder {
         if ok == 0 {
             return Err(EncodeError::Webp(self.last_error()));
         }
-        Ok(data.as_slice().to_vec())
+        w.write_all(data.as_slice())?;
+        Ok(())
+    }
+
+    fn assemble(self, end_timestamp_ms: i32) -> Result<Vec<u8>, EncodeError> {
+        let mut out = Vec::new();
+        self.assemble_to_writer(end_timestamp_ms, &mut out)?;
+        Ok(out)
     }
 }
 
@@ -140,12 +151,13 @@ impl OwnedPicture {
             .map_err(|_| EncodeError::Webp("height overflows i32".into()))?;
         let stride = i32::try_from(img.width.saturating_mul(4))
             .map_err(|_| EncodeError::Webp("stride overflows i32".into()))?;
+        // Composited frames are opaque; ImportRGBX skips scanning/allocating an alpha plane.
         // SAFETY: `img.is_valid()` verified `pixels.len() == width * height * 4`.
         let imported = unsafe {
-            libwebp_sys::WebPPictureImportRGBA(&mut owned.0, img.pixels.as_ptr(), stride)
+            libwebp_sys::WebPPictureImportRGBX(&mut owned.0, img.pixels.as_ptr(), stride)
         };
         if imported == 0 {
-            return Err(EncodeError::Webp("WebPPictureImportRGBA failed".into()));
+            return Err(EncodeError::Webp("WebPPictureImportRGBX failed".into()));
         }
         Ok(owned)
     }
@@ -236,8 +248,9 @@ fn build_config(settings: &WebpSettings) -> Result<libwebp_sys::WebPConfig, Enco
     cfg.method = i32::from(method);
     cfg.image_hint = libwebp_sys::WebPImageHint::WEBP_HINT_GRAPH;
     cfg.thread_level = 1;
-    // Iterative sharp YUV adds a 4-8x cost on every frame; only enable on slow HQ presets.
-    cfg.use_sharp_yuv = i32::from(!settings.lossless && method >= 5 && settings.quality >= 90);
+    // Enable sharp YUV on high-quality lossy exports (quality >= 90) so colored 1px UI text
+    // and syntax highlighting stay razor-sharp without 4:2:0 chroma bleeding.
+    cfg.use_sharp_yuv = i32::from(!settings.lossless && settings.quality >= 90);
     // SAFETY: `cfg` is initialized.
     if unsafe { libwebp_sys::WebPValidateConfig(&cfg) } == 0 {
         return Err(EncodeError::Webp("invalid WebP encoder config".into()));
@@ -353,19 +366,53 @@ pub fn export_webp_stream_dedup<F>(
 where
     F: FnMut(usize) -> Result<StreamFrame, String>,
 {
-    let bytes = encode_webp_stream_to_vec(count, frame, settings, progress)?;
+    export_webp_stream_dedup_with_recycle(count, frame, settings, out, progress, &|_| {})
+}
+
+/// Same as [`export_webp_stream_dedup`], but hands consumed RGBA buffers back to `on_release`
+/// immediately and streams the assembled WebP directly to `out` without doubling peak RAM.
+///
+/// # Errors
+/// Returns [`EncodeError`] for zero frames, callback errors, mismatched/zero-size dimensions,
+/// or a write/encode failure.
+pub fn export_webp_stream_dedup_with_recycle<F>(
+    count: usize,
+    frame: F,
+    settings: &WebpSettings,
+    out: &Path,
+    progress: &dyn Fn(usize, usize),
+    on_release: &dyn Fn(Vec<u8>),
+) -> Result<(), EncodeError>
+where
+    F: FnMut(usize) -> Result<StreamFrame, String>,
+{
+    let (encoder, end_ts) = encode_webp_stream_inner(count, frame, settings, progress, on_release)?;
     let mut file = File::create(out)?;
-    file.write_all(&bytes)?;
+    encoder.assemble_to_writer(end_ts, &mut file)?;
     progress(count + 1, count + 1);
     Ok(())
 }
 
 fn encode_webp_stream_to_vec<F>(
     count: usize,
-    mut frame: F,
+    frame: F,
     settings: &WebpSettings,
     progress: &dyn Fn(usize, usize),
 ) -> Result<Vec<u8>, EncodeError>
+where
+    F: FnMut(usize) -> Result<StreamFrame, String>,
+{
+    let (encoder, end_ts) = encode_webp_stream_inner(count, frame, settings, progress, &|_| {})?;
+    encoder.assemble(end_ts)
+}
+
+fn encode_webp_stream_inner<F>(
+    count: usize,
+    mut frame: F,
+    settings: &WebpSettings,
+    progress: &dyn Fn(usize, usize),
+    on_release: &dyn Fn(Vec<u8>),
+) -> Result<(OwnedAnimEncoder, i32), EncodeError>
 where
     F: FnMut(usize) -> Result<StreamFrame, String>,
 {
@@ -374,8 +421,12 @@ where
     }
 
     let scale = |img: RgbaImage| match settings.width {
-        Some(cap) => downscale_rgba(&img, cap),
-        None => img,
+        Some(cap) if cap > 0 && cap < img.width => {
+            let scaled = downscale_rgba(&img, cap);
+            on_release(img.pixels);
+            scaled
+        }
+        _ => img,
     };
 
     let opts = build_options()?;
@@ -394,7 +445,7 @@ where
     let mut encoder = OwnedAnimEncoder::new(w, h, &opts)?;
     let mut prev_ts = frame_timestamp_ms(0, settings.fps, 0);
     let mut pic = OwnedPicture::from_rgba(&first)?;
-    drop(first);
+    on_release(first.pixels);
     encoder.add_frame(&mut pic, prev_ts, &cfg)?;
     drop(pic);
     progress(1, total_work);
@@ -408,11 +459,12 @@ where
             StreamFrame::Image(raw) => {
                 let img = scale(raw);
                 if img.width != w || img.height != h {
+                    on_release(img.pixels);
                     return Err(EncodeError::Webp("frame dimensions differ".into()));
                 }
                 let ts = frame_timestamp_ms(i, settings.fps, prev_ts);
                 let mut pic = OwnedPicture::from_rgba(&img)?;
-                drop(img);
+                on_release(img.pixels);
                 encoder.add_frame(&mut pic, ts, &cfg)?;
                 prev_ts = ts;
             }
@@ -425,7 +477,7 @@ where
         / u64::from(settings.fps.max(1));
     let min_end = prev_ts.saturating_add(1);
     let end_ts = i32::try_from(raw_end).unwrap_or(i32::MAX).max(min_end);
-    encoder.assemble(end_ts)
+    Ok((encoder, end_ts))
 }
 
 #[cfg(test)]

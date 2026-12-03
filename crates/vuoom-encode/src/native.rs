@@ -26,8 +26,9 @@ use crate::StreamFrame;
 use color_quant::NeuQuant;
 use rayon::prelude::*;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 /// Palette index reserved for "pixel unchanged from the previous frame".
 const TRANSPARENT_INDEX: u8 = 255;
@@ -127,6 +128,61 @@ pub fn frame_delay_cs(fps: u32) -> u16 {
     (((100 + fps / 2) / fps) as u16).max(2)
 }
 
+/// Cumulative centisecond timestamp at frame boundary `index` for `fps`, avoiding the
+/// 4%-11% playback speed drift of constant rounded delays on 15/24/30 fps presets.
+#[inline]
+fn frame_cs_at(index: usize, fps: u32) -> u64 {
+    let fps = u64::from(fps.max(1));
+    ((index as u64) * 100 + fps / 2) / fps
+}
+
+/// Error-diffused delay in centiseconds for frame `index` at `fps` (always >= 2 cs).
+#[inline]
+fn frame_delay_cs_at(index: usize, fps: u32) -> u32 {
+    let delta = frame_cs_at(index + 1, fps).saturating_sub(frame_cs_at(index, fps));
+    (delta as u32).max(2)
+}
+
+fn validate_gif_dims(w: u32, h: u32) -> Result<(u16, u16), EncodeError> {
+    if w == 0 || h == 0 {
+        return Err(EncodeError::Gif("zero-size frame".into()));
+    }
+    let w16 = u16::try_from(w)
+        .map_err(|_| EncodeError::Gif(format!("frame width {w} exceeds GIF 65535px limit")))?;
+    let h16 = u16::try_from(h)
+        .map_err(|_| EncodeError::Gif(format!("frame height {h} exceeds GIF 65535px limit")))?;
+    Ok((w16, h16))
+}
+
+/// Zero-allocation writer that only counts encoded bytes (used for in-memory GIF estimation).
+struct CountingWriter(u64);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// RAII checkout guard that keeps each worker thread's 64 KB RGB24->palette LUT warm across
+/// frames instead of allocating and throwing away a cold LUT on every frame.
+struct LutGuard<'a> {
+    pool: &'a Mutex<Vec<Vec<u32>>>,
+    lut: Vec<u32>,
+}
+
+impl Drop for LutGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.push(std::mem::take(&mut self.lut));
+        }
+    }
+}
+
 /// One global NeuQuant palette for the whole clip, queried in parallel across CPU cores
 /// via L1/L2-friendly 64 KB per-thread direct-mapped RGB24 lookup tables (composited frames
 /// are opaque, so alpha is ignored). Identical colors always map to identical indices, which
@@ -135,6 +191,8 @@ struct GlobalQuantizer {
     quant: NeuQuant,
     /// The palette's colors as RGB triples, by index.
     colors: Vec<u8>,
+    /// Reusable pool of warm 64 KB direct-mapped lookup tables shared across frames.
+    lut_pool: Mutex<Vec<Vec<u32>>>,
 }
 
 impl GlobalQuantizer {
@@ -154,13 +212,31 @@ impl GlobalQuantizer {
             }
             seen += n;
         }
-        Self::new(NeuQuant::new(speed.clamp(1, 30), PALETTE_COLORS, &samples))
+        Self::train_samples(&samples, speed)
+    }
+
+    fn train_samples(samples: &[u8], speed: i32) -> Self {
+        Self::new(NeuQuant::new(speed.clamp(1, 30), PALETTE_COLORS, samples))
     }
 
     fn new(quant: NeuQuant) -> Self {
         Self {
             colors: quant.color_map_rgb(),
             quant,
+            lut_pool: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn checkout_lut(&self) -> LutGuard<'_> {
+        let lut = self
+            .lut_pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_else(|| vec![u32::MAX; LUT_LEN]);
+        LutGuard {
+            pool: &self.lut_pool,
+            lut,
         }
     }
 
@@ -197,10 +273,10 @@ impl GlobalQuantizer {
             out.par_chunks_mut(w)
                 .zip(img.pixels.par_chunks_exact(w * 4))
                 .for_each_init(
-                    || vec![u32::MAX; LUT_LEN],
-                    |cache, (dst, src)| {
+                    || self.checkout_lut(),
+                    |guard, (dst, src)| {
                         for (o, px) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                            *o = self.index(cache, px[0], px[1], px[2]);
+                            *o = self.index(&mut guard.lut, px[0], px[1], px[2]);
                         }
                     },
                 );
@@ -211,15 +287,20 @@ impl GlobalQuantizer {
             .zip(img.pixels.par_chunks_exact(w * 4))
             .enumerate()
             .for_each_init(
-                || vec![u32::MAX; LUT_LEN],
-                |cache, (y, (dst, src))| {
+                || self.checkout_lut(),
+                |guard, (y, (dst, src))| {
                     for (x, (o, px)) in dst.iter_mut().zip(src.as_chunks::<4>().0).enumerate() {
-                        let nearest = self.index(cache, px[0], px[1], px[2]);
+                        let nearest = self.index(&mut guard.lut, px[0], px[1], px[2]);
                         *o = if self.holds(nearest, px) {
                             nearest
                         } else {
                             let by = dither_offset(x, y);
-                            self.index(cache, nudge(px[0], by), nudge(px[1], by), nudge(px[2], by))
+                            self.index(
+                                &mut guard.lut,
+                                nudge(px[0], by),
+                                nudge(px[1], by),
+                                nudge(px[2], by),
+                            )
                         };
                     }
                 },
@@ -309,6 +390,28 @@ pub fn export_gif_native(
     settings: &GifSettings,
     out: &Path,
 ) -> Result<(), EncodeError> {
+    let file = File::create(out)?;
+    export_gif_native_to_writer(frames, settings, BufWriter::new(file))
+}
+
+/// Measure the exact encoded GIF size of `frames` in memory without creating temp files on disk.
+///
+/// # Errors
+/// Returns [`EncodeError`] on invalid inputs or encoding failure.
+pub fn estimate_gif_native_bytes(
+    frames: &[RgbaImage],
+    settings: &GifSettings,
+) -> Result<u64, EncodeError> {
+    let mut counter = CountingWriter(0);
+    export_gif_native_to_writer(frames, settings, &mut counter)?;
+    Ok(counter.0)
+}
+
+fn export_gif_native_to_writer<W: Write>(
+    frames: &[RgbaImage],
+    settings: &GifSettings,
+    writer: W,
+) -> Result<(), EncodeError> {
     if frames.is_empty() {
         return Err(EncodeError::NoFrames);
     }
@@ -321,37 +424,32 @@ pub fn export_gif_native(
     if scaled.iter().any(|f| f.width != w || f.height != h) {
         return Err(EncodeError::Gif("frame dimensions differ".into()));
     }
-    if w == 0 || h == 0 {
-        // A zero-pixel frame yields an empty palette sample set, which would panic the
-        // quantizer (`NeuQuant::new` on an empty slice divides by zero).
-        return Err(EncodeError::Gif("zero-size frame".into()));
-    }
+    let (w16, h16) = validate_gif_dims(w, h)?;
     let (wu, hu) = (w as usize, h as usize);
 
     let quant = GlobalQuantizer::train(&scaled, quality_to_speed(settings.quality));
     let palette = quant.palette();
 
-    let file = File::create(out)?;
-    let mut encoder = gif::Encoder::new(BufWriter::new(file), w as u16, h as u16, &palette)
+    let mut encoder = gif::Encoder::new(writer, w16, h16, &palette)
         .map_err(|e| EncodeError::Gif(e.to_string()))?;
     encoder
         .set_repeat(gif::Repeat::Infinite)
         .map_err(|e| EncodeError::Gif(e.to_string()))?;
 
-    let delay = u32::from(frame_delay_cs(settings.fps));
     let mut prev = quant.index_frame(&scaled[0], settings.dither);
     // First frame is a full keyframe (it uses no transparent pixels: real colors only
     // ever map to indices 0..=254).
     let mut pending = PendingFrame {
         left: 0,
         top: 0,
-        width: w as u16,
-        height: h as u16,
+        width: w16,
+        height: h16,
         buffer: prev.clone(),
-        delay_cs: delay,
+        delay_cs: frame_delay_cs_at(0, settings.fps),
     };
 
-    for img in &scaled[1..] {
+    for (idx, img) in scaled[1..].iter().enumerate() {
+        let delay = frame_delay_cs_at(idx + 1, settings.fps);
         let cur = quant.index_frame(img, settings.dither);
         match diff_bbox(&prev, &cur, wu, hu) {
             // Identical frame: hold the pending frame on screen longer instead.
@@ -431,11 +529,42 @@ where
 /// dimensions, or write/encode failures.
 pub fn export_gif_stream_dedup<F, P>(
     count: usize,
+    sample_frame: F,
+    next_frame: P,
+    settings: &GifSettings,
+    out: &Path,
+    progress: &dyn Fn(usize, usize),
+) -> Result<(), EncodeError>
+where
+    F: FnMut(usize) -> Result<RgbaImage, String>,
+    P: FnMut(usize) -> Result<StreamFrame, String>,
+{
+    export_gif_stream_dedup_with_recycle(
+        count,
+        sample_frame,
+        next_frame,
+        settings,
+        out,
+        progress,
+        &|_| {},
+    )
+}
+
+/// Same as [`export_gif_stream_dedup`], but hands each consumed RGBA pixel buffer back to
+/// `on_release` immediately (e.g., `Compositor::recycle`) and streams Pass-1 palette samples
+/// into a bounded ~1 MB buffer instead of retaining all 24 full-resolution sample frames in RAM.
+///
+/// # Errors
+/// Returns [`EncodeError`] for zero frames, callback errors, mismatched/zero-size frame
+/// dimensions, or write/encode failures.
+pub fn export_gif_stream_dedup_with_recycle<F, P>(
+    count: usize,
     mut sample_frame: F,
     mut next_frame: P,
     settings: &GifSettings,
     out: &Path,
     progress: &dyn Fn(usize, usize),
+    on_release: &dyn Fn(Vec<u8>),
 ) -> Result<(), EncodeError>
 where
     F: FnMut(usize) -> Result<RgbaImage, String>,
@@ -445,17 +574,25 @@ where
         return Err(EncodeError::NoFrames);
     }
     let scale = |img: RgbaImage| match settings.width {
-        Some(cap) => downscale_rgba(&img, cap),
-        None => img,
+        Some(cap) if cap > 0 && cap < img.width => {
+            let scaled = downscale_rgba(&img, cap);
+            on_release(img.pixels);
+            scaled
+        }
+        _ => img,
     };
 
     let sample_count = count.min(PALETTE_SAMPLE_FRAMES);
     let total_work = sample_count + count;
     let mut work = 0usize;
 
-    // ---- Pass 1: train the global palette on a spread of sample frames ----
-    let mut samples: Vec<RgbaImage> = Vec::with_capacity(sample_count);
+    // ---- Pass 1: stream-sample into a ~1 MB buffer without retaining 24 full frames ----
+    let mut first: Option<RgbaImage> = None;
     let (mut w, mut h) = (0u32, 0u32);
+    let mut sample_rgba: Vec<u8> = Vec::with_capacity(PALETTE_SAMPLE_PIXELS * 4);
+    let mut step = 1usize;
+    let mut next_px = 0usize;
+    let mut seen_px = 0usize;
     for s in 0..sample_count {
         let i = if sample_count <= 1 {
             0
@@ -466,48 +603,68 @@ where
         if s == 0 {
             w = img.width;
             h = img.height;
+            let _ = validate_gif_dims(w, h)?;
+            let total_px = (w as usize)
+                .saturating_mul(h as usize)
+                .saturating_mul(sample_count);
+            step = (total_px / PALETTE_SAMPLE_PIXELS).max(1);
         } else if img.width != w || img.height != h {
+            on_release(img.pixels);
             return Err(EncodeError::Gif("frame dimensions differ".into()));
         }
-        samples.push(img);
+        let n = img.pixels.len() / 4;
+        while next_px < seen_px + n {
+            let o = (next_px - seen_px) * 4;
+            sample_rgba.extend_from_slice(&[
+                img.pixels[o],
+                img.pixels[o + 1],
+                img.pixels[o + 2],
+                255,
+            ]);
+            next_px += step;
+        }
+        seen_px += n;
+        if s == 0 {
+            first = Some(img);
+        } else {
+            on_release(img.pixels);
+        }
         work += 1;
         progress(work, total_work);
     }
-    if w == 0 || h == 0 {
-        return Err(EncodeError::Gif("zero-size frame".into()));
-    }
-    let quant = GlobalQuantizer::train(&samples, quality_to_speed(settings.quality));
+    let (w16, h16) = validate_gif_dims(w, h)?;
+    let quant = GlobalQuantizer::train_samples(&sample_rgba, quality_to_speed(settings.quality));
+    drop(sample_rgba);
     // Reuse sample 0 (which is always frame 0!) instead of compositing frame 0 twice.
-    let first = samples.swap_remove(0);
-    drop(samples);
+    let first = first.ok_or(EncodeError::NoFrames)?;
     let palette = quant.palette();
     let (wu, hu) = (w as usize, h as usize);
 
     // ---- Pass 2: encode, holding only the current + previous indexed frame ----
     let file = File::create(out)?;
-    let mut encoder = gif::Encoder::new(BufWriter::new(file), w as u16, h as u16, &palette)
+    let mut encoder = gif::Encoder::new(BufWriter::new(file), w16, h16, &palette)
         .map_err(|e| EncodeError::Gif(e.to_string()))?;
     encoder
         .set_repeat(gif::Repeat::Infinite)
         .map_err(|e| EncodeError::Gif(e.to_string()))?;
 
-    let delay = u32::from(frame_delay_cs(settings.fps));
     let mut prev = quant.index_frame(&first, settings.dither);
-    drop(first);
+    on_release(first.pixels);
     let mut pending = PendingFrame {
         left: 0,
         top: 0,
-        width: w as u16,
-        height: h as u16,
+        width: w16,
+        height: h16,
         buffer: prev.clone(),
-        delay_cs: delay,
+        delay_cs: frame_delay_cs_at(0, settings.fps),
     };
     work += 1;
     progress(work, total_work);
 
     let max_delay = u32::from(u16::MAX);
     let hold = |encoder: &mut gif::Encoder<BufWriter<File>>,
-                pending: &mut PendingFrame|
+                pending: &mut PendingFrame,
+                delay: u32|
      -> Result<(), EncodeError> {
         if pending.delay_cs + delay <= max_delay {
             pending.delay_cs += delay;
@@ -526,19 +683,22 @@ where
     };
 
     for i in 1..count {
+        let delay = frame_delay_cs_at(i, settings.fps);
         match next_frame(i).map_err(EncodeError::Gif)? {
             StreamFrame::Repeat => {
-                hold(&mut encoder, &mut pending)?;
+                hold(&mut encoder, &mut pending, delay)?;
             }
             StreamFrame::Image(raw) => {
                 let img = scale(raw);
                 if img.width != w || img.height != h {
+                    on_release(img.pixels);
                     return Err(EncodeError::Gif("frame dimensions differ".into()));
                 }
                 let cur = quant.index_frame(&img, settings.dither);
+                on_release(img.pixels);
                 match diff_bbox(&prev, &cur, wu, hu) {
                     None => {
-                        hold(&mut encoder, &mut pending)?;
+                        hold(&mut encoder, &mut pending, delay)?;
                     }
                     Some((x0, y0, x1, y1)) => {
                         write_pending(&mut encoder, &pending)?;
@@ -784,11 +944,11 @@ mod tests {
         let frames = vec![f.clone(), f.clone(), f];
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("dup.gif");
-        let settings = GifSettings::readme(); // 15 fps -> 7cs per frame
+        let settings = GifSettings::readme(); // 15 fps -> exact 20 cs across 3 frames (7 + 7 + 6)
         export_gif_native(&frames, &settings, &out).unwrap();
         let (_, decoded) = decode(&out);
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].delay, 3 * frame_delay_cs(settings.fps));
+        assert_eq!(decoded[0].delay, 20);
     }
 
     #[test]

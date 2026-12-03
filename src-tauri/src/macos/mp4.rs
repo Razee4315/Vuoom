@@ -13,7 +13,7 @@
 //! arrived; the export feeds the soundtrack [`super::AUDIO_LEAD_SECS`] ahead and calls
 //! [`Mp4Encoder::end_audio`] once it is all written, so neither track waits on the other.
 
-use super::{bitrate, rgba_to_nv12};
+use super::{bgra_to_nv12, bitrate, rgba_to_nv12};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -23,9 +23,9 @@ use objc2_av_foundation::{
     AVVideoAverageBitRateKey, AVVideoCodecKey, AVVideoCodecTypeH264, AVVideoColorPrimariesKey,
     AVVideoColorPrimaries_ITU_R_709_2, AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey,
     AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey, AVVideoMaxKeyFrameIntervalKey,
-    AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey, AVVideoTransferFunctionKey,
-    AVVideoTransferFunction_ITU_R_709_2, AVVideoWidthKey, AVVideoYCbCrMatrixKey,
-    AVVideoYCbCrMatrix_ITU_R_709_2,
+    AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelH264MainAutoLevel,
+    AVVideoProfileLevelKey, AVVideoTransferFunctionKey, AVVideoTransferFunction_ITU_R_709_2,
+    AVVideoWidthKey, AVVideoYCbCrMatrixKey, AVVideoYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_core_audio_types::AudioStreamBasicDescription;
 use objc2_core_foundation::CFRetained;
@@ -111,11 +111,14 @@ pub struct Mp4Encoder {
     audio_ended: std::cell::Cell<bool>,
     /// Tight NV12 planes, reused frame to frame.
     planes: RefCell<(Vec<u8>, Vec<u8>)>,
+    /// Last submitted CVPixelBuffer, retained for zero-copy [`Self::write_repeat`].
+    last_pixel_buffer: RefCell<Option<CFRetained<CVPixelBuffer>>>,
 }
 
 impl Mp4Encoder {
     /// Create the writer for `path`: H.264 out, NV12 in, and with `audio` an AAC track (the
-    /// file is video-only if that can't be set up, see [`Self::has_audio`]).
+    /// file is video-only if that can't be set up, see [`Self::has_audio`]). Falls back from
+    /// High profile to Main profile for older Intel Mac hardware encoders.
     pub fn new(
         path: &Path,
         w: u32,
@@ -123,6 +126,35 @@ impl Mp4Encoder {
         fps: u32,
         quality: u8,
         audio: bool,
+    ) -> Result<Self, String> {
+        Self::with_profile(path, w, h, fps, quality, audio, true)
+            .or_else(|_| Self::with_profile(path, w, h, fps, quality, audio, false))
+    }
+
+    /// Software fallback entry point (mirrors Windows API; VideoToolbox handles fallback).
+    pub fn new_software(
+        path: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        quality: u8,
+        audio: bool,
+    ) -> Result<Self, String> {
+        Self::with_profile(path, w, h, fps, quality, audio, false)
+    }
+
+    pub fn is_hardware(&self) -> bool {
+        false
+    }
+
+    fn with_profile(
+        path: &Path,
+        w: u32,
+        h: u32,
+        fps: u32,
+        quality: u8,
+        audio: bool,
+        high_profile: bool,
     ) -> Result<Self, String> {
         if w < 2 || h < 2 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             return Err(format!("MP4 needs even dimensions, got {w}x{h}"));
@@ -138,15 +170,17 @@ impl Mp4Encoder {
                     .map_err(|e| e.localizedDescription().to_string())?;
             writer.setShouldOptimizeForNetworkUse(true);
 
+            let profile = if high_profile {
+                AVVideoProfileLevelH264HighAutoLevel
+            } else {
+                AVVideoProfileLevelH264MainAutoLevel
+            };
             let compression = dict(vec![
                 (
                     key(AVVideoAverageBitRateKey),
                     int(i64::from(bitrate(w, h, fps, quality))),
                 ),
-                (
-                    key(AVVideoProfileLevelKey),
-                    obj(key(AVVideoProfileLevelH264HighAutoLevel)),
-                ),
+                (key(AVVideoProfileLevelKey), obj(key(profile))),
                 (key(AVVideoMaxKeyFrameIntervalKey), int(i64::from(fps * 2))),
                 (key(AVVideoExpectedSourceFrameRateKey), int(i64::from(fps))),
                 // No B-frames: VideoToolbox then holds a few frames instead of dozens, and
@@ -213,7 +247,7 @@ impl Mp4Encoder {
             }
             writer.startSessionAtSourceTime(CMTime::new(0, 1));
             tracing::info!(
-                "MP4 encoder ready: {w}x{h} at {fps} fps, audio: {}",
+                "MP4 encoder ready: {w}x{h} at {fps} fps, high_profile={high_profile}, audio={}",
                 audio.is_some()
             );
             let luma = (w * h) as usize;
@@ -227,6 +261,7 @@ impl Mp4Encoder {
                 fps,
                 audio_ended: std::cell::Cell::new(false),
                 planes: RefCell::new((vec![0; luma], vec![0; luma / 2])),
+                last_pixel_buffer: RefCell::new(None),
             })
         }
     }
@@ -321,6 +356,7 @@ impl Mp4Encoder {
                     writer_error(&self.writer)
                 ));
             }
+            *self.last_pixel_buffer.borrow_mut() = Some(buffer);
         }
         Ok(())
     }
@@ -337,8 +373,37 @@ impl Mp4Encoder {
         self.append_planes(y, uv, index)
     }
 
-    /// Re-emit the previously converted NV12 frame at `index`.
+    /// Encode one BGRA frame directly to NV12 (zero intermediate RGBA swizzle).
+    pub fn write_bgra(&self, bgra: &[u8], index: u32) -> Result<(), String> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        if bgra.len() != w * h * 4 {
+            return Err("frame is not the encoder's size".into());
+        }
+        let mut planes = self.planes.borrow_mut();
+        let (y, uv) = &mut *planes;
+        bgra_to_nv12(bgra, w, y, uv);
+        self.append_planes(y, uv, index)
+    }
+
+    /// Re-emit the previously retained `CVPixelBuffer` at `index` (zero plane copy).
     pub fn write_repeat(&self, index: u32) -> Result<(), String> {
+        if let Some(buffer) = self.last_pixel_buffer.borrow().as_ref() {
+            self.wait_ready(&self.video)?;
+            // SAFETY: re-appending an immutable, already-unlocked retained CVPixelBuffer.
+            unsafe {
+                let at = CMTime::new(i64::from(index), self.fps as i32);
+                if !self
+                    .adaptor
+                    .appendPixelBuffer_withPresentationTime(buffer, at)
+                {
+                    return Err(format!(
+                        "encode frame {index}: {}",
+                        writer_error(&self.writer)
+                    ));
+                }
+            }
+            return Ok(());
+        }
         let planes = self.planes.borrow();
         self.append_planes(&planes.0, &planes.1, index)
     }
@@ -353,11 +418,21 @@ impl Mp4Encoder {
             return Ok(());
         }
         let frames = samples.len() / 2;
-        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        #[cfg(target_endian = "little")]
+        let bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                samples.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(samples),
+            )
+        };
+        #[cfg(not(target_endian = "little"))]
+        let bytes_owned: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        #[cfg(not(target_endian = "little"))]
+        let bytes: &[u8] = &bytes_owned;
         self.wait_ready(input)?;
         // SAFETY: the block buffer owns a copy of `bytes`; the sample buffer retains it.
         unsafe {
-            let block = block_buffer(&bytes)?;
+            let block = block_buffer(bytes)?;
             let mut out: *mut CMSampleBuffer = std::ptr::null_mut();
             let at = CMTime::new(start as i64, AUDIO_RATE as i32);
             let format: &CMFormatDescription = format;
@@ -395,7 +470,14 @@ impl Mp4Encoder {
         }
     }
 
-    /// Flush the encoder and finalize the MP4 container.
+    /// Abort an in-progress export cleanly and stop CoreMedia/VideoToolbox background work.
+    pub fn cancel(self) {
+        // SAFETY: cancelling a live AVAssetWriter stops background faststart/encode cleanly.
+        unsafe { self.writer.cancelWriting() };
+    }
+
+    /// Flush the encoder and finalize the MP4 container. Allows up to 10 minutes for large
+    /// multi-GB 4K `shouldOptimizeForNetworkUse` rewrites while checking writer failure every 250 ms.
     pub fn finish(self) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         self.end_audio();
@@ -406,7 +488,23 @@ impl Mp4Encoder {
                 let _ = tx.send(());
             });
             self.writer.finishWritingWithCompletionHandler(&done);
-            let _ = rx.recv_timeout(Duration::from_secs(60));
+            let started = Instant::now();
+            let max_wait = Duration::from_secs(600);
+            loop {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let st = self.writer.status();
+                        if st == AVAssetWriterStatus::Completed || st == AVAssetWriterStatus::Failed
+                        {
+                            break;
+                        }
+                        if started.elapsed() >= max_wait {
+                            break;
+                        }
+                    }
+                }
+            }
             if self.writer.status() == AVAssetWriterStatus::Completed {
                 Ok(())
             } else {

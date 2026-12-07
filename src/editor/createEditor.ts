@@ -33,10 +33,9 @@ import { IDLE, PENDING, ownsScreen, type RecordFlow, type RecordTarget, type Win
 import { ensureScreenAccess } from "../permissions";
 import { toast } from "../ui";
 import { createSyncSlot, createPointerFrame } from "../sync";
-import { clamp01, distToSeg, v2 } from "../geometry";
+import { clamp01, distToSeg, rangeOpacity, timelineMap, v2, zoomFrame } from "../geometry";
 import { baseName, fmt, fmtBytes, friendlyError, hexRgb } from "../format";
 import { CROP_KEY, TOOL_KEYS } from "../shortcuts";
-import { zoomFrame } from "../geometry";
 import { layout, prefs, resetSections } from "../prefs";
 import type {
   AnnotationSet,
@@ -576,6 +575,7 @@ export function createEditor() {
   let tlDownX = -1;
   let tlDownY = -1;
   let tlDownInZoomLane = false;
+  let tlMoved = false;
   const onTlHoverMove = (e: PointerEvent) => {
     if (tlDrag || zoomDrag() || speedDrag() || cutDrag() || !hasClip()) {
       setHoverT(null);
@@ -587,12 +587,16 @@ export function createEditor() {
     setGhostT(e.target instanceof Element && e.target.closest(".tl-zoomlane") ? t : null);
   };
   const onTlHoverLeave = () => {
+    frameTl.cancel();
     setHoverT(null);
     setGhostT(null);
   };
   const onTlPointerMove = (e: PointerEvent) => {
     onTlHoverMove(e);
-    if (tlDrag) tlSeekFromEvent(e);
+    if (tlDrag) {
+      tlMoved = true;
+      tlSeekFromEvent(e);
+    }
   };
   // One frame-runner per gesture owner: events within a frame coalesce to the latest.
   const frameTl = createPointerFrame();
@@ -603,6 +607,7 @@ export function createEditor() {
   const frameAnn = createPointerFrame();
   const frameTrim = createPointerFrame();
   const frameCanvas = createPointerFrame();
+  const frameFocus = createPointerFrame();
 
   const preview = createPreviewClient();
   let canvasEl: HTMLCanvasElement | undefined;
@@ -725,6 +730,9 @@ export function createEditor() {
     window.addEventListener("keydown", onKey);
     unwatchFocus = watchWindowFocus();
     preview.onAspectChange((a) => setFrameAspect(a));
+    preview.onReconnect?.(() => {
+      if (hasClip() && !document.hidden) void pushSeek(playhead(), !playing());
+    });
     await connectEngine();
     loadRecents();
     void checkForUpdate();
@@ -951,7 +959,9 @@ export function createEditor() {
     window.removeEventListener("keydown", onGlobalKey, true);
     window.removeEventListener("wheel", onWheelGuard);
     window.removeEventListener("keydown", onKey);
+    tlEl?.removeEventListener("wheel", onTlWheel);
     unwatchFocus?.();
+    preview.detach?.();
     preview.disconnect();
   });
 
@@ -1059,6 +1069,13 @@ export function createEditor() {
       window.clearTimeout(settleSeekTimer);
       settleSeekTimer = 0;
       interactiveScrub = false;
+    }
+    if (playing()) {
+      const map = playbackMap();
+      const out = map.sourceToOut(t);
+      anchor(out, now / 1000, audio.clock());
+      t = map.outToSource(out);
+      syncVoices(t, true);
     }
     setPlayhead(t);
     void pushSeek(t, !rapid && !playing());
@@ -1171,88 +1188,7 @@ export function createEditor() {
   const tStart = () => trim()?.start ?? 0;
   const tEnd = () => trim()?.end ?? duration();
 
-  // Precomputed segment map over [tStart, tEnd] mirroring Rust's `vuoom_project::TimelineMap`:
-  // cuts always win (factor = Infinity, 0 output duration); earliest speed region wins overlaps.
-  interface PlaybackSeg {
-    s: number;
-    e: number;
-    factor: number;
-    outStart: number;
-    outEnd: number;
-  }
-  const playbackMap = createMemo(() => {
-    const t0 = tStart();
-    const t1 = Math.max(t0, tEnd());
-    const speeds = speed()
-      .filter((r) => r.end > r.start && r.factor > 0)
-      .map((r) => ({ start: Math.max(t0, Math.min(t1, r.start)), end: Math.max(t0, Math.min(t1, r.end)), factor: r.factor }))
-      .filter((r) => r.end > r.start)
-      .sort((a, b) => a.start - b.start);
-    const rawCuts = cuts()
-      .filter((c) => c.end > c.start)
-      .map((c) => ({ start: Math.max(t0, Math.min(t1, c.start)), end: Math.max(t0, Math.min(t1, c.end)) }))
-      .filter((c) => c.end > c.start)
-      .sort((a, b) => a.start - b.start);
-    const mergedCuts: { start: number; end: number }[] = [];
-    for (const c of rawCuts) {
-      const last = mergedCuts[mergedCuts.length - 1];
-      if (last && c.start <= last.end) last.end = Math.max(last.end, c.end);
-      else mergedCuts.push({ ...c });
-    }
-    const bounds = [t0, t1];
-    for (const r of speeds) bounds.push(r.start, r.end);
-    for (const c of mergedCuts) bounds.push(c.start, c.end);
-    bounds.sort((a, b) => a - b);
-    const uniq: number[] = [];
-    for (const b of bounds) {
-      if (uniq.length === 0 || Math.abs(b - uniq[uniq.length - 1]) > 1e-12) uniq.push(b);
-    }
-    const rawSegs: { s: number; e: number; factor: number }[] = [];
-    for (let i = 0; i + 1 < uniq.length; i++) {
-      const a = uniq[i];
-      const b = uniq[i + 1];
-      if (b - a <= 1e-12) continue;
-      const mid = 0.5 * (a + b);
-      const isCut = mergedCuts.some((c) => mid >= c.start && mid < c.end);
-      const factor = isCut ? Number.POSITIVE_INFINITY : (speeds.find((r) => mid >= r.start && mid < r.end)?.factor ?? 1);
-      const last = rawSegs[rawSegs.length - 1];
-      if (last && last.factor === factor) last.e = b;
-      else rawSegs.push({ s: a, e: b, factor });
-    }
-    let acc = 0;
-    const segs: PlaybackSeg[] = rawSegs.map((r) => {
-      const outLen = Number.isFinite(r.factor) ? (r.e - r.s) / r.factor : 0;
-      const seg = { s: r.s, e: r.e, factor: r.factor, outStart: acc, outEnd: acc + outLen };
-      acc += outLen;
-      return seg;
-    });
-    const sourceToOutput = (tSrc: number): number => {
-      const clamped = Math.max(t0, Math.min(t1, tSrc));
-      for (const seg of segs) {
-        if (clamped < seg.e) {
-          return Number.isFinite(seg.factor) ? seg.outStart + Math.max(0, clamped - seg.s) / seg.factor : seg.outStart;
-        }
-      }
-      return acc;
-    };
-    const outputToSource = (tOut: number): number => {
-      const clamped = Math.max(0, tOut);
-      for (const seg of segs) {
-        if (seg.outEnd - seg.outStart > 1e-12 && clamped <= seg.outEnd) {
-          return Math.min(seg.e, seg.s + (clamped - seg.outStart) * seg.factor);
-        }
-      }
-      return t1;
-    };
-    const factorOf = (tSrc: number): number => {
-      const clamped = Math.max(t0, Math.min(t1, tSrc));
-      for (const seg of segs) {
-        if (clamped < seg.e) return seg.factor;
-      }
-      return 1;
-    };
-    return { t0, t1, totalOut: acc, sourceToOutput, outputToSource, factorOf };
-  });
+  const playbackMap = createMemo(() => timelineMap(duration(), trim(), speed(), cuts()));
 
   // Recorded audio follows the playhead (see editor/audio.ts); any stop silences it.
   const audio = createAudio({ onEdit: () => setDirty(true) });
@@ -1269,14 +1205,40 @@ export function createEditor() {
   });
 
   let raf = 0;
-  let lastTs = 0;
+  let anchorOut = 0;
+  let anchorClock = 0;
+  let anchorWall = 0;
+  let usingAudioClock = false;
+  let anchorRate = 1;
+  let anchorMap = playbackMap();
+  let lastSpan: ReturnType<typeof anchorMap.sourceSpan> | undefined;
+  const anchor = (out: number, wall: number, audioTime: number | null) => {
+    anchorMap = playbackMap();
+    anchorOut = out;
+    anchorWall = wall;
+    anchorClock = audioTime ?? wall;
+    usingAudioClock = audioTime !== null;
+    anchorRate = prefs.previewRate();
+  };
+  const syncVoices = (t: number, restart: boolean) => {
+    const span = anchorMap.sourceSpan(t);
+    audio.sync(
+      playing(),
+      t,
+      span ? span.factor : Number.POSITIVE_INFINITY,
+      anchorRate,
+      span?.end ?? anchorMap.end,
+      restart || span !== lastSpan,
+    );
+    lastSpan = span;
+  };
   const stopPlayback = () => {
     if (playing()) setPlaying(false);
     if (raf) {
       cancelAnimationFrame(raf);
       raf = 0;
     }
-    lastTs = 0;
+    lastSpan = undefined;
     audio.stop();
   };
   const onPlaybackVisibility = () => {
@@ -1291,55 +1253,55 @@ export function createEditor() {
     if (recordStep() !== "idle") stopPlayback();
   });
 
-  const tick = (ts: number) => {
+  const tick = () => {
+    raf = 0;
     if (!playing() || document.hidden) {
-      if (document.hidden && playing()) stopPlayback();
+      stopPlayback();
       return;
     }
-    if (lastTs) {
-      const dt = Math.min(0.1, Math.max(0, (ts - lastTs) / 1000));
-      const map = playbackMap();
-      let t: number;
-      if (map.totalOut <= 1e-9) {
-        t = map.t1;
+    const map = playbackMap();
+    const wall = performance.now() / 1000;
+    const audioTime = audio.clock();
+    const clockChanged = usingAudioClock !== (audioTime !== null);
+    const editsChanged = map !== anchorMap;
+    const elapsed = clockChanged ? wall - anchorWall : (audioTime ?? wall) - anchorClock;
+    let out = editsChanged ? map.sourceToOut(playhead()) : anchorOut + Math.max(0, elapsed) * anchorRate;
+    const looped = out >= map.outDur;
+    if (looped) {
+      if (!looping() || map.outDur <= 0) {
         stopPlayback();
-      } else {
-        const nextOut = map.sourceToOutput(playhead()) + dt * prefs.previewRate();
-        if (nextOut >= map.totalOut) {
-          if (looping()) {
-            t = map.outputToSource(nextOut % map.totalOut);
-          } else {
-            t = map.t1;
-            stopPlayback();
-          }
-        } else {
-          t = map.outputToSource(nextOut);
-        }
+        setPlayhead(map.end);
+        void pushSeek(map.end, true);
+        return;
       }
-      setPlayhead(t);
-      void pushSeek(t);
-      audio.sync(playing(), t, map.factorOf(t), prefs.previewRate());
+      out %= map.outDur;
     }
-    lastTs = ts;
-    if (playing()) raf = requestAnimationFrame(tick);
+    const rebase = clockChanged || editsChanged || looped || prefs.previewRate() !== anchorRate;
+    if (rebase) anchor(out, wall, audioTime);
+    const t = map.outToSource(out);
+    setPlayhead(t);
+    syncVoices(t, rebase);
+    void pushSeek(t);
+    raf = requestAnimationFrame(tick);
   };
   const togglePlay = () => {
     if (!hasClip() || document.hidden) return;
     if (playing()) {
       stopPlayback();
-    } else {
-      const map = playbackMap();
-      if (map.totalOut <= 1e-9) return;
-      if (playhead() >= tEnd() - 1e-3 || playhead() < tStart()) {
-        scrub(map.outputToSource(0));
-      } else if (!Number.isFinite(map.factorOf(playhead()))) {
-        scrub(map.outputToSource(map.sourceToOutput(playhead())));
-      }
-      audio.prime();
-      setPlaying(true);
-      lastTs = 0;
-      raf = requestAnimationFrame(tick);
+      return;
     }
+    const map = playbackMap();
+    if (map.outDur <= 0) return;
+    const pos = map.sourceToOut(playhead());
+    const out = pos >= map.outDur - 1e-4 ? 0 : pos;
+    const t = map.outToSource(out);
+    audio.prime();
+    anchor(out, performance.now() / 1000, audio.clock());
+    if (Math.abs(t - playhead()) > 1e-6) void pushSeek(t);
+    setPlayhead(t);
+    setPlaying(true);
+    syncVoices(t, true);
+    raf = requestAnimationFrame(tick);
   };
   const restart = () => {
     stopPlayback();
@@ -1556,6 +1518,13 @@ export function createEditor() {
   // Selected but outside its window → drawn ghosted, so it's obvious the element is NOT
   // visible at this moment (it's only on screen to stay editable).
   const isGhost = (r: TimeRange, sel: boolean) => sel && !playing() && !inWindow(r);
+  // Real fade-in / fade-out envelope (matching vuoom_project::timing::TimeRange::opacity_at),
+  // with a 0.35 floor while paused & selected so editing handles/elements never vanish when
+  // scrubbing to the exact start/end or outside the window.
+  const annOpacity = (r: TimeRange, sel: boolean): number => {
+    const o = rangeOpacity(r, playhead());
+    return sel && !playing() ? Math.max(0.35, o) : o;
+  };
 
   // ── live edit queue (optimistic + keyed coalescing) ───────────────────────────
   // pushEdit(key, patch, command):
@@ -1621,15 +1590,50 @@ export function createEditor() {
     const t = anns().texts.find((x) => x.id === id)!;
     return [t.pos[0], t.pos[1]];
   };
+  // Per-ID drag selector so pointermove updates only invalidate the actively dragged
+  // annotation(s); every unrelated annotation on Stage stays completely untouched.
+  const draggedKeys = createMemo<string | Set<string> | null>(
+    () => {
+      const d = drag();
+      if (!d) return null;
+      if (d.mode === "move") {
+        if (!d.group?.length) return selKey(d.kind, d.id);
+        const keys = new Set<string>([selKey(d.kind, d.id)]);
+        for (const m of d.group) keys.add(selKey(m.kind, m.id));
+        return keys;
+      }
+      if (d.mode === "resize") return selKey(d.kind, d.id);
+      if (d.mode === "scale-text") return `font:${d.id}`;
+      return null;
+    },
+    null,
+    {
+      equals: (prev, next) => {
+        if (prev === next) return true;
+        if (!prev || !next || typeof prev === "string" || typeof next === "string") return false;
+        if (prev.size !== next.size) return false;
+        for (const k of prev) if (!next.has(k)) return false;
+        return true;
+      },
+    },
+  );
+  const isDraggingKey = createSelector<string | Set<string> | null, string>(
+    draggedKeys,
+    (key, source) => (source === null ? false : typeof source === "string" ? source === key : source.has(key)),
+  );
   // The geometry the overlay should draw for an item (drag override if it is being dragged).
-  const liveGeom = (kind: Kind, id: number): number[] => {
-    const d = drag();
-    if (d && (d.mode === "move" || d.mode === "resize") && d.kind === kind && d.id === id) return d.geom;
-    if (d && d.mode === "move" && d.group) {
-      const m = d.group.find((x) => x.kind === kind && x.id === id);
-      if (m) return m.geom;
+  // When callers pass the row's own `fallback`, untouched annotations never subscribe to
+  // `anns()` or `drag()` on edits/drags of unrelated items.
+  const liveGeom = (kind: Kind, id: number, fallback?: number[]): number[] => {
+    if (isDraggingKey(selKey(kind, id))) {
+      const d = drag();
+      if (d && (d.mode === "move" || d.mode === "resize") && d.kind === kind && d.id === id) return d.geom;
+      if (d && d.mode === "move" && d.group) {
+        const m = d.group.find((x) => x.kind === kind && x.id === id);
+        if (m) return m.geom;
+      }
     }
-    return geomOf(kind, id);
+    return fallback ?? geomOf(kind, id);
   };
   const applyGeom = async (kind: Kind, id: number, g: number[]) => {
     if (kind === "box") await invoke("update_box", { id, x: g[0], y: g[1], w: g[2], h: g[3] });
@@ -1649,8 +1653,11 @@ export function createEditor() {
     t.text.split("\n").length * LINE_HEIGHT * font;
   // The live font size for a text label (the scale-text drag override, else the stored size).
   const liveFont = (id: number, fallback: number) => {
-    const d = drag();
-    return d && d.mode === "scale-text" && d.id === id ? d.cur : fallback;
+    if (isDraggingKey(`font:${id}`)) {
+      const d = drag();
+      if (d && d.mode === "scale-text" && d.id === id) return d.cur;
+    }
+    return fallback;
   };
   // ── hit testing (normalized) ─────────────────────────────────────────────────────
   const TOL = () => 11 / Math.max(stage().w, stage().h); // ~11px grab radius in normalized space
@@ -1781,8 +1788,15 @@ export function createEditor() {
     lastPress = { t: e.timeStamp, x: e.clientX, y: e.clientY, n };
     return Math.max(n, e.detail);
   };
+  let canvasMoved = false;
+  let canvasDownX = 0;
+  let canvasDownY = 0;
   const onPointerDown = async (e: PointerEvent) => {
     if (!hasClip()) return;
+    frameCanvas.cancel();
+    canvasMoved = false;
+    canvasDownX = e.clientX;
+    canvasDownY = e.clientY;
     const presses = pressCount(e);
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     captureStageRect();
@@ -2027,6 +2041,7 @@ export function createEditor() {
   const onPointerMove = (e: PointerEvent) => {
     const d = drag();
     if (!d) return;
+    canvasMoved = true;
     if (d.mode === "create-stroke") {
       setDrag({ ...d });
       return;
@@ -2097,12 +2112,45 @@ export function createEditor() {
     }
   };
 
+  const onCanvasCancel = () => {
+    frameCanvas.cancel();
+    canvasMoved = false;
+    clearStageRect();
+    setDrag(null);
+    setSnapX(null);
+    setSnapY(null);
+  };
+
   const onPointerUp = async (e: PointerEvent) => {
-    const d = drag();
+    let d = drag();
     if (!d) {
+      frameCanvas.cancel();
+      canvasMoved = false;
       clearStageRect();
       return;
     }
+    if (d.mode === "move" || d.mode === "resize" || d.mode === "scale-text") {
+      // Flush exact release coordinates when the pointer moved (skip stationary clicks so
+      // clicking an annotation near a guide never triggers snapMoveGeom).
+      const moved =
+        frameCanvas.pending() ||
+        canvasMoved ||
+        Math.hypot(e.clientX - canvasDownX, e.clientY - canvasDownY) > 0;
+      if (moved) {
+        frameCanvas.flush(e, onPointerMove);
+        d = drag();
+      } else {
+        frameCanvas.cancel();
+      }
+      if (!d) {
+        canvasMoved = false;
+        clearStageRect();
+        return;
+      }
+    } else {
+      frameCanvas.cancel();
+    }
+    canvasMoved = false;
     setSnapX(null);
     setSnapY(null);
     const raw = norm(e);
@@ -3187,6 +3235,10 @@ export function createEditor() {
       stopPlayback();
       setHasClip(false);
       setClipId((n) => n + 1);
+      setThumbClip(0);
+      setThumbs([]);
+      thumbsLoadedFor = 0;
+      thumbGen++;
       setOutSize(null);
       setSourceFps(null);
       setProjectDir(null);
@@ -3198,26 +3250,38 @@ export function createEditor() {
   };
 
   // ── timeline filmstrip ────────────────────────────────────────────────────────────
-  // Thumbnails of the raw recording, fetched once per loaded clip (they never change with
-  // edits). A newer clip load supersedes an in-flight fetch.
+  // Thumbnails of the raw recording, fetched on demand once per loaded clip ONLY when the
+  // timeline is open and the filmstrip is visible. A newer clip load supersedes in-flight work.
   const FILM_COUNT = 32;
   const [thumbs, setThumbs] = createSignal<string[]>([]);
+  const [thumbClip, setThumbClip] = createSignal(0);
   let thumbGen = 0;
-  const loadThumbs = async () => {
+  let thumbsLoadedFor = 0;
+  const loadThumbs = async (forClipId: number) => {
     const gen = ++thumbGen;
-    setThumbs([]);
     try {
       const list = await invoke<string[]>("thumbnails", { count: FILM_COUNT, width: 160 });
-      if (gen === thumbGen) setThumbs(list);
+      if (gen === thumbGen && thumbClip() === forClipId) setThumbs(list);
     } catch {
       /* older engine or no clip: the filmstrip simply stays empty */
     }
   };
+  createEffect(() => {
+    const id = thumbClip();
+    const visible = hasClip() && id > 0 && layout.timelineOpen() && layout.filmstrip();
+    if (!visible || thumbsLoadedFor === id) return;
+    thumbsLoadedFor = id;
+    void loadThumbs(id);
+  });
 
   const loadFinishedClip = async (summary: RecordingSummary) => {
     stopPlayback();
     // A new clip's tracks load fresh (refreshClip below adopts and decodes them).
     audio.unload();
+    setThumbClip(0);
+    setThumbs([]);
+    thumbsLoadedFor = 0;
+    thumbGen++;
     // A take, a recovered session and an opened project all start without a save folder;
     // opening a project sets its own right after.
     setProjectDir(null);
@@ -3246,7 +3310,7 @@ export function createEditor() {
     setDirty(false);
     setUndoDepth(0);
     setRedoDepth(0);
-    void loadThumbs();
+    setThumbClip(clipId());
     persistedVersion = editVersion; // nothing new for autosave to write
   };
 
@@ -3373,6 +3437,7 @@ export function createEditor() {
   const [focusDrag, setFocusDrag] = createSignal<Vec2 | null>(null);
   const onFocusDown = (e: PointerEvent) => {
     e.stopPropagation();
+    frameFocus.cancel();
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     captureStageRect();
     setFocusDrag(norm(e));
@@ -3380,12 +3445,23 @@ export function createEditor() {
   const onFocusMove = (e: PointerEvent) => {
     if (focusDrag()) setFocusDrag(norm(e));
   };
-  const onFocusUp = async () => {
+  const onFocusUp = async (e?: PointerEvent) => {
+    if (focusDrag()) {
+      if (e) frameFocus.flush(e, onFocusMove);
+      else frameFocus.flush();
+    } else {
+      frameFocus.cancel();
+    }
     clearStageRect();
     const f = focusDrag();
     if (!f) return;
     setFocusDrag(null);
     await applyZoomFocus(f);
+  };
+  const onFocusCancel = () => {
+    frameFocus.cancel();
+    clearStageRect();
+    setFocusDrag(null);
   };
 
   // ── speed-up dead time ─────────────────────────────────────────────────────────
@@ -4045,10 +4121,15 @@ export function createEditor() {
 
   // Trim handle dragging (local preview while dragging, committed on release).
   let trimDrag: "start" | "end" | null = null;
+  let trimOrig: Trim | null = null;
+  let trimDownX = 0;
   const onTrimDown = (which: "start" | "end") => (e: PointerEvent) => {
     e.stopPropagation();
+    frameTrim.cancel();
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     trimDrag = which;
+    trimOrig = trim();
+    trimDownX = e.clientX;
     beginSnapGesture(which === "start" ? "tS" : "tE");
     refreshTlRect();
   };
@@ -4071,9 +4152,19 @@ export function createEditor() {
     next.end = Math.min(duration(), next.end);
     setTrimState(next);
   };
-  const onTrimUp = async () => {
-    if (!trimDrag) return;
+  const onTrimUp = async (e?: PointerEvent) => {
+    if (!trimDrag) {
+      frameTrim.cancel();
+      return;
+    }
+    if (e) {
+      if (frameTrim.pending() || e.clientX !== trimDownX) frameTrim.flush(e, onTrimMove);
+      else frameTrim.cancel();
+    } else {
+      frameTrim.flush();
+    }
     trimDrag = null;
+    trimOrig = null;
     setSnapLine(null);
     endSnapGesture();
     const span = trim();
@@ -4086,6 +4177,15 @@ export function createEditor() {
       await refreshClip(); // the handle already moved locally; restore engine truth
       toast(t("Trim failed: {why}", { why: friendlyError(e) }), "error");
     }
+  };
+  const onTrimCancel = () => {
+    frameTrim.cancel();
+    if (!trimDrag) return;
+    trimDrag = null;
+    setTrimState(trimOrig);
+    trimOrig = null;
+    setSnapLine(null);
+    endSnapGesture();
   };
 
   // Set the trim window directly (context menu, I / O keys). A full-range window clears it.
@@ -4122,6 +4222,7 @@ export function createEditor() {
   // l/r counts as moved immediately so a small edge drag resizes instead of scrubbing.
   const onZoomDown = (idx: number, z: ZoomSeg, force: "l" | "r" | "move") => (e: PointerEvent) => {
     e.stopPropagation();
+    frameZoom.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     beginSnapGesture(`z${idx}`);
     refreshTlRect();
@@ -4315,8 +4416,19 @@ export function createEditor() {
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, prevEnd, nextStart, `z${d.idx}`, e.altKey);
     setZoomDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
   };
-  const onZoomUp = async () => {
-    const d = zoomDrag();
+  const onZoomUp = async (e?: PointerEvent) => {
+    let d = zoomDrag();
+    if (!d) {
+      frameZoom.cancel();
+      return;
+    }
+    if (e) {
+      if (frameZoom.pending() || Math.abs(tlTime(e) - d.grabT) > 1e-6) frameZoom.flush(e, onZoomMove);
+      else frameZoom.cancel();
+    } else {
+      frameZoom.flush();
+    }
+    d = zoomDrag();
     if (!d) return;
     setSnapLine(null);
     endSnapGesture();
@@ -4338,6 +4450,12 @@ export function createEditor() {
       scrub(d.orig.start);
     }
   };
+  const onZoomCancel = () => {
+    frameZoom.cancel();
+    setZoomDrag(null);
+    setSnapLine(null);
+    endSnapGesture();
+  };
   // Speed-band dragging: grab the chip to move the region, its edges (8px) to resize.
   const [speedDrag, setSpeedDrag] = createSignal<{
     idx: number;
@@ -4353,6 +4471,7 @@ export function createEditor() {
   };
   const onSpeedDown = (idx: number, r: SpeedRegion, force: "l" | "r" | "move") => (e: PointerEvent) => {
     e.stopPropagation();
+    frameSpeed.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     beginSnapGesture(`s${idx}`);
     refreshTlRect();
@@ -4375,8 +4494,19 @@ export function createEditor() {
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, prevEnd, nextStart, `s${d.idx}`, e.altKey);
     setSpeedDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
   };
-  const onSpeedUp = async () => {
-    const d = speedDrag();
+  const onSpeedUp = async (e?: PointerEvent) => {
+    let d = speedDrag();
+    if (!d) {
+      frameSpeed.cancel();
+      return;
+    }
+    if (e) {
+      if (frameSpeed.pending() || Math.abs(tlTime(e) - d.grabT) > 1e-6) frameSpeed.flush(e, onSpeedMove);
+      else frameSpeed.cancel();
+    } else {
+      frameSpeed.flush();
+    }
+    d = speedDrag();
     if (!d) return;
     setSnapLine(null);
     endSnapGesture();
@@ -4397,6 +4527,12 @@ export function createEditor() {
       scrub(d.orig.start);
     }
   };
+  const onSpeedCancel = () => {
+    frameSpeed.cancel();
+    setSpeedDrag(null);
+    setSnapLine(null);
+    endSnapGesture();
+  };
 
   // Cut-band dragging: grab the chip to move the cut, its edges (8px) to resize.
   const [cutDrag, setCutDrag] = createSignal<{
@@ -4413,6 +4549,7 @@ export function createEditor() {
   };
   const onCutDown = (idx: number, c: Trim, force: "l" | "r" | "move") => (e: PointerEvent) => {
     e.stopPropagation();
+    frameCut.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     beginSnapGesture(`c${idx}`);
     refreshTlRect();
@@ -4435,8 +4572,19 @@ export function createEditor() {
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.1, prevEnd, nextStart, `c${d.idx}`, e.altKey);
     setCutDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
   };
-  const onCutUp = async () => {
-    const d = cutDrag();
+  const onCutUp = async (e?: PointerEvent) => {
+    let d = cutDrag();
+    if (!d) {
+      frameCut.cancel();
+      return;
+    }
+    if (e) {
+      if (frameCut.pending() || Math.abs(tlTime(e) - d.grabT) > 1e-6) frameCut.flush(e, onCutMove);
+      else frameCut.cancel();
+    } else {
+      frameCut.flush();
+    }
+    d = cutDrag();
     if (!d) return;
     setSnapLine(null);
     endSnapGesture();
@@ -4455,6 +4603,12 @@ export function createEditor() {
       setSelCut(d.idx);
       scrub(d.orig.start);
     }
+  };
+  const onCutCancel = () => {
+    frameCut.cancel();
+    setCutDrag(null);
+    setSnapLine(null);
+    endSnapGesture();
   };
 
   const pct = (t: number) => (duration() > 0 ? (t / duration()) * 100 : 0);
@@ -4507,8 +4661,12 @@ export function createEditor() {
       const w = duration() * n;
       const max = Math.max(0, w - tlScrollEl.clientWidth);
       const nextScroll = Math.max(0, Math.min(tAnchor * n - keepX, max));
-      tlScrollEl.scrollLeft = nextScroll;
-      setTlScrollLeft(nextScroll);
+      if (Math.abs(nextScroll - tlScrollEl.scrollLeft) >= 0.5) {
+        tlScrollEl.scrollLeft = nextScroll;
+      }
+      if (Math.abs(nextScroll - untrack(tlScrollLeft)) >= 0.5) {
+        setTlScrollLeft(nextScroll);
+      }
     });
   };
   // +/− buttons: zoom around the centre of the current view.
@@ -4571,8 +4729,10 @@ export function createEditor() {
     if (x < view + 24 || x > view + w - 24) {
       const max = Math.max(0, duration() * s - w);
       const nextScroll = Math.max(0, Math.min(x - w * 0.4, max));
-      tlScrollEl.scrollLeft = nextScroll;
-      setTlScrollLeft(nextScroll);
+      if (Math.abs(nextScroll - view) >= 0.5) {
+        tlScrollEl.scrollLeft = nextScroll;
+        setTlScrollLeft(nextScroll);
+      }
     }
   });
   const tickStep = () => {
@@ -4587,24 +4747,57 @@ export function createEditor() {
     return major;
   };
   // Virtualized ruler ticks: render only the visible viewport window + overscan so a 1-hour
-  // recording zoomed to 200 px/s renders ~150 ticks instead of 36,001 DOM nodes.
-  const tickMarks = () => {
+  // recording zoomed to 200 px/s renders ~150 ticks instead of 36,001 DOM nodes, and cache
+  // the rendered index window so micro-scrolls inside the overscan reuse the same array.
+  type TickMark = { t: number; major: boolean; mid: boolean };
+  const EMPTY_TICKS: TickMark[] = [];
+  let tickCache: { d: number; major: number; minor: number; iStart: number; iEnd: number; list: TickMark[] } | null =
+    null;
+  const tickMarks = createMemo<TickMark[]>(() => {
     const d = duration();
-    if (d <= 0) return [];
+    if (d <= 0) {
+      tickCache = null;
+      return EMPTY_TICKS;
+    }
     const major = tickStep();
     const minor = minorStep(major);
     const pps = pxPerSec();
     const totalCount = Math.floor(d / minor + 1e-9);
+    const zoomed = tlScale() != null && pps > 0 && tlWidth() > 0;
+    const scroll = zoomed ? tlScrollLeft() : 0;
+    const width = zoomed ? tlWidth() : 0;
+    const visStart = zoomed ? Math.max(0, Math.floor(Math.max(0, scroll) / pps / minor)) : 0;
+    const visEnd = zoomed ? Math.min(totalCount, Math.ceil(Math.min(d, (scroll + width) / pps) / minor)) : totalCount;
+    if (
+      tickCache &&
+      tickCache.d === d &&
+      tickCache.major === major &&
+      tickCache.minor === minor &&
+      visStart >= tickCache.iStart &&
+      visEnd <= tickCache.iEnd
+    ) {
+      return tickCache.list;
+    }
     let iStart = 0;
     let iEnd = totalCount;
-    if (tlScale() != null && pps > 0 && tlWidth() > 0) {
+    if (zoomed) {
       const overscanPx = 240;
-      const tMin = Math.max(0, (tlScrollLeft() - overscanPx) / pps);
-      const tMax = Math.min(d, (tlScrollLeft() + tlWidth() + overscanPx) / pps);
+      const tMin = Math.max(0, (scroll - overscanPx) / pps);
+      const tMax = Math.min(d, (scroll + width + overscanPx) / pps);
       iStart = Math.max(0, Math.floor(tMin / minor));
       iEnd = Math.min(totalCount, Math.ceil(tMax / minor));
     }
-    const out: { t: number; major: boolean; mid: boolean }[] = [];
+    if (
+      tickCache &&
+      tickCache.d === d &&
+      tickCache.major === major &&
+      tickCache.minor === minor &&
+      tickCache.iStart === iStart &&
+      tickCache.iEnd === iEnd
+    ) {
+      return tickCache.list;
+    }
+    const out: TickMark[] = [];
     for (let i = iStart; i <= iEnd; i++) {
       const t = i * minor;
       const ratio = t / major;
@@ -4613,8 +4806,9 @@ export function createEditor() {
       const isMid = !isMajor && Math.abs(frac - major / 2) < minor / 8;
       out.push({ t, major: isMajor, mid: isMid });
     }
+    tickCache = { d, major, minor, iStart, iEnd, list: out };
     return out;
-  };
+  });
 
   // Annotation bar dragging: grab the middle to move it in time, the edges to resize
   // how long it stays on screen.
@@ -4637,6 +4831,7 @@ export function createEditor() {
     (b: { kind: Kind; id: number; start: number; end: number }, force: "l" | "r" | "move") =>
     (e: PointerEvent) => {
       e.stopPropagation();
+      frameAnn.cancel();
       try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
       beginSnapGesture(`a${b.kind}${b.id}`);
       refreshTlRect();
@@ -4658,8 +4853,19 @@ export function createEditor() {
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, 0, duration(), `a${d.kind}${d.id}`, e.altKey);
     setAnnDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
   };
-  const onAnnUp = async () => {
-    const d = annDrag();
+  const onAnnUp = async (e?: PointerEvent) => {
+    let d = annDrag();
+    if (!d) {
+      frameAnn.cancel();
+      return;
+    }
+    if (e) {
+      if (frameAnn.pending() || Math.abs(tlTime(e) - d.grabT) > 1e-6) frameAnn.flush(e, onAnnMove);
+      else frameAnn.cancel();
+    } else {
+      frameAnn.flush();
+    }
+    d = annDrag();
     if (!d) return;
     setAnnDrag(null);
     setSnapLine(null);
@@ -4693,6 +4899,12 @@ export function createEditor() {
     } else {
       scrub(d.orig.start);
     }
+  };
+  const onAnnCancel = () => {
+    frameAnn.cancel();
+    setAnnDrag(null);
+    setSnapLine(null);
+    endSnapGesture();
   };
 
   // All annotations as flat timeline bars, sorted by start time. Memoized on the anns()
@@ -4816,6 +5028,7 @@ export function createEditor() {
   };
   const onCaptionDown = (c: Caption, force: "l" | "r" | "move") => (e: PointerEvent) => {
     e.stopPropagation();
+    frameCaption.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
     beginSnapGesture(`cap${c.id}`);
     refreshTlRect();
@@ -4833,8 +5046,19 @@ export function createEditor() {
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, prevEnd, nextStart, `cap${d.id}`, e.altKey);
     setCaptionDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
   };
-  const onCaptionUp = async () => {
-    const d = captionDrag();
+  const onCaptionUp = async (e?: PointerEvent) => {
+    let d = captionDrag();
+    if (!d) {
+      frameCaption.cancel();
+      return;
+    }
+    if (e) {
+      if (frameCaption.pending() || Math.abs(tlTime(e) - d.grabT) > 1e-6) frameCaption.flush(e, onCaptionMove);
+      else frameCaption.cancel();
+    } else {
+      frameCaption.flush();
+    }
+    d = captionDrag();
     if (!d) return;
     setSnapLine(null);
     endSnapGesture();
@@ -4846,6 +5070,12 @@ export function createEditor() {
       // A plain click: select the caption and show its moment.
       scrub(d.orig.start + 0.01);
     }
+  };
+  const onCaptionCancel = () => {
+    frameCaption.cancel();
+    setCaptionDrag(null);
+    setSnapLine(null);
+    endSnapGesture();
   };
   // A drawing tool is armed (not Select). Used to swap the inspector into a tool-context card.
   const drawingToolActive = () => hasClip() && tool() !== "select";
@@ -4966,12 +5196,14 @@ export function createEditor() {
   // lane adds a zoom at that moment.
   const onTlDown = (e: PointerEvent) => {
     if (!hasClip()) return;
+    frameTl.cancel();
     try {
       (e.currentTarget as Element).setPointerCapture(e.pointerId);
     } catch {
       /* synthetic/inactive pointer: drag still tracks via bubbling */
     }
     tlDrag = true;
+    tlMoved = false;
     refreshTlRect();
     tlDownX = e.clientX;
     tlDownY = e.clientY;
@@ -4982,20 +5214,28 @@ export function createEditor() {
     tlSeekFromEvent(e);
   };
   const onTlUp = (e: PointerEvent) => {
-    if (
-      tlDrag &&
-      tlDownInZoomLane &&
-      Math.abs(e.clientX - tlDownX) <= 5 &&
-      Math.abs(e.clientY - tlDownY) <= 5
-    ) {
-      void addZoomAt(timeFromClientX(e.clientX));
+    const hadPending = frameTl.pending();
+    frameTl.cancel();
+    if (tlDrag) {
+      const isZoomClick =
+        tlDownInZoomLane &&
+        Math.abs(e.clientX - tlDownX) <= 5 &&
+        Math.abs(e.clientY - tlDownY) <= 5;
+      if (isZoomClick) {
+        void addZoomAt(timeFromClientX(e.clientX));
+      } else if (hadPending || tlMoved || e.clientX !== tlDownX) {
+        tlSeekFromEvent(e);
+      }
     }
     tlDownInZoomLane = false;
     tlDrag = false;
+    tlMoved = false;
     if (interactiveScrub) scheduleScrubSettle(SCRUB_SETTLE_MS);
   };
   const onTlCancel = () => {
+    frameTl.cancel();
     tlDrag = false;
+    tlMoved = false;
     tlDownInZoomLane = false;
     if (interactiveScrub) scheduleScrubSettle(SCRUB_SETTLE_MS);
     endSnapGesture();
@@ -5054,12 +5294,16 @@ export function createEditor() {
     for (const ro of observers.values()) ro.disconnect();
     observers.clear();
   });
+  const detachCanvas = () => {
+    preview.detach?.();
+    canvasEl = undefined;
+  };
   const refs = {
     canvas: (el: HTMLCanvasElement) => {
       canvasEl = el;
       preview.attach(el);
       // Repaint into the fresh canvas (the engine only pushes frames on seek/edit).
-      if (hasClip()) queueMicrotask(() => void pushSeek(playhead()));
+      if (hasClip()) queueMicrotask(() => void pushSeek(playhead(), !playing()));
     },
     stage: (el: HTMLDivElement) => {
       stageEl = el;
@@ -5078,6 +5322,7 @@ export function createEditor() {
       observe("stage", el, syncStage, true);
     },
     timeline: (el: HTMLDivElement) => {
+      if (tlEl && tlEl !== el) tlEl.removeEventListener("wheel", onTlWheel);
       tlEl = el;
       el.addEventListener("wheel", onTlWheel, { passive: false });
       observe("timeline", el, () => {
@@ -5103,6 +5348,7 @@ export function createEditor() {
 
   return {
     thumbs,
+    playbackMap,
     frameInfo,
     applyFrameStyle,
     applyBackgroundCustom,
@@ -5144,7 +5390,9 @@ export function createEditor() {
     isSpeedSelected,
     isCutSelected,
     isCaptionSelected,
+    captureStageRect,
     clearStageRect,
+    detachCanvas,
     theme,
     resolvedTheme,
     setTheme,
@@ -5171,6 +5419,7 @@ export function createEditor() {
     onCaptionDown,
     onCaptionMove,
     onCaptionUp,
+    onCaptionCancel,
     frameCaption,
     cursorStyle,
     cameraOverlay,
@@ -5273,6 +5522,7 @@ export function createEditor() {
     frameAnn,
     frameTrim,
     frameCanvas,
+    frameFocus,
     checkForUpdate,
     runUpdate,
     copyDiagnostics,
@@ -5287,12 +5537,14 @@ export function createEditor() {
     px,
     inView,
     isGhost,
+    annOpacity,
     liveGeom,
     liveFont,
     hitTest,
     onPointerDown,
     onPointerMove,
     onPointerUp,
+    onCanvasCancel,
     selectedText,
     selectedBox,
     selectedArrow,
@@ -5351,6 +5603,7 @@ export function createEditor() {
     onFocusDown,
     onFocusMove,
     onFocusUp,
+    onFocusCancel,
     toggleSkim,
     applyCrop,
     centeredCrop,
@@ -5377,22 +5630,26 @@ export function createEditor() {
     onTrimDown,
     onTrimMove,
     onTrimUp,
+    onTrimCancel,
     zoomDrag,
     zoomGeom,
     onZoomDown,
     snapLine,
     onZoomMove,
     onZoomUp,
+    onZoomCancel,
     speedDrag,
     speedGeom,
     onSpeedDown,
     onSpeedMove,
     onSpeedUp,
+    onSpeedCancel,
     cutDrag,
     cutGeom,
     onCutDown,
     onCutMove,
     onCutUp,
+    onCutCancel,
     pct,
     trackWidth,
     zoomTimeline,
@@ -5401,6 +5658,7 @@ export function createEditor() {
     onAnnDown,
     onAnnMove,
     onAnnUp,
+    onAnnCancel,
     annBars,
     somethingSelected,
     drawingToolActive,

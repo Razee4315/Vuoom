@@ -1,14 +1,14 @@
 // The timeline panel: transport + insert tools in the header, then a ruler and three
 // colour-coded tracks (camera zooms, annotations, speed & cuts) with named track headers.
 // Resizable from its top edge, collapsible to just the header, zoomable with Ctrl+wheel.
-import { For, Index, Show } from "solid-js";
+import { createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
 import { useEditor } from "../editor/context";
 import { isSwallowed } from "../editor/constants";
 import { fmt, fmtT } from "../format";
-import { outputDuration } from "../geometry";
 import { t } from "../i18n";
 import { Icon } from "../icons";
-import { layout, prefs, setTimelineH } from "../prefs";
+import { layout, prefs, setTimelineH, TIMELINE_MAX, TIMELINE_MIN } from "../prefs";
+import { createPointerFrame } from "../sync";
 import { trackLabel } from "../editor/audio";
 import { IconButton, Menu } from "../ui";
 import { annBarMenu, captionMenu, cutMenu, speedMenu, timelineMenu, zoomMenu } from "./contextMenus";
@@ -18,18 +18,27 @@ export default function Timeline() {
   const ed = useEditor();
   const open = () => layout.timelineOpen();
   const w = (s: number, e: number) => `${Math.max(ed.pct(e) - ed.pct(s), 0.18)}%`;
-  const outDur = () => outputDuration(ed.duration(), ed.trim(), ed.speed(), ed.cuts());
-  const trackPx = () => (ed.tlScale() ? ed.duration() * ed.tlScale()! : ed.tlWidth());
+  const outDur = () => ed.playbackMap().outDur;
+  const trackPx = () => {
+    const s = ed.tlScale();
+    const width = ed.tlWidth();
+    return s != null && ed.duration() > 0 ? Math.max(ed.duration() * s, width) : width;
+  };
+  const playheadX = () => {
+    const d = ed.duration();
+    if (d <= 0) return 0;
+    return (Math.max(0, Math.min(d, ed.playhead())) / d) * trackPx();
+  };
   const isNarrow = (s: number, e: number) => ((ed.pct(e) - ed.pct(s)) / 100) * Math.max(trackPx(), 200) < 42;
   // As many thumbnails as fit at their real aspect across the (possibly zoomed) track,
-  // each picked from the fetched set at its slot's moment.
-  const filmSlots = () => {
+  // each picked from the fetched set at its slot's moment (memoized once per layout/thumbs change).
+  const filmSlots = createMemo(() => {
     const all = ed.thumbs();
     if (all.length === 0) return [];
     const slotPx = 32 * Math.max(0.3, ed.frameAspect());
     const n = Math.max(1, Math.min(all.length, Math.floor(trackPx() / slotPx)));
     return Array.from({ length: n }, (_, j) => all[Math.min(all.length - 1, Math.floor(((j + 0.5) / n) * all.length))]);
-  };
+  });
   const noteLanes = () => (layout.compactNotes() ? 1 : Math.max(1, ed.annBars().length));
 
   const onTrimKey = (which: "start" | "end") => (e: KeyboardEvent) => {
@@ -79,39 +88,69 @@ export default function Timeline() {
     }
   };
 
+  const [dragH, setDragH] = createSignal<number | null>(null);
+  const timelineHeight = () => dragH() ?? layout.timelineH();
+  const frameResize = createPointerFrame();
   let resizing = false;
   let startY = 0;
   let startH = 0;
+  const clampTimelineH = (h: number) => Math.round(Math.min(TIMELINE_MAX, Math.max(TIMELINE_MIN, h)));
+  const applyResizeMove = (e: PointerEvent) => {
+    if (!resizing) return;
+    setDragH(clampTimelineH(startH + (startY - e.clientY)));
+  };
   const onResizeDown = (e: PointerEvent) => {
+    frameResize.cancel();
     resizing = true;
     startY = e.clientY;
-    startH = layout.timelineH();
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    startH = timelineHeight();
+    try {
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic/inactive pointer */
+    }
     document.body.classList.add("resizing-y");
   };
-  const onResizeMove = (e: PointerEvent) => {
-    if (resizing) setTimelineH(startH + (startY - e.clientY));
-  };
-  const onResizeUp = () => {
+  const onResizeMove = frameResize(applyResizeMove);
+  const finishResize = (commit: boolean, e?: PointerEvent) => {
+    if (!resizing) return;
+    if (commit && e) frameResize.flush(e, applyResizeMove);
+    else if (commit) frameResize.flush();
+    else frameResize.cancel();
     resizing = false;
     document.body.classList.remove("resizing-y");
+    const h = dragH();
+    setDragH(null);
+    if (commit && h !== null) setTimelineH(h);
   };
+  onCleanup(() => {
+    if (resizing) {
+      resizing = false;
+      document.body.classList.remove("resizing-y");
+    }
+    setDragH(null);
+  });
 
   return (
     <section
       class="timeline panel"
       classList={{ collapsed: !open() }}
-      style={{ height: open() ? `${layout.timelineH()}px` : undefined }}
+      style={{ height: open() ? `${timelineHeight()}px` : undefined }}
       aria-label={t("Timeline")}
     >
       <Show when={open()}>
         <div
           class="resizer resizer-y"
-        aria-hidden="true"
+          aria-hidden="true"
           onPointerDown={onResizeDown}
           onPointerMove={onResizeMove}
-          onPointerUp={onResizeUp}
-          onDblClick={() => layout.timelineH.reset()}
+          onPointerUp={(e) => finishResize(true, e)}
+          onPointerCancel={() => finishResize(false)}
+          onLostPointerCapture={() => finishResize(true)}
+          onDblClick={() => {
+            setDragH(null);
+            layout.timelineH.reset();
+          }}
         />
       </Show>
 
@@ -411,19 +450,19 @@ export default function Timeline() {
 
                 <Show when={layout.filmstrip()}>
                   <div class="tl-film">
-                    <For each={filmSlots()}>
+                    <Index each={filmSlots()}>
                       {(src, k) => (
                         <img
-                          src={src}
+                          src={src()}
                           alt=""
                           draggable={false}
                           style={{
-                            left: `${(k() / filmSlots().length) * 100}%`,
+                            left: `${(k / filmSlots().length) * 100}%`,
                             width: `${100 / filmSlots().length}%`,
                           }}
                         />
                       )}
-                    </For>
+                    </Index>
                   </div>
                 </Show>
 
@@ -446,14 +485,14 @@ export default function Timeline() {
                   <For each={ed.zooms()}>
                     {(z, i) => {
                       const g = () => ed.zoomGeom(i(), z);
-                      const gone = () => isSwallowed(g().start, g().end, ed.cuts(), ed.trim());
+                      const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
                       return (
                         <div
                           class="tl-seg tl-zoom"
                           classList={{ selected: ed.isZoomSelected(i()), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
-                          <span class="tl-handle l" onPointerDown={ed.onZoomDown(i(), z, "l")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={() => void ed.onZoomUp()} onLostPointerCapture={() => void ed.onZoomUp()} />
+                          <span class="tl-handle l" onPointerDown={ed.onZoomDown(i(), z, "l")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={(e) => void ed.onZoomUp(e)} onPointerCancel={ed.onZoomCancel} onLostPointerCapture={() => void ed.onZoomUp()} />
                           <button
                             type="button"
                             class="tl-seg-body"
@@ -471,7 +510,8 @@ export default function Timeline() {
                             onContextMenu={(e) => zoomMenu(ed, e, i())}
                             onPointerDown={ed.onZoomDown(i(), z, "move")}
                             onPointerMove={ed.frameZoom(ed.onZoomMove)}
-                            onPointerUp={() => void ed.onZoomUp()}
+                            onPointerUp={(e) => void ed.onZoomUp(e)}
+                            onPointerCancel={ed.onZoomCancel}
                             onLostPointerCapture={() => void ed.onZoomUp()}
                           >
                             <Icon name="zoomIn" size={11} />
@@ -480,7 +520,7 @@ export default function Timeline() {
                               <Icon name="target" size={10} />
                             </Show>
                           </button>
-                          <span class="tl-handle r" onPointerDown={ed.onZoomDown(i(), z, "r")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={() => void ed.onZoomUp()} onLostPointerCapture={() => void ed.onZoomUp()} />
+                          <span class="tl-handle r" onPointerDown={ed.onZoomDown(i(), z, "r")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={(e) => void ed.onZoomUp(e)} onPointerCancel={ed.onZoomCancel} onLostPointerCapture={() => void ed.onZoomUp()} />
                         </div>
                       );
                     }}
@@ -495,7 +535,7 @@ export default function Timeline() {
                   <For each={ed.annBars()}>
                     {(b, i) => {
                       const g = () => ed.annGeom(b);
-                      const gone = () => isSwallowed(g().start, g().end, ed.cuts(), ed.trim());
+                      const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
                       return (
                         <div
                           class={`tl-seg tl-ann tl-${b.kind}`}
@@ -506,7 +546,7 @@ export default function Timeline() {
                             top: `calc(var(--lane-h) * ${layout.compactNotes() ? 0 : i()} + 2px)`,
                           }}
                         >
-                          <span class="tl-handle l" onPointerDown={ed.onAnnDown(b, "l")} onPointerMove={ed.frameAnn(ed.onAnnMove)} onPointerUp={() => void ed.onAnnUp()} onLostPointerCapture={() => void ed.onAnnUp()} />
+                          <span class="tl-handle l" onPointerDown={ed.onAnnDown(b, "l")} onPointerMove={ed.frameAnn(ed.onAnnMove)} onPointerUp={(e) => void ed.onAnnUp(e)} onPointerCancel={ed.onAnnCancel} onLostPointerCapture={() => void ed.onAnnUp()} />
                           <button
                             type="button"
                             class="tl-seg-body"
@@ -524,13 +564,14 @@ export default function Timeline() {
                             onContextMenu={(e) => annBarMenu(ed, e, b.kind, b.id)}
                             onPointerDown={ed.onAnnDown(b, "move")}
                             onPointerMove={ed.frameAnn(ed.onAnnMove)}
-                            onPointerUp={() => void ed.onAnnUp()}
+                            onPointerUp={(e) => void ed.onAnnUp(e)}
+                            onPointerCancel={ed.onAnnCancel}
                             onLostPointerCapture={() => void ed.onAnnUp()}
                           >
                             <Icon name={b.kind === "text" ? "text" : b.kind === "arrow" ? "arrow" : b.kind === "stroke" ? "pen" : "shape"} size={11} />
                             <span class="tl-seg-label">{b.label}</span>
                           </button>
-                          <span class="tl-handle r" onPointerDown={ed.onAnnDown(b, "r")} onPointerMove={ed.frameAnn(ed.onAnnMove)} onPointerUp={() => void ed.onAnnUp()} onLostPointerCapture={() => void ed.onAnnUp()} />
+                          <span class="tl-handle r" onPointerDown={ed.onAnnDown(b, "r")} onPointerMove={ed.frameAnn(ed.onAnnMove)} onPointerUp={(e) => void ed.onAnnUp(e)} onPointerCancel={ed.onAnnCancel} onLostPointerCapture={() => void ed.onAnnUp()} />
                         </div>
                       );
                     }}
@@ -545,14 +586,14 @@ export default function Timeline() {
                   <For each={ed.speed()}>
                     {(r, i) => {
                       const g = () => ed.speedGeom(i(), r);
-                      const gone = () => isSwallowed(g().start, g().end, ed.cuts(), ed.trim());
+                      const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
                       return (
                         <div
                           class="tl-seg tl-speed"
                           classList={{ selected: ed.isSpeedSelected(i()), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
-                          <span class="tl-handle l" onPointerDown={ed.onSpeedDown(i(), r, "l")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={() => void ed.onSpeedUp()} onLostPointerCapture={() => void ed.onSpeedUp()} />
+                          <span class="tl-handle l" onPointerDown={ed.onSpeedDown(i(), r, "l")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={(e) => void ed.onSpeedUp(e)} onPointerCancel={ed.onSpeedCancel} onLostPointerCapture={() => void ed.onSpeedUp()} />
                           <button
                             type="button"
                             class="tl-seg-body"
@@ -569,13 +610,14 @@ export default function Timeline() {
                             onContextMenu={(e) => speedMenu(ed, e, i())}
                             onPointerDown={ed.onSpeedDown(i(), r, "move")}
                             onPointerMove={ed.frameSpeed(ed.onSpeedMove)}
-                            onPointerUp={() => void ed.onSpeedUp()}
+                            onPointerUp={(e) => void ed.onSpeedUp(e)}
+                            onPointerCancel={ed.onSpeedCancel}
                             onLostPointerCapture={() => void ed.onSpeedUp()}
                           >
                             <Icon name="speed" size={11} />
                             <span class="tl-seg-label">{r.factor}×</span>
                           </button>
-                          <span class="tl-handle r" onPointerDown={ed.onSpeedDown(i(), r, "r")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={() => void ed.onSpeedUp()} onLostPointerCapture={() => void ed.onSpeedUp()} />
+                          <span class="tl-handle r" onPointerDown={ed.onSpeedDown(i(), r, "r")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={(e) => void ed.onSpeedUp(e)} onPointerCancel={ed.onSpeedCancel} onLostPointerCapture={() => void ed.onSpeedUp()} />
                         </div>
                       );
                     }}
@@ -589,7 +631,7 @@ export default function Timeline() {
                           classList={{ selected: ed.isCutSelected(i()), narrow: isNarrow(g().start, g().end) }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
-                          <span class="tl-handle l" onPointerDown={ed.onCutDown(i(), c, "l")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={() => void ed.onCutUp()} onLostPointerCapture={() => void ed.onCutUp()} />
+                          <span class="tl-handle l" onPointerDown={ed.onCutDown(i(), c, "l")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={(e) => void ed.onCutUp(e)} onPointerCancel={ed.onCutCancel} onLostPointerCapture={() => void ed.onCutUp()} />
                           <button
                             type="button"
                             class="tl-seg-body"
@@ -607,13 +649,14 @@ export default function Timeline() {
                             data-tip={t("Removed from the export. Delete restores it")}
                             onPointerDown={ed.onCutDown(i(), c, "move")}
                             onPointerMove={ed.frameCut(ed.onCutMove)}
-                            onPointerUp={() => void ed.onCutUp()}
+                            onPointerUp={(e) => void ed.onCutUp(e)}
+                            onPointerCancel={ed.onCutCancel}
                             onLostPointerCapture={() => void ed.onCutUp()}
                           >
                             <Icon name="cut" size={11} />
                             <span class="tl-seg-label">{t("Cut")}</span>
                           </button>
-                          <span class="tl-handle r" onPointerDown={ed.onCutDown(i(), c, "r")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={() => void ed.onCutUp()} onLostPointerCapture={() => void ed.onCutUp()} />
+                          <span class="tl-handle r" onPointerDown={ed.onCutDown(i(), c, "r")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={(e) => void ed.onCutUp(e)} onPointerCancel={ed.onCutCancel} onLostPointerCapture={() => void ed.onCutUp()} />
                         </div>
                       );
                     }}
@@ -626,7 +669,7 @@ export default function Timeline() {
                     <For each={ed.captions.list()}>
                       {(c) => {
                         const g = () => ed.captionGeom(c);
-                        const gone = () => isSwallowed(g().start, g().end, ed.cuts(), ed.trim());
+                        const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
                         return (
                           <div
                             class="tl-seg tl-caption"
@@ -638,7 +681,7 @@ export default function Timeline() {
                             }}
                             style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                           >
-                            <span class="tl-handle l" onPointerDown={ed.onCaptionDown(c, "l")} onPointerMove={ed.frameCaption(ed.onCaptionMove)} onPointerUp={() => void ed.onCaptionUp()} onLostPointerCapture={() => void ed.onCaptionUp()} />
+                            <span class="tl-handle l" onPointerDown={ed.onCaptionDown(c, "l")} onPointerMove={ed.frameCaption(ed.onCaptionMove)} onPointerUp={(e) => void ed.onCaptionUp(e)} onPointerCancel={ed.onCaptionCancel} onLostPointerCapture={() => void ed.onCaptionUp()} />
                             <button
                               type="button"
                               class="tl-seg-body"
@@ -656,12 +699,13 @@ export default function Timeline() {
                               onContextMenu={(e) => captionMenu(ed, e, c.id)}
                               onPointerDown={ed.onCaptionDown(c, "move")}
                               onPointerMove={ed.frameCaption(ed.onCaptionMove)}
-                              onPointerUp={() => void ed.onCaptionUp()}
+                              onPointerUp={(e) => void ed.onCaptionUp(e)}
+                              onPointerCancel={ed.onCaptionCancel}
                               onLostPointerCapture={() => void ed.onCaptionUp()}
                             >
                               <span class="tl-seg-label">{c.text.trim() || t("Empty")}</span>
                             </button>
-                            <span class="tl-handle r" onPointerDown={ed.onCaptionDown(c, "r")} onPointerMove={ed.frameCaption(ed.onCaptionMove)} onPointerUp={() => void ed.onCaptionUp()} onLostPointerCapture={() => void ed.onCaptionUp()} />
+                            <span class="tl-handle r" onPointerDown={ed.onCaptionDown(c, "r")} onPointerMove={ed.frameCaption(ed.onCaptionMove)} onPointerUp={(e) => void ed.onCaptionUp(e)} onPointerCancel={ed.onCaptionCancel} onLostPointerCapture={() => void ed.onCaptionUp()} />
                           </div>
                         );
                       }}
@@ -705,7 +749,8 @@ export default function Timeline() {
                   onKeyDown={onTrimKey("start")}
                   onPointerDown={ed.onTrimDown("start")}
                   onPointerMove={ed.frameTrim(ed.onTrimMove)}
-                  onPointerUp={() => void ed.onTrimUp()}
+                  onPointerUp={(e) => void ed.onTrimUp(e)}
+                  onPointerCancel={ed.onTrimCancel}
                   onLostPointerCapture={() => void ed.onTrimUp()}
                 />
                 <div
@@ -722,7 +767,8 @@ export default function Timeline() {
                   onKeyDown={onTrimKey("end")}
                   onPointerDown={ed.onTrimDown("end")}
                   onPointerMove={ed.frameTrim(ed.onTrimMove)}
-                  onPointerUp={() => void ed.onTrimUp()}
+                  onPointerUp={(e) => void ed.onTrimUp(e)}
+                  onPointerCancel={ed.onTrimCancel}
                   onLostPointerCapture={() => void ed.onTrimUp()}
                 />
 
@@ -734,7 +780,7 @@ export default function Timeline() {
                     <span class="tl-hoverchip">{fmtT(ed.hoverT()!)}</span>
                   </div>
                 </Show>
-                <div class="tl-playhead" style={{ left: `${ed.pct(ed.playhead())}%` }}>
+                <div class="tl-playhead" style={{ transform: `translate3d(${playheadX()}px, 0, 0)` }}>
                   <button
                     type="button"
                     class="tl-playhead-cap"

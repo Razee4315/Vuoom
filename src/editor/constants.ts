@@ -29,36 +29,18 @@ export const TEXT_FONTS = (): { id: string; label: string; css: string }[] => [
 ];
 export const fontCss = (name: string) => TEXT_FONTS().find((f) => f.id === name)?.css ?? defaultFontCss();
 
-/// True when a timeline segment [start,end] never survives to the export because its visible
-/// (trimmed) span is entirely swallowed, either it falls fully outside the trim window, or the
-/// portion inside the trim window is completely covered by cut regions. Pure; recomputes freely
-/// in JSX from the current cuts()/trim() signals. `trim` null means "no trim" (full clip).
-/// Cuts count as covering even when they only blanket the visible part of the segment, since the
-/// out-of-trim remainder is dropped anyway.
-export function isSwallowed(start: number, end: number, cuts: Trim[], trim: Trim | null): boolean {
-  if (end <= start) return true; // degenerate span, nothing to render
-  const t0 = trim ? trim.start : 0;
-  const t1 = trim ? trim.end : Infinity;
-  // Clamp the segment to the trim window; if nothing is left, it's outside the export entirely.
-  const vs = Math.max(start, t0);
-  const ve = Math.min(end, t1);
-  if (ve <= vs) return true;
-  // Merge overlapping/adjacent cuts, then check whether they fully cover [vs, ve].
-  const merged = cuts
-    .filter((c) => c.end > c.start)
-    .sort((a, b) => a.start - b.start)
-    .reduce<Trim[]>((acc, c) => {
-      const last = acc[acc.length - 1];
-      if (last && c.start <= last.end) last.end = Math.max(last.end, c.end);
-      else acc.push({ start: c.start, end: c.end });
-      return acc;
-    }, []);
-  let cursor = vs;
-  for (const c of merged) {
-    if (c.start > cursor) return false; // uncovered gap before this cut
-    if (c.end > cursor) cursor = c.end;
-    if (cursor >= ve) return true;
+/** The portion of a segment inside the trim must fit in one merged cut to be swallowed. */
+export function isSwallowed(start: number, end: number, mergedCuts: Trim[], trim: Trim | null): boolean {
+  const s = Math.max(start, trim?.start ?? 0);
+  const e = Math.min(end, trim?.end ?? Infinity);
+  if (e <= s) return true;
+  let lo = 0;
+  let hi = mergedCuts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (mergedCuts[mid].end <= s) lo = mid + 1;
+    else hi = mid;
   }
-  return cursor >= ve;
+  const cut = mergedCuts[lo];
+  return !!cut && cut.start <= s && cut.end >= e;
 }
-

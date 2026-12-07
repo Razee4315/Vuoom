@@ -1,10 +1,10 @@
 // The stage: the composited preview frame with the interactive annotation overlay on top
 // (select / move / resize / draw), the zoom-focus crosshair, snap guides, and the inline
 // text editor. The overlay mirrors the export renderer so what you see is what ships.
-import { createEffect, createSignal, For, Index, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
 import { useEditor } from "../editor/context";
 import { LINE_HEIGHT, textBox } from "../editor/textMetrics";
-import { mapStroke, strokePath } from "../editor/strokes";
+import { strokeBox, strokePath } from "../editor/strokes";
 import { CORNER_CURSORS, fontCss } from "../editor/constants";
 import { ArrowLine, Handles } from "../EditorPrimitives";
 import { cssColor } from "../format";
@@ -68,6 +68,7 @@ export default function Stage() {
   let zoomRaf = 0;
   onCleanup(() => {
     if (zoomRaf) cancelAnimationFrame(zoomRaf);
+    ed.detachCanvas();
   });
 
   const applyStageZoom = (next: "fit" | "100%") => {
@@ -88,6 +89,7 @@ export default function Stage() {
 
   const hint = () => TOOLS().find((t) => t.id === ed.tool())?.hint;
   const moveFramed = ed.frameCanvas(ed.onPointerMove);
+  const focusMoveFramed = ed.frameFocus(ed.onFocusMove);
   // The line being drawn with the Pen, in pixels.
   const draft = () => {
     const d = ed.drag();
@@ -146,9 +148,11 @@ export default function Stage() {
           moveFramed(e);
         }}
         onPointerUp={(e) => void ed.onPointerUp(e)}
+        onPointerCancel={ed.onCanvasCancel}
         onLostPointerCapture={() => {
           // A canceled gesture (pointercancel / capture lost) aborts cleanly:
-          // create drafts are discarded, move/resize overrides are dropped.
+          // create drafts are discarded, move/resize overrides wait for async commit.
+          ed.frameCanvas.cancel();
           ed.clearStageRect();
           if (ed.drag()?.mode.startsWith("create-")) ed.setDrag(null);
           ed.setSnapX(null);
@@ -159,15 +163,16 @@ export default function Stage() {
         <For each={ed.anns().highlights}>
           {(b) => {
             const sel = () => ed.isSelected("box", b.id);
+            const baseGeom = [b.rect.x, b.rect.y, b.rect.w, b.rect.h];
             return (
               <Show when={ed.inView(b.range, sel())}>
                 {(() => {
-                  const g = () => ed.liveGeom("box", b.id);
+                  const g = () => ed.liveGeom("box", b.id, baseGeom);
                   const a = () => ed.px({ x: g()[0], y: g()[1] });
                   const s = () => ed.px({ x: g()[2], y: g()[3] });
                   return (
                     <g
-                      opacity={ed.isGhost(b.range, sel()) ? 0.35 : 1}
+                      opacity={ed.annOpacity(b.range, sel())}
                       style={{ cursor: sel() ? "move" : undefined }}
                     >
                       <Show when={b.shape === "Spotlight"}>
@@ -237,33 +242,46 @@ export default function Stage() {
         <For each={ed.anns().strokes}>
           {(st) => {
             const sel = () => ed.isSelected("stroke", st.id);
+            const baseBox = strokeBox(st.points);
+            const localD = createMemo(() => {
+              const { w, h } = ed.stage();
+              const [ox, oy] = baseBox;
+              return strokePath(st.points.map(([x, y]) => ({ x: (x - ox) * w, y: (y - oy) * h })));
+            });
             return (
               <Show when={ed.inView(st.range, sel())}>
                 {(() => {
-                  const g = () => ed.liveGeom("stroke", st.id);
-                  const pts = () => mapStroke(st.points, g()).map(([x, y]) => ed.px({ x, y }));
-                  const a = () => ed.px({ x: g()[0], y: g()[1] });
-                  const s = () => ed.px({ x: g()[2], y: g()[3] });
+                  const g = () => ed.liveGeom("stroke", st.id, baseBox);
+                  const tx = () => g()[0] * ed.stage().w;
+                  const ty = () => g()[1] * ed.stage().h;
+                  const sw = () => g()[2] * ed.stage().w;
+                  const sh = () => g()[3] * ed.stage().h;
+                  const sx = () => (baseBox[2] > 1e-6 ? g()[2] / baseBox[2] : 1);
+                  const sy = () => (baseBox[3] > 1e-6 ? g()[3] / baseBox[3] : 1);
+                  const pathTransform = () => (sx() === 1 && sy() === 1 ? undefined : `scale(${sx()} ${sy()})`);
                   return (
                     <g
-                      opacity={ed.isGhost(st.range, sel()) ? 0.35 : 1}
+                      opacity={ed.annOpacity(st.range, sel())}
+                      transform={`translate(${tx()} ${ty()})`}
                       style={{ cursor: sel() ? "move" : undefined }}
                     >
                       <path
                         class="pen-stroke"
-                        d={strokePath(pts())}
+                        d={localD()}
+                        transform={pathTransform()}
+                        vector-effect="non-scaling-stroke"
                         stroke={cssColor(st.color)}
                         stroke-width={Math.max(st.thickness * ed.stage().h, 1)}
                       />
                       <Show when={sel()}>
-                        <rect class="sel-outline-back" x={a().x - 4} y={a().y - 4} width={s().x + 8} height={s().y + 8} />
-                        <rect class="sel-outline" x={a().x - 4} y={a().y - 4} width={s().x + 8} height={s().y + 8} />
+                        <rect class="sel-outline-back" x={-4} y={-4} width={sw() + 8} height={sh() + 8} />
+                        <rect class="sel-outline" x={-4} y={-4} width={sw() + 8} height={sh() + 8} />
                         <Handles
                           pts={[
-                            { x: a().x, y: a().y },
-                            { x: a().x + s().x, y: a().y },
-                            { x: a().x, y: a().y + s().y },
-                            { x: a().x + s().x, y: a().y + s().y },
+                            { x: 0, y: 0 },
+                            { x: sw(), y: 0 },
+                            { x: 0, y: sh() },
+                            { x: sw(), y: sh() },
                           ]}
                           cursors={CORNER_CURSORS}
                         />
@@ -290,15 +308,16 @@ export default function Stage() {
         <For each={ed.anns().arrows}>
           {(ar) => {
             const sel = () => ed.isSelected("arrow", ar.id);
+            const baseGeom = [ar.from[0], ar.from[1], ar.to[0], ar.to[1]];
             return (
               <Show when={ed.inView(ar.range, sel())}>
                 {(() => {
-                  const g = () => ed.liveGeom("arrow", ar.id);
+                  const g = () => ed.liveGeom("arrow", ar.id, baseGeom);
                   const f = () => ed.px({ x: g()[0], y: g()[1] });
                   const tp = () => ed.px({ x: g()[2], y: g()[3] });
                   return (
                     <g
-                      opacity={ed.isGhost(ar.range, sel()) ? 0.35 : 1}
+                      opacity={ed.annOpacity(ar.range, sel())}
                       style={{ cursor: sel() ? "move" : undefined }}
                     >
                       <ArrowLine
@@ -325,17 +344,18 @@ export default function Stage() {
         <For each={ed.anns().texts}>
           {(tx) => {
             const sel = () => ed.isSelected("text", tx.id);
+            const baseGeom = [tx.pos[0], tx.pos[1]];
             return (
               <Show when={ed.inView(tx.range, sel()) && !ed.isEditingText(tx.id)}>
                 {(() => {
-                  const g = () => ed.liveGeom("text", tx.id);
+                  const g = () => ed.liveGeom("text", tx.id, baseGeom);
                   const p = () => ed.px({ x: g()[0], y: g()[1] });
                   const fs = () => ed.liveFont(tx.id, tx.font_size) * ed.stage().h;
                   const box = () => textBox(tx, fs());
                   const wbox = () => box().w;
                   return (
                     <g
-                      opacity={ed.isGhost(tx.range, sel()) ? 0.35 : 1}
+                      opacity={ed.annOpacity(tx.range, sel())}
                       style={{ cursor: sel() ? "move" : undefined }}
                     >
                       <Show when={tx.badge}>
@@ -546,8 +566,10 @@ export default function Stage() {
               <g
                 class="focus-reticle"
                 onPointerDown={ed.onFocusDown}
-                onPointerMove={ed.onFocusMove}
-                onPointerUp={() => void ed.onFocusUp()}
+                onPointerMove={focusMoveFramed}
+                onPointerUp={(e) => void ed.onFocusUp(e)}
+                onPointerCancel={ed.onFocusCancel}
+                onLostPointerCapture={() => void ed.onFocusUp()}
               >
                 <circle class="ring-back" cx={p().x} cy={p().y} r={16} />
                 <line class="line-back" x1={p().x - 26} y1={p().y} x2={p().x - 10} y2={p().y} />

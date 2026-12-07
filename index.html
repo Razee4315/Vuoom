@@ -76,7 +76,6 @@
         justify-content: center;
         gap: 22px;
         background: var(--splash-bg, #110f0e);
-        transition: opacity 0.14s cubic-bezier(0.3, 0, 1, 1);
       }
       #splash.hide {
         opacity: 0;
@@ -85,22 +84,13 @@
       #splash svg {
         width: 64px;
         height: 64px;
-        animation: splash-breathe 1.8s ease-in-out infinite;
       }
       #splash svg path {
         stroke: var(--splash-ink, #f6efe5);
       }
-      @keyframes splash-breathe {
-        50% {
-          opacity: 0.6;
-        }
-      }
-      @media (prefers-reduced-motion: reduce) {
-        #splash {
-          transition: none;
-        }
-        #splash svg {
-          animation: none;
+      @media (prefers-reduced-motion: no-preference) {
+        :root:not([data-motion="reduced"]) #splash {
+          transition: opacity 0.14s cubic-bezier(0.3, 0, 1, 1);
         }
       }
     </style>

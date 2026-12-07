@@ -1,3 +1,5 @@
+import { onCleanup } from "solid-js";
+
 // Interaction-scheduling utilities shared by the editor's gesture paths.
 // These exist so controls acknowledge input immediately and never drop a final value,
 // regardless of how slow the engine round-trip is.
@@ -36,16 +38,33 @@ export function createSyncSlot<T>() {
 export function createPointerFrame() {
   let raf = 0;
   let latest: PointerEvent | null = null;
-  return (handler: (e: PointerEvent) => void): ((e: PointerEvent) => void) => {
-    return (e: PointerEvent) => {
-      latest = e;
-      if (raf) return;
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        const cur = latest;
-        latest = null;
-        if (cur) handler(cur);
-      });
-    };
+  let run: ((e: PointerEvent) => void) | null = null;
+  const cancel = () => {
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+    latest = null;
+    run = null;
   };
+  const flush = (e?: PointerEvent, fallbackHandler?: (ev: PointerEvent) => void) => {
+    const event = e ?? latest;
+    const handler = run ?? fallbackHandler;
+    cancel();
+    if (event && handler && !document.hidden) handler(event);
+  };
+  const pending = () => raf !== 0 || latest !== null;
+  const schedule = (handler: (e: PointerEvent) => void) => (e: PointerEvent) => {
+    if (document.hidden) return;
+    latest = e;
+    run = handler;
+    if (!raf) raf = requestAnimationFrame(() => flush());
+  };
+  const onVisibility = () => {
+    if (document.hidden) cancel();
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+  onCleanup(() => {
+    cancel();
+    document.removeEventListener("visibilitychange", onVisibility);
+  });
+  return Object.assign(schedule, { flush, cancel, pending });
 }

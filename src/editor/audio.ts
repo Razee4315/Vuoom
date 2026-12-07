@@ -10,7 +10,7 @@
 // Voice clean-up (noise removal, even volume) changes the audio itself: the engine
 // processes the track on demand, so toggling it (or undoing a toggle) re-fetches that
 // track while the old one keeps playing.
-import { createSignal, onCleanup } from "solid-js";
+import { createMemo, createSignal, onCleanup } from "solid-js";
 import { invoke } from "../bridge";
 import { t } from "../i18n";
 import type { AudioKind, AudioTrack } from "../types";
@@ -24,6 +24,8 @@ export interface TrackData {
   buffer: AudioBuffer;
   /** Peak absolute level per 1/PEAK_RATE s, 0..1. */
   peaks: Float32Array;
+  /** RMS energy level per 1/PEAK_RATE s, 0..1 (for studio two-tone waveform bars). */
+  rms: Float32Array;
 }
 
 interface Voice {
@@ -35,19 +37,33 @@ interface Voice {
   rate: number;
 }
 
-/** Peak level per bucket across all channels. */
-export function computePeaks(buf: AudioBuffer): Float32Array {
-  const out = new Float32Array(Math.max(1, Math.ceil(buf.duration * PEAK_RATE)));
+/** Peak and RMS levels per bucket across all channels in a single pass. */
+export function computeWaveform(buf: AudioBuffer): { peaks: Float32Array; rms: Float32Array } {
+  const n = Math.max(1, Math.ceil(buf.duration * PEAK_RATE));
+  const peaks = new Float32Array(n);
+  const sumSq = new Float32Array(n);
+  const counts = new Uint32Array(n);
   const per = buf.sampleRate / PEAK_RATE;
   for (let c = 0; c < buf.numberOfChannels; c++) {
     const ch = buf.getChannelData(c);
     for (let i = 0; i < ch.length; i++) {
-      const b = Math.min(out.length - 1, Math.floor(i / per));
+      const b = Math.min(n - 1, Math.floor(i / per));
       const v = Math.abs(ch[i]);
-      if (v > out[b]) out[b] = v;
+      if (v > peaks[b]) peaks[b] = v;
+      sumSq[b] += v * v;
+      counts[b]++;
     }
   }
-  return out;
+  const rms = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    rms[i] = counts[i] > 0 ? Math.sqrt(sumSq[i] / counts[i]) : 0;
+  }
+  return { peaks, rms };
+}
+
+/** Peak level per bucket across all channels. */
+export function computePeaks(buf: AudioBuffer): Float32Array {
+  return computeWaveform(buf).peaks;
 }
 
 export const trackLabel = (k: AudioKind) => (k === "mic" ? t("Microphone") : t("System sound"));
@@ -98,6 +114,7 @@ export function createAudio(opts: { onEdit: () => void }) {
     gen++;
     refetches.clear();
     stop();
+    voices.clear();
     document.removeEventListener("visibilitychange", onVisibility);
     if (ctx) {
       void ctx.close().catch(() => undefined);
@@ -110,7 +127,8 @@ export function createAudio(opts: { onEdit: () => void }) {
     try {
       const bytes = await invoke<ArrayBuffer>("audio_track", { kind });
       const buffer = await c.decodeAudioData(bytes);
-      return { buffer, peaks: computePeaks(buffer) };
+      const { peaks, rms } = computeWaveform(buffer);
+      return { buffer, peaks, rms };
     } catch {
       return null;
     }
@@ -179,12 +197,22 @@ export function createAudio(opts: { onEdit: () => void }) {
     }
   };
 
+  const audible = createMemo(() => tracks().some(tr => effectiveGain(tr) > 0 && !!data()[tr.kind]));
+  const clock = () => audible() && ctx?.state === "running" ? ctx.currentTime : null;
+  let resuming: Promise<void> | null = null;
+  const prime = () => {
+    if (!tracks().some(tr => effectiveGain(tr) > 0) || document.hidden) return;
+    const c = context();
+    if (c?.state !== "suspended" || resuming) return;
+    resuming = c.resume().catch(() => undefined).finally(() => { resuming = null; });
+  };
+
   /**
    * Keep playback in step with the playhead. `t` is the playhead (source seconds), `speed`
    * the clip's speed factor there and `rate` the preview rate.
    */
-  const sync = (playing: boolean, t: number, speed: number, rate: number) => {
-    if (!playing || document.hidden || Math.abs(speed - 1) > 1e-6 || tracks().length === 0) {
+  const sync = (playing: boolean, t: number, speed: number, rate: number, boundary: number, restart: boolean) => {
+    if (!playing || document.hidden || Math.abs(speed - 1) > 1e-6 || !audible()) {
       stop();
       return;
     }
@@ -193,7 +221,7 @@ export function createAudio(opts: { onEdit: () => void }) {
     // A suspended context's clock stands still; scheduling against it would restart every
     // track each frame. Ask it to run and pick up on a later tick.
     if (c.state !== "running") {
-      void c.resume();
+      prime();
       return;
     }
     for (const tr of tracks()) {
@@ -209,16 +237,16 @@ export function createAudio(opts: { onEdit: () => void }) {
       v.gain.gain.value = effectiveGain(tr);
       const pos = t - tr.offset;
       const heard = v.src ? v.startPos + (c.currentTime - v.startCtx) * v.rate : Number.NaN;
-      if (v.src && v.rate === rate && Math.abs(heard - pos) <= RESYNC) continue;
+      if (!restart && v.src && v.rate === rate && Math.abs(heard - pos) <= RESYNC) continue;
       stopVoice(v);
-      if (pos >= d.buffer.duration) continue;
+      const length = Math.min(d.buffer.duration, boundary - tr.offset) - Math.max(0, pos);
+      if (length <= 0 || effectiveGain(tr) === 0) continue;
       const src = c.createBufferSource();
       src.buffer = d.buffer;
       src.playbackRate.value = rate;
       src.connect(v.gain);
       // Before the track's first sample: start it late instead of mid-buffer.
-      if (pos < 0) src.start(c.currentTime - pos / rate, 0);
-      else src.start(c.currentTime, pos);
+      src.start(c.currentTime + Math.max(0, -pos) / rate, Math.max(0, pos), length);
       v.src = src;
       v.startCtx = c.currentTime;
       v.startPos = pos;
@@ -269,9 +297,8 @@ export function createAudio(opts: { onEdit: () => void }) {
     sync,
     stop,
     /** Wake the audio output from a user gesture (the Play click), per autoplay rules. */
-    prime: () => {
-      if (tracks().length > 0) void context()?.resume();
-    },
+    prime,
+    clock,
     setGain: (kind: AudioKind, gain: number) => update(kind, { gain }),
     toggleMute: (kind: AudioKind) => {
       const t = tracks().find((x) => x.kind === kind);

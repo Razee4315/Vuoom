@@ -1,11 +1,12 @@
 // Visual crop editing on the stage: drag inside to move, drag a handle to resize, lock an
 // aspect ratio, step with arrow keys or numeric X/Y/W/H fields, then Apply (Enter) or Cancel (Esc).
-import { createSignal, For, onMount } from "solid-js";
+import { createSignal, For, onCleanup, onMount } from "solid-js";
 import { useEditor } from "../editor/context";
 import type { Editor } from "../editor/createEditor";
 import { t } from "../i18n";
 import { Icon } from "../icons";
 import ScrubField from "../ScrubField";
+import { createPointerFrame } from "../sync";
 import type { CropRect } from "../types";
 import { Seg } from "../ui";
 
@@ -102,23 +103,53 @@ export default function CropEditor(props: { lock: number | null; sourcePx: { w: 
   const ed = useEditor();
   const r = () => ed.cropDraft();
 
+  const frameCrop = createPointerFrame();
   let drag: { hx: number; hy: number; start: { x: number; y: number }; orig: CropRect } | null = null;
-  const onDown = (hx: number, hy: number) => (e: PointerEvent) => {
-    e.stopPropagation();
-    e.preventDefault();
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
-    drag = { hx, hy, start: ed.norm(e), orig: { ...r() } };
-  };
-  const onMove = (e: PointerEvent) => {
+  const applyMove = (e: PointerEvent) => {
     if (!drag) return;
     const p = ed.norm(e);
     const { hx, hy, orig } = drag;
     const next = applyCropDelta(orig, hx, hy, p.x - drag.start.x, p.y - drag.start.y, props.lock, ed.frameAspect());
     if (next) ed.setCropDraft(next);
   };
-  const onUp = () => {
-    drag = null;
+  const onDown = (hx: number, hy: number) => (e: PointerEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    frameCrop.cancel();
+    try {
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic/inactive pointer: drag still tracks via bubbling */
+    }
+    ed.captureStageRect();
+    drag = { hx, hy, start: ed.norm(e), orig: { ...r() } };
   };
+  const onMove = frameCrop(applyMove);
+  const onUp = (e: PointerEvent) => {
+    if (!drag) {
+      frameCrop.cancel();
+      ed.clearStageRect();
+      return;
+    }
+    frameCrop.flush(e, applyMove);
+    drag = null;
+    ed.clearStageRect();
+  };
+  const onCancel = () => {
+    frameCrop.cancel();
+    drag = null;
+    ed.clearStageRect();
+  };
+  const onLostCapture = () => {
+    if (!drag) return;
+    frameCrop.flush();
+    drag = null;
+    ed.clearStageRect();
+  };
+  onCleanup(() => {
+    drag = null;
+    ed.clearStageRect();
+  });
   const onArrowKey = (hx: number, hy: number) => (e: KeyboardEvent) => {
     let dx = 0;
     let dy = 0;
@@ -144,7 +175,13 @@ export default function CropEditor(props: { lock: number | null; sourcePx: { w: 
     hx === 0 ? "ns-resize" : hy === 0 ? "ew-resize" : hx === hy ? "nwse-resize" : "nesw-resize";
 
   return (
-    <div class="crop-editor" onPointerMove={onMove} onPointerUp={onUp} onLostPointerCapture={onUp}>
+    <div
+      class="crop-editor"
+      onPointerMove={onMove}
+      onPointerUp={onUp}
+      onPointerCancel={onCancel}
+      onLostPointerCapture={onLostCapture}
+    >
       {/* Four bounded dim rectangles around the crop area (zero 100vmax spread shadow). */}
       <div class="crop-dim" aria-hidden="true" style={{ left: "0", top: "0", right: "0", height: pct(r().y) }} />
       <div class="crop-dim" aria-hidden="true" style={{ left: "0", top: pct(r().y + r().h), right: "0", bottom: "0" }} />

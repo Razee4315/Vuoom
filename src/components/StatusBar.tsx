@@ -11,13 +11,17 @@ import { Menu } from "../ui";
 export default function StatusBar() {
   const ed = useEditor();
   const isError = () => ed.statusKind() === "error";
-  const isBusy = () => ed.statusKind() === "busy" || ed.playing();
+  // Busy means real work in flight; playback is not work, so it gets a calm static dot.
+  const isBusy = () => ed.statusKind() === "busy";
+  const isPlaying = () => !isBusy() && ed.playing();
   return (
     <footer class="statusbar">
       <span class="sb-status" classList={{ error: isError() }} role="status" aria-live="polite">
         <Show
           when={isError()}
-          fallback={<span class="sb-dot" classList={{ busy: isBusy() }} aria-hidden="true" />}
+          fallback={
+            <span class="sb-dot" classList={{ busy: isBusy(), playing: isPlaying() }} aria-hidden="true" />
+          }
         >
           <Icon name="warning" size={12} class="sb-err-icon" />
         </Show>

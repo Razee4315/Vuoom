@@ -172,6 +172,7 @@ export default function RecordOverlay(props: {
   // Live "director's monitor": the backend streams a zoom-tracked preview to this canvas.
   const preview = createPreviewClient();
   const [canvas, setCanvas] = createSignal<HTMLCanvasElement | undefined>();
+  const [docHidden, setDocHidden] = createSignal(document.hidden);
   let shotEl: HTMLImageElement | undefined;
 
   // Physical px per CSS px. The backdrop screenshot is an exact pixel map of the recorded
@@ -340,10 +341,12 @@ export default function RecordOverlay(props: {
   // Toggling Mini Bar disconnects the WebSocket and cancels rAF work; toggling Live
   // Preview back on attaches the newly mounted canvas immediately. During countdown the
   // still is painted after `connect()` settles (the mock client resets on connect).
+  // While the window is hidden (minimized / occluded) the monitor stream is released so no
+  // frames are decoded or painted; capture, the elapsed clock and the stop hotkey carry on.
   createEffect(() => {
     const p = phase();
     const el = canvas();
-    const active = (p === "countdown" || p === "recording") && prefs.livePreview();
+    const active = (p === "countdown" || p === "recording") && prefs.livePreview() && !docHidden();
     if (!active || !el) {
       preview.disconnect();
       return;
@@ -570,9 +573,23 @@ export default function RecordOverlay(props: {
     setSel(clampToView({ x, y, w, h }));
   };
 
+  // Region drags are coalesced to one update per frame: pointermove only records the latest
+  // position, a single rAF applies it, and pointerup commits the exact release point so the
+  // final rectangle never lags the cursor.
+  let movePending: { x: number; y: number } | null = null;
+  let moveRaf = 0;
+  let dragMoved = false;
+  const cancelMoveFrame = () => {
+    if (moveRaf) cancelAnimationFrame(moveRaf);
+    moveRaf = 0;
+    movePending = null;
+  };
+
   const onDown = (e: PointerEvent) => {
     if (phase() !== "select" || preset().ratio === "full" || props.target?.kind === "window") return;
     touched = true;
+    cancelMoveFrame();
+    dragMoved = false;
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
     const hit = hitTest(e.clientX, e.clientY);
     if (hit.mode === "new") {
@@ -591,18 +608,14 @@ export default function RecordOverlay(props: {
     setCursor(cursorFor(hit));
   };
 
-  const onMove = (e: PointerEvent) => {
-    if (!drag) {
-      // Idle hover: show what a press here would do.
-      if (phase() === "select" && preset().ratio !== "full") setCursor(cursorFor(hitTest(e.clientX, e.clientY)));
-      return;
-    }
+  const applyMove = (clientX: number, clientY: number) => {
+    if (!drag) return;
     if (drag.mode === "new") {
       // Held to the display, and a fixed shape is fitted to the room there is: a region
       // hanging off the edge is clamped by the capture, and would lose its shape.
       const ratio = preset().ratio;
-      const px = Math.min(Math.max(e.clientX, 0), window.innerWidth);
-      const py = Math.min(Math.max(e.clientY, 0), window.innerHeight);
+      const px = Math.min(Math.max(clientX, 0), window.innerWidth);
+      const py = Math.min(Math.max(clientY, 0), window.innerHeight);
       const up = py < drag.py0;
       let w = Math.abs(px - drag.px0);
       let h = Math.abs(py - drag.py0);
@@ -613,13 +626,35 @@ export default function RecordOverlay(props: {
       setSel({ x: px < drag.px0 ? drag.px0 - w : drag.px0, y: up ? drag.py0 - h : drag.py0, w, h });
     } else if (drag.mode === "move") {
       const r0 = drag.rect0;
-      setSel(clampToView({ x: r0.x + (e.clientX - drag.px0), y: r0.y + (e.clientY - drag.py0), w: r0.w, h: r0.h }));
+      setSel(clampToView({ x: r0.x + (clientX - drag.px0), y: r0.y + (clientY - drag.py0), w: r0.w, h: r0.h }));
     } else {
-      resizeRect(e.clientX, e.clientY);
+      resizeRect(clientX, clientY);
     }
   };
 
-  const onUp = () => {
+  const flushMove = () => {
+    moveRaf = 0;
+    const p = movePending;
+    movePending = null;
+    if (p) applyMove(p.x, p.y);
+  };
+
+  const onMove = (e: PointerEvent) => {
+    if (!drag) {
+      // Idle hover: show what a press here would do.
+      if (phase() === "select" && preset().ratio !== "full") setCursor(cursorFor(hitTest(e.clientX, e.clientY)));
+      return;
+    }
+    dragMoved = true;
+    movePending = { x: e.clientX, y: e.clientY };
+    if (!moveRaf) moveRaf = requestAnimationFrame(flushMove);
+  };
+
+  const onUp = (e: PointerEvent) => {
+    // Commit the exact release point synchronously, dropping any frame still queued.
+    cancelMoveFrame();
+    if (drag && dragMoved) applyMove(e.clientX, e.clientY);
+    dragMoved = false;
     // A near-zero "new" drag (a stray click outside the region) clears the selection rather
     // than leaving a sliver; a real drag/resize/move keeps its result for further adjustment.
     if (drag?.mode === "new") {
@@ -794,6 +829,7 @@ export default function RecordOverlay(props: {
     onCleanup(() => window.removeEventListener("resize", onResize));
     window.addEventListener("keydown", onKey);
     const onVisibility = () => {
+      setDocHidden(document.hidden);
       if (document.hidden) {
         stopTimer();
       } else if (phase() === "recording" && !paused()) {
@@ -813,6 +849,7 @@ export default function RecordOverlay(props: {
       void unlistenStop.then((un) => un());
       clearCountdown();
       stopTimer();
+      cancelMoveFrame();
       preview.disconnect();
     });
   });
@@ -937,7 +974,7 @@ export default function RecordOverlay(props: {
     <Show
       when={phase() === "select" || phase() === "preparing"}
       fallback={
-        <div class="rec-panel-root">
+        <div class="rec-panel-root" data-theme="tungsten">
           <span class="sr-only" role="status" aria-live="polite">
             {liveStatus()}
           </span>
@@ -1259,6 +1296,7 @@ export default function RecordOverlay(props: {
     >
       <div
         class="sel-root"
+        data-theme="tungsten"
         classList={{ full: preset().ratio === "full" || windowMode() }}
         ref={(el) => {
           selRootEl = el;
@@ -1269,6 +1307,8 @@ export default function RecordOverlay(props: {
         onPointerMove={onMove}
         onPointerUp={onUp}
         onPointerCancel={() => {
+          cancelMoveFrame();
+          dragMoved = false;
           drag = null;
         }}
       >

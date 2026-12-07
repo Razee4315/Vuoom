@@ -304,7 +304,7 @@
     align-items: flex-end;
     height: 54px;
     padding: 7px 0 0 7px;
-    border-radius: 6px;
+    border-radius: var(--r-sm);
     overflow: hidden;
     background: var(--backdrop);
     border: 1px solid color-mix(in srgb, var(--line) 45%, transparent);
@@ -677,10 +677,10 @@
   .welcome h2 {
     max-width: 420px;
     margin: 16px 0 6px;
-    font-size: 24px;
-    font-weight: 700;
-    letter-spacing: -0.025em;
-    line-height: 1.2;
+    font-size: var(--fs-xl);
+    font-weight: var(--fw-bold);
+    letter-spacing: -0.02em;
+    line-height: 26px;
   }
   .welcome > p {
     margin: 0;
@@ -702,7 +702,11 @@
     border: 1px solid var(--hairline);
     background: var(--panel-2);
     text-align: left;
-    animation: rise var(--dur-normal) var(--ease-enter) both;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .welcome-step {
+      animation: rise var(--dur-normal) var(--ease-enter) both;
+    }
   }
   .welcome-step-icon {
     display: grid;
@@ -942,8 +946,8 @@
   }
   .ring span {
     position: relative;
-    font-size: 24px;
-    font-weight: 700;
+    font-size: var(--fs-xl);
+    font-weight: var(--fw-bold);
     font-variant-numeric: tabular-nums;
   }
   .ring.done {

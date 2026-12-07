@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check src",
     "check:i18n": "node scripts/check-i18n.mjs",
+    "check:tokens": "node scripts/check-tokens.mjs",
     "serve": "vite preview",
     "tauri": "tauri"
   },

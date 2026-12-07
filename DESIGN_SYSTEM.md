@@ -188,7 +188,7 @@ Minimum contrast ratio (`CR = (L1 + 0.05) / (L2 + 0.05)`) across ALL six surface
 
 Consolidate `src/ui.tsx` + stylesheets around:
 - **Actions & Pickers:** `Button`, `IconButton`, `PickerTrigger` (one unified size scale: `28px` compact, `32px` standard, `36px` modal primary)
-- **Navigation & Selection:** `Seg` (replaces `.toggle-group`, `.crop-grid`, `.crop-locks`, `.hud-seg`), `Tabs`, `Toolbar` (sharing `createRovingTabindex`), `ChoiceCard`, `ActionCard`
+- **Navigation & Selection:** `Seg` (replaces `.toggle-group`, `.crop-grid`, `.crop-locks`, `.hud-seg`), `Tabs`, `Toolbar` (sharing `createRovingTabindex`), `ChoiceCard`
 - **Forms & Inputs:** `Field` (associated `<label>` + keyboard-accessible hint), `Section`, `Input`, `Select`, `Switch` (`>= 24px` hit wrapper), `Slider` (`>= 24px` hit track), `ScrubField` (`tabular-nums`), `SwatchGroup` (`aria-pressed` + `:has(:focus-visible)` ring)
 - **Containers & Feedback:** `Modal` / `ModalHeader` / `ModalBody` / `ModalFooter` (via hardened `dialogA11y` with `inert` + safe opener return), `Island`, `Menu` / `ContextMenu`, `Tooltip`, `Toast`, `Kbd`, `EmptyState`, `Banner`, `Progress`, `Skeleton`
 

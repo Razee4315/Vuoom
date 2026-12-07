@@ -30,6 +30,10 @@
     --t-audio: #71d2c5;
     --t-box: #ffda82;
     --t-caption: #b7d996;
+    --t-pen: #dcc6a8;
+
+    /* Playhead: ink needle with a dark keyline so it reads over bright clips and tints. */
+    --playhead-key: var(--key-dark);
 
     --stage-bg: #181818;
     --stage-dot: #303030;
@@ -38,6 +42,11 @@
     --shadow-panel: inset 0 1px 0 var(--rim), 0 2px 8px rgba(0, 0, 0, 0.16);
     --shadow-pop: inset 0 1px 0 var(--rim), 0 4px 12px rgba(0, 0, 0, 0.24);
     --shadow-stage: 0 12px 32px rgba(0, 0, 0, 0.32);
+    --shadow-tip: 0 4px 12px rgba(0, 0, 0, 0.24);
+    --shadow-chip: 0 1px 4px rgba(0, 0, 0, 0.35);
+    --shadow-thumb: 0 3px 8px rgba(0, 0, 0, 0.4);
+    --shadow-hud-drop: 0 12px 32px rgba(0, 0, 0, 0.55);
+    --shadow-hud: inset 0 1px 0 var(--rim), var(--shadow-hud-drop);
   }
 
   [data-theme="daylight"],
@@ -56,6 +65,10 @@
     --t-audio: #156156;
     --t-box: #6d5300;
     --t-caption: #426523;
+    --t-pen: #5e4a33;
+
+    /* Playhead: ink needle with a light keyline so it stays crisp over dark tints. */
+    --playhead-key: var(--key-light);
 
     --stage-bg: #d8d8d8;
     --stage-dot: #c3c3c3;
@@ -64,6 +77,11 @@
     --shadow-panel: inset 0 1px 0 var(--rim), 0 1px 2px rgba(20, 16, 12, 0.08);
     --shadow-pop: inset 0 1px 0 var(--rim), 0 4px 12px rgba(20, 16, 12, 0.14);
     --shadow-stage: 0 8px 24px rgba(20, 16, 12, 0.14);
+    --shadow-tip: 0 4px 12px rgba(20, 16, 12, 0.18);
+    --shadow-chip: 0 1px 3px rgba(20, 16, 12, 0.22);
+    --shadow-thumb: 0 2px 6px rgba(20, 16, 12, 0.28);
+    --shadow-hud-drop: 0 8px 24px rgba(20, 16, 12, 0.2);
+    --shadow-hud: inset 0 1px 0 var(--rim), var(--shadow-hud-drop);
   }
 
   /* ── Palette 1: Tungsten Darkroom (default dark) ────────────────────────── */
@@ -218,6 +236,28 @@
     --record-ring: color-mix(in srgb, var(--record-text) 35%, transparent);
     --ok-soft: color-mix(in srgb, var(--ok) 14%, transparent);
     --warn-soft: color-mix(in srgb, var(--warn) 14%, transparent);
+
+    /* Playhead needle: the selection ink, never capture crimson. */
+    --playhead: var(--ink);
+
+    /* Theme-invariant Stage keylines & scrims. These sit over arbitrary footage (not chrome),
+       so they never follow the palette: a black/white double keyline holds on light and dark
+       frames alike. */
+    --key-dark: #0d0d0d;
+    --key-light: #ffffff;
+    --scrim: rgba(0, 0, 0, 0.55);
+    --scrim-strong: rgba(0, 0, 0, 0.78);
+    --sel-glow: rgba(0, 0, 0, 0.18);
+    --text-sel: rgba(255, 198, 128, 0.42);
+
+    /* Miniature window / footage tones for preset thumbnails (frame cards, backdrop tiles,
+       click-effect previews): neutral, theme-invariant, derived from the keylines. */
+    --thumb-bar: color-mix(in srgb, var(--key-dark) 12%, var(--key-light));
+    --thumb-page: color-mix(in srgb, var(--key-dark) 4%, var(--key-light));
+    --thumb-dot: color-mix(in srgb, var(--key-dark) 32%, var(--key-light));
+    --thumb-shade: rgba(0, 0, 0, 0.5);
+    --thumb-dark: color-mix(in srgb, var(--key-dark) 94%, var(--key-light));
+    --thumb-light: color-mix(in srgb, var(--key-light) 90%, var(--key-dark));
   }
 
   /* ── Global scale, typography, spacing, radii & motion tokens ──────────── */

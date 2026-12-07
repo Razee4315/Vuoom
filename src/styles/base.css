@@ -535,7 +535,7 @@
     border-radius: 50%;
     background: var(--text);
     border: 3px solid var(--panel);
-    box-shadow: 0 0 0 1px var(--line-strong), 0 1px 4px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 0 0 1px var(--line-strong), var(--shadow-chip);
     transition: transform var(--dur-instant) var(--ease-standard);
   }
   .slider input[type="range"]:hover::-webkit-slider-thumb {
@@ -702,8 +702,8 @@
     width: 64px;
     height: 4px;
     overflow: hidden;
-    border-radius: 999px;
-    background: rgba(128, 128, 128, 0.28);
+    border-radius: var(--r-full);
+    background: color-mix(in srgb, var(--line) 35%, transparent);
   }
   .meter-fill {
     position: absolute;
@@ -837,7 +837,7 @@
     line-height: 1.35;
     pointer-events: none;
     transform: translate(-50%, -100%);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+    box-shadow: var(--shadow-tip);
     animation: tip-in var(--dur-fast) var(--ease-enter);
   }
   .tooltip.below {
@@ -845,7 +845,7 @@
   }
   .tooltip-kbd {
     padding: 1px 5px;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     background: color-mix(in srgb, var(--ink-text) 14%, transparent);
     font-size: var(--fs-2xs);
     letter-spacing: 0.03em;
@@ -989,14 +989,22 @@
     color: var(--record-text);
   }
 
-  /* Color swatches: round chips at a fixed size, wrapping with room for selection/focus rings. */
+  /* Color swatches (SwatchGroup in ui.tsx): round chips, or 44×28 backdrop tiles. Selected
+     and focus-visible are separate signals: selected draws a double ring (panel gap + ink)
+     plus a check glyph; keyboard focus adds an offset outline beyond it. The inset --line
+     edge stays on in every state so light and dark chips keep a 3:1 boundary in all themes. */
   .swatches {
     display: flex;
     flex-wrap: wrap;
     gap: 9px;
-    padding: 3px;
+    padding: 6px;
+  }
+  .swatches-tiles {
+    gap: 8px;
   }
   .swatch {
+    --swatch-edge: inset 0 0 0 1px var(--line);
+    --swatch-ring: var(--shadow-chip);
     position: relative;
     display: grid;
     place-items: center;
@@ -1007,14 +1015,10 @@
     border: 0;
     border-radius: 50%;
     color: var(--muted);
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent),
-      0 1px 3px rgba(0, 0, 0, 0.22);
+    box-shadow: var(--swatch-edge), var(--swatch-ring);
     outline: 2px solid transparent;
-    outline-offset: 2px;
-    transition:
-      transform var(--dur-fast) var(--ease-standard),
-      outline-color var(--dur-fast) var(--ease-standard);
+    outline-offset: 4px;
+    transition: transform var(--dur-fast) var(--ease-standard);
   }
   .swatch:hover {
     transform: scale(1.1);
@@ -1024,18 +1028,55 @@
   }
   .swatch.on,
   .swatch[aria-pressed="true"] {
-    outline-color: var(--ink);
+    --swatch-ring: 0 0 0 2px var(--panel), 0 0 0 4px var(--ink);
   }
   .swatch:focus-visible {
-    box-shadow: none;
     outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
+    outline-offset: 4px;
+    box-shadow: var(--swatch-edge), var(--swatch-ring);
+  }
+  .swatch-check {
+    display: grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--ink);
+    color: var(--ink-text);
+    box-shadow: 0 0 0 1.5px var(--panel);
+    pointer-events: none;
   }
   .swatch-picture {
     background: var(--raised);
   }
   .swatch-picture:hover {
     color: var(--text);
+  }
+
+  /* Backdrop tiles: a studio miniature of the real gradient with a window-card silhouette. */
+  .swatch.swatch-tile {
+    width: 44px;
+    height: 28px;
+    border-radius: var(--r-xs);
+  }
+  .swatch.swatch-tile:hover {
+    transform: scale(1.05);
+  }
+  .swatch-tile-card {
+    position: absolute;
+    top: 24%;
+    right: 22%;
+    bottom: 16%;
+    left: 22%;
+    border-radius: 2px;
+    background: linear-gradient(var(--thumb-bar) 0 3px, var(--thumb-page) 3px 100%);
+    box-shadow: var(--shadow-thumb);
+    pointer-events: none;
+  }
+  .swatch-tile .swatch-check {
+    position: absolute;
+    top: -6px;
+    right: -6px;
   }
 
   /* ── consolidated UI primitives ───────────────────────────────────────── */
@@ -1128,8 +1169,7 @@
     color: var(--ok);
   }
 
-  .choice-card,
-  .action-card {
+  .choice-card {
     display: flex;
     align-items: center;
     gap: var(--s-3);
@@ -1145,13 +1185,11 @@
       border-color var(--dur-fast) var(--ease-standard),
       transform var(--dur-instant) var(--ease-standard);
   }
-  .choice-card:hover:not(:disabled),
-  .action-card:hover:not(:disabled) {
+  .choice-card:hover:not(:disabled) {
     background: var(--raised);
     border-color: var(--line-strong);
   }
-  .choice-card:active:not(:disabled),
-  .action-card:active:not(:disabled) {
+  .choice-card:active:not(:disabled) {
     background: var(--active);
     transform: scale(0.985);
   }
@@ -1160,8 +1198,7 @@
     box-shadow: inset 0 0 0 1px var(--ink);
     background: var(--raised);
   }
-  .choice-card-icon,
-  .action-card-icon {
+  .choice-card-icon {
     display: grid;
     place-items: center;
     width: 36px;
@@ -1171,35 +1208,20 @@
     background: var(--hover);
     color: var(--text);
   }
-  .action-card.primary {
-    border-color: color-mix(in srgb, var(--record-text) 42%, var(--line-2));
-  }
-  .action-card.primary .action-card-icon,
-  .action-card:hover:not(:disabled) .action-card-icon {
-    background: var(--record-soft);
-    color: var(--record-text);
-  }
-  .choice-card-text,
-  .action-card-text {
+  .choice-card-text {
     display: flex;
     flex-direction: column;
     gap: 2px;
     flex: 1;
     min-width: 0;
   }
-  .choice-card-text strong,
-  .action-card-text strong {
+  .choice-card-text strong {
     font-size: var(--fs-md);
     font-weight: 600;
   }
-  .choice-card-text small,
-  .action-card-text small {
+  .choice-card-text small {
     font-size: var(--fs-xs);
     color: var(--muted);
     line-height: 1.35;
-  }
-  .action-card-end {
-    flex: none;
-    color: var(--faint);
   }
 }

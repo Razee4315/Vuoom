@@ -1,8 +1,9 @@
 // Shared UI primitives: the consolidated component grammar every Vuoom screen builds from.
 // Actions, segmented controls, switches, sliders, sections, fields, roving focus helpers,
-// modals, floating islands, banners, empty states, skeletons, choice/action cards, menus, tooltips, toasts.
+// modals, floating islands, banners, empty states, skeletons, choice cards, swatch groups, menus,
+// tooltips, toasts.
 
-import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, Index, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { dialogA11y } from "./dialog";
 import { t } from "./i18n";
@@ -282,14 +283,24 @@ export function Section(props: {
     return q.split(/\s+/).every((w) => hay.includes(w));
   };
   const open = () => (sectionQuery() ? matches() : sectionOpen(props.id, props.defaultOpen ?? true));
+  // Set only by a user toggle, cleared when the reveal finishes: a remount (new selection)
+  // shows the body at rest instead of replaying the entrance.
+  const [revealing, setRevealing] = createSignal(false);
   return (
-    <section class="sect" classList={{ open: open(), "sect-miss": !matches() }} data-sect={props.id}>
+    <section
+      class="sect"
+      classList={{ open: open(), revealing: revealing(), "sect-miss": !matches() }}
+      data-sect={props.id}
+    >
       <header class="sect-head">
         <button
           type="button"
           class="sect-toggle"
           aria-expanded={open()}
-          onClick={() => toggleSection(props.id, props.defaultOpen ?? true)}
+          onClick={() => {
+            toggleSection(props.id, props.defaultOpen ?? true);
+            setRevealing(open());
+          }}
         >
           <Icon name="chevronRight" size={12} class="sect-chev" />
           <Show when={props.icon}>
@@ -302,7 +313,13 @@ export function Section(props: {
         </Show>
       </header>
       <div class="sect-body-wrap">
-        <div class="sect-body" ref={body}>
+        <div
+          class="sect-body"
+          ref={body}
+          onAnimationEnd={(e) => {
+            if (e.target === e.currentTarget) setRevealing(false);
+          }}
+        >
           {props.children}
         </div>
       </div>
@@ -524,38 +541,67 @@ export function ChoiceCard(props: {
   );
 }
 
-/** Command / capture launcher card with leading icon, copy, and trailing affordance. */
-export function ActionCard(props: {
-  icon?: JSX.Element;
-  title: string;
-  subtitle?: string;
-  trailing?: JSX.Element;
-  primary?: boolean;
-  disabled?: boolean;
-  onClick: () => void;
+/** Roving swatch picker: one Tab stop (the selected swatch), Arrow/Home/End to move between
+ *  chips, `aria-pressed` + a crisp check glyph for the selected state, kept visually distinct
+ *  from the `:focus-visible` outline. `tile` renders 44×28 studio miniatures (backdrops) with a
+ *  tiny window-card silhouette instead of round color chips. Extra controls (custom color,
+ *  picture) go in `children` and join the arrow-key order. */
+export function SwatchGroup<T>(props: {
+  label: string;
+  options: readonly T[];
+  selected: (v: T) => boolean;
+  onSelect: (v: T) => void;
+  /** CSS paint for the chip (solid color or gradient). */
+  paint: (v: T) => string;
+  /** Accessible name of each chip. */
+  name: (v: T) => string;
+  tip?: (v: T) => string;
+  tile?: boolean;
   class?: string;
+  children?: JSX.Element;
 }): JSX.Element {
+  let root: HTMLDivElement | undefined;
+  const onKey = createRovingTabindex(() => root, "button.swatch, .swatch > input", { orientation: "horizontal" });
+  const tabStop = () => Math.max(0, props.options.findIndex((o) => props.selected(o)));
   return (
-    <button
-      type="button"
-      class={`action-card ${props.class ?? ""}`}
-      classList={{ primary: !!props.primary }}
-      disabled={props.disabled}
-      onClick={props.onClick}
+    // biome-ignore lint/a11y/useSemanticElements: a fieldset can't lay out as this wrapping chip row.
+    <div
+      ref={root}
+      class={`swatches ${props.class ?? ""}`}
+      classList={{ "swatches-tiles": !!props.tile }}
+      role="group"
+      aria-label={props.label}
+      onKeyDown={onKey}
     >
-      <Show when={props.icon}>
-        <span class="action-card-icon">{props.icon}</span>
-      </Show>
-      <span class="action-card-text">
-        <strong>{props.title}</strong>
-        <Show when={props.subtitle}>
-          <small>{props.subtitle}</small>
-        </Show>
-      </span>
-      <Show when={props.trailing}>
-        <span class="action-card-end">{props.trailing}</span>
-      </Show>
-    </button>
+      <Index each={props.options}>
+        {(o, i) => {
+          const on = () => props.selected(o());
+          return (
+            <button
+              type="button"
+              class="swatch"
+              classList={{ "swatch-tile": !!props.tile }}
+              aria-pressed={on()}
+              tabindex={tabStop() === i ? 0 : -1}
+              style={{ background: props.paint(o()) }}
+              aria-label={props.name(o())}
+              data-tip={props.tip?.(o()) ?? props.name(o())}
+              onClick={() => props.onSelect(o())}
+            >
+              <Show when={props.tile}>
+                <span class="swatch-tile-card" aria-hidden="true" />
+              </Show>
+              <Show when={on()}>
+                <span class="swatch-check" aria-hidden="true">
+                  <Icon name="check" size={10} />
+                </span>
+              </Show>
+            </button>
+          );
+        }}
+      </Index>
+      {props.children}
+    </div>
   );
 }
 

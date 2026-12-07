@@ -364,7 +364,7 @@ export default function Home() {
 
         <section class="home-library" aria-label={ed.recents().length > 0 ? t("Recent projects") : t("Studio")}>
           <header class="home-col-head home-recents-head">
-            <h2>{ed.recents().length > 0 ? t("Recent projects") : t("Studio")}</h2>
+            <h2 class="home-h2">{ed.recents().length > 0 ? t("Recent projects") : t("Studio")}</h2>
             <Show when={ed.recents().length > 2 || ed.recentSearch().trim().length > 0}>
               <div class="input-wrap home-search">
                 <Icon name="search" size={14} />

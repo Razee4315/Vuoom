@@ -53,18 +53,19 @@
     overflow-y: auto;
     padding: 2px;
   }
+  /* Type ramp: hero = --fs-2xl / 700 (34px line), compact windows step down to --fs-xl. */
   .home-title {
     margin: 0;
-    font-size: 24px;
-    font-weight: 650;
+    font-size: var(--fs-2xl);
+    font-weight: var(--fw-bold);
     letter-spacing: -0.025em;
-    line-height: 1.2;
+    line-height: 34px;
     color: var(--text);
   }
   @media (max-width: 980px), (max-height: 620px) {
     .home-title {
-      font-size: 20px;
-      line-height: 1.2;
+      font-size: var(--fs-xl);
+      line-height: 26px;
     }
   }
 
@@ -81,8 +82,9 @@
     min-height: 56px;
     padding: 9px 12px;
     border-radius: var(--r-md);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--line);
     background: var(--panel-2);
+    box-shadow: var(--shadow-raised);
     color: var(--text);
     text-align: left;
     transition: transform var(--dur-instant) var(--ease-standard);
@@ -96,7 +98,7 @@
   }
   .home-mode:hover {
     background: var(--raised);
-    border-color: var(--line);
+    border-color: var(--line-strong);
   }
   .home-mode:active {
     background: var(--active);
@@ -243,7 +245,11 @@
     border-radius: var(--r-md);
     border: 1px solid var(--hairline);
     background: var(--panel-2);
-    animation: rise var(--dur-normal) var(--ease-enter) both;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .home-opts {
+      animation: rise var(--dur-normal) var(--ease-enter) both;
+    }
   }
   .home-opt {
     display: flex;
@@ -288,12 +294,13 @@
   .home-recents-head {
     flex-wrap: wrap;
   }
-  .home-recents-head h2 {
+  .home-recents-head .home-h2 {
     flex: 1;
     margin: 0;
-    font-size: 20px;
-    font-weight: 600;
-    letter-spacing: -0.02em;
+    font-size: var(--fs-lg);
+    font-weight: var(--fw-semibold);
+    line-height: 22px;
+    letter-spacing: -0.01em;
     color: var(--text);
     white-space: nowrap;
   }
@@ -441,8 +448,9 @@
     gap: 2px;
     padding: 10px 11px;
     border-radius: var(--r-md);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--line);
     background: var(--panel-2);
+    box-shadow: var(--shadow-raised);
     color: var(--text);
     text-align: left;
     transition:
@@ -450,12 +458,12 @@
       background var(--dur-fast) var(--ease-standard);
   }
   .home-preset:hover {
-    border-color: var(--line);
+    border-color: var(--line-strong);
     background: var(--raised);
   }
   .home-preset.on {
     border-color: var(--ink);
-    box-shadow: inset 0 0 0 1px var(--ink);
+    box-shadow: var(--shadow-raised), inset 0 0 0 1px var(--ink);
     background: var(--raised);
   }
   .home-preset strong {
@@ -510,12 +518,13 @@
     flex-direction: column;
     overflow: hidden;
     border-radius: var(--r-md);
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--line);
     background: var(--panel-2);
+    box-shadow: var(--shadow-raised);
     transition: border-color var(--dur-fast) var(--ease-standard);
   }
   .recent:hover {
-    border-color: var(--line);
+    border-color: var(--line-strong);
   }
   .recent-thumb-btn {
     display: grid;

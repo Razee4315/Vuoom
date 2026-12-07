@@ -466,16 +466,22 @@
     box-shadow: var(--shadow-raised), 0 0 0 1px var(--line-2);
   }
 
-  /* Custom color swatch & color well: visible keyboard focus ring via :has(). */
+  /* Custom color well: a crisp neutral "+" tile (no spectrum, zero purple). Keyboard focus
+     on the hidden native input surfaces as the shared swatch outline via :has(). */
   .swatch-custom {
     position: relative;
     overflow: hidden;
-    background: conic-gradient(from 0deg, #ff5f5f, #ffd23f, #47d16c, #4fb6ff, #6e7bff, #ff5fd2, #ff5f5f);
+    background:
+      linear-gradient(var(--text-2), var(--text-2)) center / 10px 1.5px no-repeat,
+      linear-gradient(var(--text-2), var(--text-2)) center / 1.5px 10px no-repeat,
+      var(--raised);
+  }
+  .swatch-custom:hover {
+    background-color: var(--hover);
   }
   .swatch-custom:has(input:focus-visible) {
     outline: 2px solid var(--focus-ring);
-    outline-offset: 2px;
-    box-shadow: none;
+    outline-offset: 4px;
   }
   .swatch-custom input {
     position: absolute;
@@ -512,7 +518,7 @@
     box-shadow: 0 0 0 1px var(--ink);
   }
   .font-sample {
-    font-size: 20px;
+    font-size: var(--fs-xl);
     line-height: 1.1;
   }
   .font-name {
@@ -537,9 +543,10 @@
     border-radius: var(--r-md);
     border: 1px solid var(--line);
     background: var(--panel-2);
+    box-shadow: var(--shadow-raised);
     color: var(--muted);
     font-size: var(--fs-xs);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
     transition:
       border-color var(--dur-fast) var(--ease-standard),
       color var(--dur-fast) var(--ease-standard),
@@ -554,26 +561,30 @@
   }
   .frame-card.on {
     border-color: var(--ink);
-    box-shadow: inset 0 0 0 1px var(--ink);
+    box-shadow: var(--shadow-raised), inset 0 0 0 1px var(--ink);
     color: var(--text);
   }
   .frame-card-label {
     text-align: center;
   }
+  /* A true miniature of each preset, driven by the card's --pad / --rad / --sh (the same
+     padding, corner and shadow fractions the engine writes), on the clip's own backdrop. */
   .frame-card-art {
-    display: grid;
-    place-items: center;
+    position: relative;
+    display: block;
     width: 100%;
     aspect-ratio: 16 / 10;
-    border-radius: 6px;
-    background: var(--bd, linear-gradient(135deg, #3a3f4a, #15171c));
+    container-type: size;
+    border-radius: var(--r-sm);
+    background: var(--bd, var(--stage-bg));
     overflow: hidden;
   }
   .frame-card-shot {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    background: linear-gradient(#dde2ea 0 17%, #f3f5f8 17% 100%);
+    position: absolute;
+    inset: calc(var(--pad, 0) * 220cqw);
+    border-radius: calc(var(--rad, 0) * 300cqw);
+    background: linear-gradient(var(--thumb-bar) 0 17%, var(--thumb-page) 17% 100%);
+    box-shadow: 0 calc(var(--sh, 0) * 8px) calc(var(--sh, 0) * 20px) var(--thumb-shade);
     transition: transform var(--dur-normal) var(--ease-enter);
   }
   .frame-card-shot i {
@@ -583,25 +594,13 @@
     width: 4px;
     height: 4px;
     border-radius: 50%;
-    background: #ff5f57;
+    background: var(--thumb-dot);
     box-shadow:
-      6px 0 #febc2e,
-      12px 0 #28c840;
+      6px 0 var(--thumb-dot),
+      12px 0 var(--thumb-dot);
   }
   .frame-card:hover .frame-card-shot {
     transform: scale(1.04);
-  }
-  .frame-card.subtle .frame-card-shot {
-    width: 84%;
-    height: 78%;
-    border-radius: 4px;
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.4);
-  }
-  .frame-card.studio .frame-card-shot {
-    width: 68%;
-    height: 60%;
-    border-radius: 5px;
-    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.5);
   }
 
   /* Compact 6-option crop Seg so all ratios fit cleanly down to 260px inspector width. */
@@ -810,7 +809,7 @@
     width: 96px;
     padding: 3px;
     border: 1px solid var(--line-2);
-    border-radius: 7px;
+    border-radius: var(--r-md);
     background: var(--panel-2);
   }
   .corner-cell {
@@ -874,9 +873,10 @@
     border-radius: var(--r-md);
     border: 1px solid var(--line);
     background: var(--panel-2);
+    box-shadow: var(--shadow-raised);
     color: var(--muted);
     font-size: var(--fs-xs);
-    font-weight: 600;
+    font-weight: var(--fw-semibold);
     transition:
       border-color var(--dur-fast) var(--ease-standard),
       color var(--dur-fast) var(--ease-standard),
@@ -891,7 +891,7 @@
   }
   .look-card.on {
     border-color: var(--ink);
-    box-shadow: inset 0 0 0 1px var(--ink);
+    box-shadow: var(--shadow-raised), inset 0 0 0 1px var(--ink);
     color: var(--text);
   }
   .look-card-art {
@@ -905,11 +905,11 @@
     width: 38px;
     height: 30px;
     border-radius: var(--r-xs);
-    background: #18181b;
+    background: var(--thumb-dark);
     border: 1px solid var(--hairline);
   }
   .look-card-art.click-fx-art.light {
-    background: #e8e8ec;
+    background: var(--thumb-light);
   }
   .look-card-art img {
     max-width: 30px;
@@ -1020,9 +1020,9 @@
     height: 13px;
     margin: -6.5px 0 0 -6.5px;
     border-radius: 50%;
-    border: 2px solid #fff;
-    background: var(--record);
-    box-shadow: 0 0 0 1.5px rgba(0, 0, 0, 0.75);
+    border: 2px solid var(--key-light);
+    background: var(--t-zoom);
+    box-shadow: 0 0 0 1.5px var(--key-dark);
     pointer-events: none;
   }
   .ptr-picture-side {

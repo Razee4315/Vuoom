@@ -1,6 +1,8 @@
 /* The record flow lives INSIDE the main window (no extra webviews): a fullscreen region
-   selector over the frozen desktop, then the compact live control deck. It uses an isolated
-   high-contrast Tungsten Darkroom palette because it renders over arbitrary desktop content. */
+   selector over the frozen desktop, then the compact live control deck. Both roots carry
+   data-theme="tungsten" (see RecordOverlay.tsx), so they always resolve the shared Tungsten
+   Darkroom tokens from tokens.css: high contrast over arbitrary desktop content without a
+   forked palette. */
 
 @layer screens {
   .sel-root,
@@ -8,28 +10,22 @@
     position: fixed;
     inset: 0;
     z-index: 9999;
-    background: #110f0e;
-    color: #f6efe5;
+    background: var(--backdrop);
+    color: var(--text);
     font-family: "Inter Variable", system-ui, "Segoe UI", sans-serif;
     user-select: none;
-    --rec: #c62f38;
-    --rec-hover: #d13740;
-    --rec-pressed: #af2630;
-    --on-record: #ffffff;
-    --rec-text: #ff9497;
-    --glass: #1d1916;
-    --glass-line: #82766a;
-    --chip: rgba(255, 255, 255, 0.08);
-    --chip-on: #f6efe5;
-    --muted: #bbaea1;
-    --focus-ring: #ffc680;
-    --t-audio: #71d2c5;
+    /* Translucent chip washes derived from the text tone (no raw literals). */
+    --chip: color-mix(in srgb, var(--text) 8%, transparent);
+    --chip-hover: color-mix(in srgb, var(--text) 14%, transparent);
+    --deck-line: color-mix(in srgb, var(--line-2) 50%, transparent);
+    --veil: color-mix(in srgb, var(--backdrop) 78%, transparent);
+    --tag-bg: color-mix(in srgb, var(--backdrop) 90%, transparent);
   }
   .sel-root kbd,
   .rec-panel-root kbd {
-    background: rgba(255, 255, 255, 0.09);
-    border-color: rgba(255, 255, 255, 0.22);
-    color: #f6efe5;
+    background: color-mix(in srgb, var(--text) 9%, transparent);
+    border-color: color-mix(in srgb, var(--text) 22%, transparent);
+    color: var(--text);
   }
 
   /* ── region selector ─────────────────────────────────────────────────────── */
@@ -61,14 +57,14 @@
   }
   .sel-dim {
     position: absolute;
-    background: rgba(8, 7, 6, 0.58);
+    background: color-mix(in srgb, var(--backdrop) 58%, transparent);
     pointer-events: none;
   }
   .sel-rect {
     position: absolute;
-    border: 1.5px solid var(--rec);
-    border-radius: 3px;
-    box-shadow: 0 0 0 2px rgba(198, 47, 56, 0.28);
+    border: 1.5px solid var(--record);
+    border-radius: var(--r-xs);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--record) 28%, transparent);
     pointer-events: none;
   }
   .sel-handle {
@@ -77,10 +73,10 @@
     width: 11px;
     height: 11px;
     margin: -5.5px 0 0 -5.5px;
-    border-radius: 3px;
-    background: #fff;
-    border: 1.5px solid var(--rec);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+    border-radius: var(--r-xs);
+    background: var(--key-light);
+    border: 1.5px solid var(--record);
+    box-shadow: var(--shadow-chip);
     pointer-events: none;
   }
   .sel-dimtag {
@@ -90,11 +86,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     padding: 4px 9px;
-    border-radius: 7px;
-    background: var(--rec);
+    border-radius: var(--r-sm);
+    background: var(--record);
     color: var(--on-record);
-    font-size: 12px;
-    font-weight: 600;
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     pointer-events: none;
@@ -110,13 +106,13 @@
     padding: 8px 12px;
     border-radius: var(--r-md);
     background: var(--glass);
-    border: 1px solid var(--rec-text);
-    color: #f6efe5;
-    font-size: 12px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    border: 1px solid var(--record-text);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    box-shadow: var(--shadow-hud);
   }
   .sel-cam-error > svg {
-    color: var(--rec-text);
+    color: var(--record-text);
   }
   .sel-drawhint,
   .sel-fullhint {
@@ -127,14 +123,12 @@
     align-items: center;
     gap: 10px;
     padding: 12px 20px;
-    border-radius: 999px;
+    border-radius: var(--r-full);
     background: var(--glass);
-    border: 1px solid var(--glass-line);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 229, 189, 0.22),
-      0 8px 24px rgba(0, 0, 0, 0.45);
-    font-size: 14px;
-    font-weight: 500;
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-hud);
+    font-size: var(--fs-md);
+    font-weight: var(--fw-medium);
     white-space: nowrap;
     transform: translateX(-50%);
     pointer-events: none;
@@ -142,7 +136,7 @@
   }
   .sel-drawhint svg,
   .sel-fullhint svg {
-    color: var(--rec-text);
+    color: var(--record-text);
   }
   @keyframes hint-pop {
     from {
@@ -168,10 +162,8 @@
     padding: 0 6px 0 12px;
     border-radius: var(--r-md);
     background: var(--glass);
-    border: 1px solid var(--glass-line);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 229, 189, 0.22),
-      0 12px 32px rgba(0, 0, 0, 0.55);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow-hud);
     cursor: default;
     transform: translateX(-50%);
     animation: hud-in var(--dur-slow) var(--ease-enter);
@@ -198,8 +190,8 @@
   }
   .hud-label {
     color: var(--muted);
-    font-size: 12px;
-    font-weight: 600;
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     letter-spacing: 0.06em;
     text-transform: uppercase;
   }
@@ -220,25 +212,25 @@
     min-width: 32px;
     padding: 0 8px;
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     background: transparent;
-    color: rgba(246, 239, 229, 0.78);
-    font-size: 12px;
-    font-weight: 600;
+    color: var(--text-2);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
   }
   .hud-chip:hover {
-    background: rgba(255, 255, 255, 0.1);
-    color: #fff;
+    background: var(--chip-hover);
+    color: var(--text);
   }
   .hud-chip.on {
-    background: var(--chip-on);
-    color: #171412;
+    background: var(--ink);
+    color: var(--ink-text);
   }
   .hud-sep {
     width: 1px;
     height: 20px;
     flex: none;
-    background: rgba(130, 118, 106, 0.4);
+    background: color-mix(in srgb, var(--line) 40%, transparent);
   }
   .hud-options {
     display: flex;
@@ -249,15 +241,15 @@
     border: 0;
     border-radius: var(--r-sm);
     background: var(--chip);
-    color: #f6efe5;
-    font-size: 12px;
-    font-weight: 600;
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     white-space: nowrap;
   }
   .hud-options:hover,
   .hud-options.on {
-    background: rgba(255, 255, 255, 0.14);
-    color: #fff;
+    background: var(--chip-hover);
+    color: var(--text);
   }
   .hud-options > svg:first-child {
     color: var(--muted);
@@ -266,7 +258,7 @@
     color: var(--t-audio);
   }
   .hud-camera:not(.off) > svg:first-child {
-    color: #f6efe5;
+    color: var(--text);
   }
   .hud-audio.off > svg:first-child,
   .hud-camera.off > svg:first-child,
@@ -286,7 +278,7 @@
   .hud-dims {
     min-width: 84px;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
     text-align: right;
     white-space: nowrap;
@@ -300,12 +292,12 @@
     width: 54px;
     height: 28px;
     padding: 0 5px;
-    border: 1px solid rgba(130, 118, 106, 0.45);
+    border: 1px solid var(--line);
     border-radius: var(--r-xs);
-    background: rgba(255, 255, 255, 0.06);
-    color: #f6efe5;
-    font-size: 12px;
-    font-weight: 600;
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     font-variant-numeric: tabular-nums;
     text-align: center;
   }
@@ -326,11 +318,11 @@
     border: 0;
     border-radius: var(--r-sm);
     background: var(--chip);
-    color: #f6efe5;
+    color: var(--text);
   }
   .hud-cancel:hover {
-    background: rgba(255, 255, 255, 0.14);
-    color: #fff;
+    background: var(--chip-hover);
+    color: var(--text);
   }
   .hud-record {
     display: flex;
@@ -340,18 +332,18 @@
     padding: 0 14px 0 12px;
     border: 0;
     border-radius: var(--r-sm);
-    background: var(--rec);
+    background: var(--record);
     color: var(--on-record);
-    font-size: 13px;
-    font-weight: 700;
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-bold);
     white-space: nowrap;
     transition: transform var(--dur-instant) var(--ease-standard);
   }
   .hud-record:hover:not(:disabled) {
-    background: var(--rec-hover);
+    background: var(--record-hover);
   }
   .hud-record:active:not(:disabled) {
-    background: var(--rec-pressed);
+    background: var(--record-pressed);
     transform: scale(0.98);
   }
   .hud-record:disabled {
@@ -370,7 +362,7 @@
     display: grid;
     place-items: stretch;
     padding: 0;
-    background: #110f0e;
+    background: var(--backdrop);
   }
   .rec-panel {
     display: flex;
@@ -379,15 +371,15 @@
     height: 100%;
     overflow: hidden;
     border-radius: 0;
-    background: #171412;
-    border: 1px solid rgba(130, 118, 106, 0.4);
-    box-shadow: 0 1px 0 rgba(255, 229, 189, 0.14) inset;
+    background: var(--panel);
+    border: 1px solid color-mix(in srgb, var(--line) 40%, transparent);
+    box-shadow: var(--shadow-raised);
   }
   .rec-panel.live {
-    border-color: rgba(198, 47, 56, 0.55);
+    border-color: color-mix(in srgb, var(--record) 55%, transparent);
   }
   .rec-panel.paused {
-    border-color: rgba(244, 195, 111, 0.55);
+    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
   }
 
   /* ── header (compact & large monitor modes) ─────────────────────────────── */
@@ -425,21 +417,21 @@
     gap: 6px;
     flex: none;
     padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    color: #f6efe5;
-    font-size: 12px;
-    font-weight: 600;
+    border-radius: var(--r-full);
+    background: var(--chip);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     letter-spacing: 0.04em;
     text-transform: uppercase;
   }
   .rec-panel.live .rec-state {
-    background: rgba(198, 47, 56, 0.22);
-    color: var(--rec-text);
+    background: color-mix(in srgb, var(--record) 22%, transparent);
+    color: var(--record-text);
   }
   .rec-panel.paused .rec-state {
-    background: rgba(244, 195, 111, 0.18);
-    color: #f4c36f;
+    background: color-mix(in srgb, var(--warn) 18%, transparent);
+    color: var(--warn);
   }
   .rec-state-label {
     display: inline-flex;
@@ -453,8 +445,8 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--muted);
-    font-size: 12px;
-    font-weight: 500;
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-medium);
     font-variant-numeric: tabular-nums;
   }
   .live-dot {
@@ -462,14 +454,14 @@
     height: 7px;
     flex: none;
     border-radius: 50%;
-    background: var(--rec);
+    background: var(--record);
     animation: live-blink 1.2s ease-in-out infinite;
   }
   .live-dot.ready {
     opacity: 1;
   }
   .rec-panel.paused .live-dot {
-    background: #f4c36f;
+    background: var(--warn);
     animation: none;
   }
   @keyframes live-blink {
@@ -490,18 +482,18 @@
     height: 26px;
     flex: none;
     border: 1px solid transparent;
-    border-radius: 7px;
-    background: rgba(255, 255, 255, 0.06);
-    color: #dacec1;
+    border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
+    color: var(--text-2);
     transition:
       background var(--dur-fast) var(--ease-standard),
       color var(--dur-fast) var(--ease-standard),
       border-color var(--dur-fast) var(--ease-standard);
   }
   .rec-icon-btn:hover {
-    background: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.16);
-    color: #fff;
+    background: var(--chip-hover);
+    border-color: color-mix(in srgb, var(--text) 16%, transparent);
+    color: var(--text);
   }
   .rec-icon-btn:focus-visible,
   .rec-stop:focus-visible,
@@ -509,7 +501,7 @@
   .rec-start-now:focus-visible,
   .rec-cancel:focus-visible,
   .rec-resume-pill:focus-visible {
-    outline: 2px solid #ffc680;
+    outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
   }
 
@@ -523,15 +515,15 @@
     display: grid;
     place-items: center;
     overflow: hidden;
-    border-radius: 10px;
-    background: #181818;
-    border: 1px solid rgba(130, 118, 106, 0.35);
+    border-radius: var(--r-md);
+    background: var(--stage-bg);
+    border: 1px solid color-mix(in srgb, var(--line) 35%, transparent);
   }
   .rec-panel.live .rec-screen {
-    border-color: rgba(198, 47, 56, 0.55);
+    border-color: color-mix(in srgb, var(--record) 55%, transparent);
   }
   .rec-panel.paused .rec-screen {
-    border-color: rgba(244, 195, 111, 0.55);
+    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
   }
   .rec-canvas {
     width: 100%;
@@ -551,11 +543,11 @@
     align-items: center;
     gap: 4px;
     padding: 3px 8px;
-    border-radius: 999px;
-    background: rgba(17, 15, 14, 0.9);
-    border: 1px solid rgba(130, 118, 106, 0.45);
-    font-size: 12px;
-    font-weight: 600;
+    border-radius: var(--r-full);
+    background: var(--tag-bg);
+    border: 1px solid var(--deck-line);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     letter-spacing: 0.02em;
     pointer-events: none;
   }
@@ -567,16 +559,16 @@
     flex-direction: column;
     gap: 4px;
     padding: 5px 8px;
-    border-radius: 8px;
-    background: rgba(17, 15, 14, 0.9);
-    border: 1px solid rgba(130, 118, 106, 0.45);
+    border-radius: var(--r-md);
+    background: var(--tag-bg);
+    border: 1px solid var(--deck-line);
     pointer-events: none;
   }
   .rec-audio-row {
     display: flex;
     align-items: center;
     gap: 6px;
-    color: #f6efe5;
+    color: var(--text);
   }
   .rec-audio .meter {
     width: 56px;
@@ -589,7 +581,7 @@
     align-items: center;
     justify-content: center;
     gap: 10px;
-    background: rgba(17, 15, 14, 0.72);
+    background: color-mix(in srgb, var(--backdrop) 72%, transparent);
   }
   .rec-ring-wrap {
     position: relative;
@@ -604,13 +596,13 @@
     transform: rotate(-90deg);
   }
   .rec-ring-track {
-    fill: rgba(17, 15, 14, 0.75);
-    stroke: rgba(255, 255, 255, 0.18);
+    fill: color-mix(in srgb, var(--backdrop) 75%, transparent);
+    stroke: color-mix(in srgb, var(--text) 18%, transparent);
     stroke-width: 3.5;
   }
   .rec-ring-arc {
     fill: none;
-    stroke: var(--rec);
+    stroke: var(--record);
     stroke-width: 3.5;
     stroke-linecap: round;
     transition: stroke-dashoffset 0.85s var(--ease-standard);
@@ -618,14 +610,14 @@
   .rec-num {
     position: absolute;
     font-size: 30px;
-    font-weight: 700;
+    font-weight: var(--fw-bold);
     font-variant-numeric: tabular-nums;
     line-height: 1;
   }
   .rec-sub {
-    color: #f6efe5;
-    font-size: 12px;
-    font-weight: 500;
+    color: var(--text);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-medium);
   }
   .rec-paused-veil {
     position: absolute;
@@ -637,19 +629,19 @@
     gap: 8px;
     padding: 16px;
     text-align: center;
-    background: rgba(17, 15, 14, 0.78);
+    background: var(--veil);
   }
   .rec-paused-badge {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(244, 195, 111, 0.2);
-    border: 1px solid rgba(244, 195, 111, 0.45);
-    color: #f4c36f;
-    font-size: 12px;
-    font-weight: 600;
+    border-radius: var(--r-full);
+    background: color-mix(in srgb, var(--warn) 20%, transparent);
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+    color: var(--warn);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     letter-spacing: 0.04em;
     text-transform: uppercase;
   }
@@ -661,14 +653,14 @@
     margin-top: 2px;
     padding: 0 14px;
     border: 0;
-    border-radius: 999px;
-    background: #f6efe5;
-    color: #171412;
-    font-size: 12px;
-    font-weight: 600;
+    border-radius: var(--r-full);
+    background: var(--ink);
+    color: var(--ink-text);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
   }
   .rec-resume-pill:hover {
-    background: #fff;
+    background: var(--key-light);
   }
 
   /* ── bottom control deck ────────────────────────────────────────────────── */
@@ -692,14 +684,14 @@
     overflow: hidden;
   }
   .rec-time {
-    font-size: 20px;
-    font-weight: 700;
+    font-size: var(--fs-xl);
+    font-weight: var(--fw-bold);
     line-height: 1.05;
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.02em;
   }
   .rec-time.paused {
-    color: #f4c36f;
+    color: var(--warn);
   }
   .rec-panel.large .rec-time {
     font-size: 24px;
@@ -713,7 +705,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     color: var(--muted);
-    font-size: 12px;
+    font-size: var(--fs-xs);
   }
   .rec-hint kbd {
     height: 16px;
@@ -741,11 +733,11 @@
     padding: 0 15px;
     flex: none;
     border: 0;
-    border-radius: 10px;
-    background: var(--rec);
+    border-radius: var(--r-md);
+    background: var(--record);
     color: var(--on-record);
-    font-size: 13px;
-    font-weight: 700;
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-bold);
     white-space: nowrap;
     transition:
       transform var(--dur-instant) var(--ease-standard),
@@ -759,10 +751,10 @@
     background: var(--on-record);
   }
   .rec-stop:hover {
-    background: var(--rec-hover);
+    background: var(--record-hover);
   }
   .rec-stop:active {
-    background: var(--rec-pressed);
+    background: var(--record-pressed);
     transform: scale(0.98);
   }
   .rec-pause {
@@ -773,36 +765,36 @@
     height: 36px;
     padding: 0 12px;
     flex: none;
-    border: 1px solid rgba(151, 138, 125, 0.5);
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.08);
-    color: #f6efe5;
-    font-size: 13px;
-    font-weight: 600;
+    border: 1px solid var(--deck-line);
+    border-radius: var(--r-md);
+    background: var(--chip);
+    color: var(--text);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
     white-space: nowrap;
   }
   .rec-pause:hover {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--chip-hover);
   }
   .rec-pause.on {
-    background: rgba(244, 195, 111, 0.18);
-    border-color: rgba(244, 195, 111, 0.45);
-    color: #f4c36f;
+    background: color-mix(in srgb, var(--warn) 18%, transparent);
+    border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+    color: var(--warn);
   }
   .rec-start-now {
     height: 34px;
     padding: 0 13px;
     flex: none;
     border: 0;
-    border-radius: 10px;
-    background: #f6efe5;
-    color: #171412;
-    font-size: 13px;
-    font-weight: 600;
+    border-radius: var(--r-md);
+    background: var(--ink);
+    color: var(--ink-text);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
     white-space: nowrap;
   }
   .rec-start-now:hover:not(:disabled) {
-    background: #fff;
+    background: var(--key-light);
   }
   .rec-start-now:disabled {
     opacity: 0.5;
@@ -811,16 +803,16 @@
     height: 34px;
     padding: 0 14px;
     flex: none;
-    border: 1px solid rgba(151, 138, 125, 0.5);
-    border-radius: 10px;
+    border: 1px solid var(--deck-line);
+    border-radius: var(--r-md);
     background: var(--chip);
-    color: #f6efe5;
-    font-size: 13px;
-    font-weight: 600;
+    color: var(--text);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
     white-space: nowrap;
   }
   .rec-cancel:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.14);
+    background: var(--chip-hover);
   }
   .rec-cancel:disabled {
     opacity: 0.5;
@@ -845,14 +837,14 @@
   }
   .rec-mini-time {
     flex: none;
-    font-size: 16px;
-    font-weight: 700;
+    font-size: var(--fs-lg);
+    font-weight: var(--fw-bold);
     font-variant-numeric: tabular-nums;
     letter-spacing: -0.015em;
-    color: #f6efe5;
+    color: var(--text);
   }
   .rec-mini-time.paused {
-    color: #f4c36f;
+    color: var(--warn);
   }
   .rec-mini-meters {
     display: flex;
@@ -861,8 +853,8 @@
     gap: 3px;
     flex: none;
     padding: 4px 6px;
-    border-radius: 6px;
-    background: rgba(255, 255, 255, 0.06);
+    border-radius: var(--r-sm);
+    background: color-mix(in srgb, var(--text) 6%, transparent);
   }
   .rec-mini-meter {
     width: 30px;
@@ -875,12 +867,12 @@
     height: 26px;
     padding: 0 6px;
     flex: none;
-    border-radius: 999px;
-    background: rgba(198, 47, 56, 0.22);
-    border: 1px solid rgba(255, 148, 151, 0.5);
-    color: var(--rec-text);
-    font-size: 12px;
-    font-weight: 700;
+    border-radius: var(--r-full);
+    background: color-mix(in srgb, var(--record) 22%, transparent);
+    border: 1px solid color-mix(in srgb, var(--record-text) 50%, transparent);
+    color: var(--record-text);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-bold);
     font-variant-numeric: tabular-nums;
   }
   .rec-mini-label {
@@ -888,9 +880,9 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: #dacec1;
-    font-size: 13px;
-    font-weight: 500;
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-medium);
   }
   .rec-mini-spin {
     width: 15px;
@@ -903,8 +895,8 @@
   .rec-cancel.mini {
     height: 32px;
     padding: 0 11px;
-    border-radius: 9px;
-    font-size: 12px;
+    border-radius: var(--r-md);
+    font-size: var(--fs-xs);
   }
   .rec-stop.mini {
     padding: 0 13px;
@@ -919,11 +911,11 @@
     overflow: hidden;
     border-radius: 50%;
     pointer-events: none;
-    background: #171412;
+    background: var(--panel);
     color: var(--muted);
     box-shadow:
-      0 0 0 2px rgba(246, 239, 229, 0.88),
-      0 10px 30px rgba(0, 0, 0, 0.5);
+      0 0 0 2px color-mix(in srgb, var(--text) 88%, transparent),
+      var(--shadow-hud-drop);
   }
   .cam-bubble img {
     width: 100%;
@@ -931,8 +923,11 @@
     object-fit: cover;
     transform: scaleX(-1);
   }
-  .cam-bubble.empty > svg {
-    animation: cam-wait 1.4s ease-in-out infinite;
+  /* Waiting for the first camera frame: a short, bounded pulse (never an idle loop). */
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .cam-bubble.empty > svg {
+      animation: cam-wait 1.4s ease-in-out 3;
+    }
   }
   @keyframes cam-wait {
     50% {
@@ -950,15 +945,15 @@
     align-items: center;
     height: 26px;
     padding: 0 10px;
-    border: 1px solid color-mix(in srgb, #f4c36f 45%, transparent);
-    border-radius: 999px;
-    background: color-mix(in srgb, #f4c36f 14%, transparent);
-    color: #f4c36f;
-    font-size: 12px;
-    font-weight: 600;
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+    border-radius: var(--r-full);
+    background: var(--warn-soft);
+    color: var(--warn);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
     white-space: nowrap;
   }
   .hud-heavy:hover {
-    background: color-mix(in srgb, #f4c36f 24%, transparent);
+    background: color-mix(in srgb, var(--warn) 24%, transparent);
   }
 }

@@ -9,6 +9,13 @@
       transform: translateY(4px);
     }
   }
+  /* Entrance for Home options and Welcome steps (gated by reduced motion at each use). */
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
   @keyframes pop {
     0% {
       transform: scale(0.86);
@@ -40,29 +47,37 @@
     animation: skeleton-show 320ms var(--ease-enter) both;
   }
 
-  /* Inspector: panel sections settle with compositor-only opacity/translateY. */
-  .insp-scroll > .insp-title,
-  .insp-scroll > .insp-empty,
-  .insp-scroll > .clip-search,
-  .insp-scroll > .sect {
-    animation: fade-up var(--dur-normal) var(--ease-enter) both;
-  }
+  /* Inspector: sections settle with compositor-only opacity/translateY only while the panel
+     or tab is entering (.insp-scroll.entering, set by Inspector.tsx for ~360ms). Selection
+     changes inside a settled tab remount sections without replaying the stagger. A section
+     the user opens animates its body once (.sect.revealing, set by ui.tsx Section). */
   @media (prefers-reduced-motion: no-preference) {
-    :root:not([data-motion="reduced"]) .insp-scroll > .sect:nth-of-type(2) {
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-title,
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-empty,
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .clip-search,
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .sect,
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-group {
+      animation: fade-up var(--dur-normal) var(--ease-enter) both;
+    }
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .sect:nth-of-type(2),
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-group:nth-of-type(2) {
       animation-delay: 20ms;
     }
-    :root:not([data-motion="reduced"]) .insp-scroll > .sect:nth-of-type(3) {
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .sect:nth-of-type(3),
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-group:nth-of-type(3) {
       animation-delay: 40ms;
     }
-    :root:not([data-motion="reduced"]) .insp-scroll > .sect:nth-of-type(4) {
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .sect:nth-of-type(4),
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-group:nth-of-type(4) {
       animation-delay: 60ms;
     }
-    :root:not([data-motion="reduced"]) .insp-scroll > .sect:nth-of-type(n + 5) {
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .sect:nth-of-type(n + 5),
+    :root:not([data-motion="reduced"]) .insp-scroll.entering > .insp-group:nth-of-type(n + 5) {
       animation-delay: 80ms;
     }
-  }
-  .sect.open .sect-body {
-    animation: fade-up var(--dur-normal) var(--ease-enter) both;
+    :root:not([data-motion="reduced"]) .sect.open.revealing .sect-body {
+      animation: fade-up var(--dur-normal) var(--ease-enter) both;
+    }
   }
   .sect-head .badge {
     animation: fade-in var(--dur-fast) var(--ease-standard);
@@ -124,7 +139,6 @@
   :root[data-motion="reduced"] .btn:active:not(:disabled),
   :root[data-motion="reduced"] .ibtn:active:not(:disabled),
   :root[data-motion="reduced"] .choice-card:active:not(:disabled),
-  :root[data-motion="reduced"] .action-card:active:not(:disabled),
   :root[data-motion="reduced"] .swatch:hover,
   :root[data-motion="reduced"] .swatch:active,
   :root[data-motion="reduced"] .rail-tool:active,
@@ -134,6 +148,7 @@
   :root[data-motion="reduced"] .tl-play:active,
   :root[data-motion="reduced"] .crop-handle:hover::after,
   :root[data-motion="reduced"] .crop-handle:focus-visible::after,
+  :root[data-motion="reduced"] .swatch.swatch-tile:hover,
   :root[data-motion="reduced"] .home-mode:hover,
   :root[data-motion="reduced"] .home-mode:active,
   :root[data-motion="reduced"] .source-card:hover,
@@ -159,7 +174,6 @@
     .btn:active:not(:disabled),
     .ibtn:active:not(:disabled),
     .choice-card:active:not(:disabled),
-    .action-card:active:not(:disabled),
     .swatch:hover,
     .swatch:active,
     .rail-tool:active,
@@ -169,6 +183,7 @@
     .tl-play:active,
     .crop-handle:hover::after,
     .crop-handle:focus-visible::after,
+    .swatch.swatch-tile:hover,
     .home-mode:hover,
     .home-mode:active,
     .source-card:hover,

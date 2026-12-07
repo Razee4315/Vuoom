@@ -4,7 +4,7 @@
 //    list, or a calm empty state.
 //  - Clip: pinned search + clip summary + grouped whole-recording settings (Framing,
 //    Motion, Sound & Text, Presentation, Clip facts).
-import { createEffect, createSignal, For, Index, on, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { trackLabel } from "../editor/audio";
 import {
   CAPTION_LANGUAGES,
@@ -21,7 +21,7 @@ import { clamp01, outputDuration } from "../geometry";
 import { t } from "../i18n";
 import { Icon, type IconName } from "../icons";
 import { mod } from "../platform";
-import { layout, prefs, setInspectorW } from "../prefs";
+import { INSPECTOR_MAX, INSPECTOR_MIN, layout, prefs, setInspectorW } from "../prefs";
 import ScrubField from "../ScrubField";
 import { TOOLS } from "../shortcuts";
 import type { BoxAnn, CameraCorner, ClickEffect, CropRect, Kind, PointerLook, TextAnn, Tool } from "../types";
@@ -35,6 +35,7 @@ import {
   sectionQuery,
   setSectionQuery,
   Slider,
+  SwatchGroup,
   Switch,
 } from "../ui";
 import { SelectionHandlesArt } from "./StudioArt";
@@ -134,19 +135,45 @@ export default function Inspector() {
     setSectionQuery("");
   });
 
-  let dragging = false;
+  // Resize: the width follows the pointer through a local signal while dragging, and is
+  // persisted to localStorage once on release (no storage write per pointermove).
+  const [dragW, setDragW] = createSignal<number | null>(null);
+  const widthAt = (clientX: number) =>
+    Math.round(Math.min(INSPECTOR_MAX, Math.max(INSPECTOR_MIN, window.innerWidth - clientX - 8)));
   const onResizeDown = (e: PointerEvent) => {
-    dragging = true;
+    setDragW(layout.inspectorW());
     (e.currentTarget as Element).setPointerCapture(e.pointerId);
     document.body.classList.add("resizing-x");
   };
   const onResizeMove = (e: PointerEvent) => {
-    if (dragging) setInspectorW(window.innerWidth - e.clientX - 8);
+    if (dragW() !== null) setDragW(widthAt(e.clientX));
   };
-  const onResizeUp = () => {
-    dragging = false;
+  const onResizeUp = (e: PointerEvent) => {
+    if (dragW() === null) return;
+    setInspectorW(widthAt(e.clientX));
+    setDragW(null);
     document.body.classList.remove("resizing-x");
   };
+  const onResizeCancel = () => {
+    if (dragW() === null) return;
+    setInspectorW(dragW()!);
+    setDragW(null);
+    document.body.classList.remove("resizing-x");
+  };
+
+  // Entrance motion plays when the panel mounts or the tab switches, never on every
+  // selection change inside the same tab (sections remount as the selection changes).
+  const [entering, setEntering] = createSignal(true);
+  let enterTimer: number | undefined;
+  const settledTab = createMemo(tab); // notifies only when the tab really changes
+  createEffect(
+    on(settledTab, () => {
+      setEntering(true);
+      clearTimeout(enterTimer);
+      enterTimer = window.setTimeout(() => setEntering(false), 360);
+    }),
+  );
+  onCleanup(() => clearTimeout(enterTimer));
 
   const onTabKeyDown = (target: InspectorTab) => (e: KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -157,13 +184,19 @@ export default function Inspector() {
   };
 
   return (
-    <aside class="inspector panel" style={{ width: `min(${layout.inspectorW()}px, 36vw)` }} aria-label={t("Inspector")}>
+    <aside
+      class="inspector panel"
+      style={{ width: `min(${dragW() ?? layout.inspectorW()}px, 36vw)` }}
+      aria-label={t("Inspector")}
+    >
       <div
         class="resizer resizer-x"
         aria-hidden="true"
         onPointerDown={onResizeDown}
         onPointerMove={onResizeMove}
         onPointerUp={onResizeUp}
+        onPointerCancel={onResizeCancel}
+        onLostPointerCapture={onResizeCancel}
         onDblClick={() => layout.inspectorW.reset()}
       />
       <header class="insp-head">
@@ -262,6 +295,7 @@ export default function Inspector() {
       <div
         id={tab() === "selection" ? "insp-panel-selection" : "insp-panel-clip"}
         class="insp-scroll"
+        classList={{ entering: entering() }}
         role="tabpanel"
         aria-labelledby={tab() === "selection" ? "insp-tab-selection" : "insp-tab-clip"}
       >
@@ -505,21 +539,15 @@ function MultiSelectProps() {
 
       <Show when={allSupportColor()}>
         <Section id="multi-color" title={t("Color")} icon="palette">
-          <div class="swatches">
-            <For each={PRESET_COLORS}>
-              {(c) => (
-                <button
-                  type="button"
-                  class="swatch"
-                  classList={{ on: sharedHex() === c }}
-                  aria-pressed={sharedHex() === c}
-                  style={{ background: c }}
-                  aria-label={t("Color {color}", { color: c })}
-                  data-tip={c}
-                  onClick={() => ed.setColorMulti(c)}
-                />
-              )}
-            </For>
+          <SwatchGroup
+            label={t("Color")}
+            options={PRESET_COLORS}
+            selected={(c) => sharedHex() === c}
+            onSelect={(c) => ed.setColorMulti(c)}
+            paint={(c) => c}
+            name={(c) => t("Color {color}", { color: c })}
+            tip={(c) => c}
+          >
             <label class="swatch swatch-custom" data-tip={t("Custom color")}>
               <input
                 type="color"
@@ -528,7 +556,7 @@ function MultiSelectProps() {
                 onInput={(e) => ed.setColorMulti(e.currentTarget.value)}
               />
             </label>
-          </div>
+          </SwatchGroup>
           <Field label={t("Opacity")}>
             <Slider
               value={sharedOpacity() ?? avgOpacity()}
@@ -675,22 +703,15 @@ function ToolCard() {
             />
           </Field>
           <Field label={t("Color")} stack>
-            <div class="swatches">
-              <For each={PRESET_COLORS}>
-                {(c) => (
-                  <button
-                    type="button"
-                    class="swatch"
-                    classList={{ on: rgbHex(ed.arrowLook().color) === c }}
-                    aria-pressed={rgbHex(ed.arrowLook().color) === c}
-                    style={{ background: c }}
-                    aria-label={t("Color {color}", { color: c })}
-                    data-tip={c}
-                    onClick={() => ed.setArrowLook((l) => ({ ...l, color: { ...hexRgb(c), a: l.color.a } }))}
-                  />
-                )}
-              </For>
-            </div>
+            <SwatchGroup
+              label={t("Color")}
+              options={PRESET_COLORS}
+              selected={(c) => rgbHex(ed.arrowLook().color) === c}
+              onSelect={(c) => ed.setArrowLook((l) => ({ ...l, color: { ...hexRgb(c), a: l.color.a } }))}
+              paint={(c) => c}
+              name={(c) => t("Color {color}", { color: c })}
+              tip={(c) => c}
+            />
           </Field>
         </Show>
         <Show when={ed.tool() === "zoom"}>
@@ -758,22 +779,15 @@ function PenCard() {
           />
         </Field>
         <Field label={t("Color")} stack>
-          <div class="swatches">
-            <For each={PRESET_COLORS}>
-              {(c) => (
-                <button
-                  type="button"
-                  class="swatch"
-                  classList={{ on: rgbHex(look().color) === c }}
-                  aria-pressed={rgbHex(look().color) === c}
-                  style={{ background: c }}
-                  aria-label={t("Color {color}", { color: c })}
-                  data-tip={c}
-                  onClick={() => ed.setPenLook({ ...look(), color: { ...hexRgb(c), a: look().color.a } })}
-                />
-              )}
-            </For>
-          </div>
+          <SwatchGroup
+            label={t("Color")}
+            options={PRESET_COLORS}
+            selected={(c) => rgbHex(look().color) === c}
+            onSelect={(c) => ed.setPenLook({ ...look(), color: { ...hexRgb(c), a: look().color.a } })}
+            paint={(c) => c}
+            name={(c) => t("Color {color}", { color: c })}
+            tip={(c) => c}
+          />
         </Field>
         <button type="button" class="btn primary block" onClick={() => void ed.placeDefaultForTool("pen")}>
           <Icon name="plus" size={14} /> {t("Place {label}…", { label: look().marker ? t("Marker") : t("Pen") })}
@@ -793,21 +807,15 @@ function PenCard() {
 function ColorRow() {
   const ed = useEditor();
   return (
-    <div class="swatches">
-      <For each={PRESET_COLORS}>
-        {(c) => (
-          <button
-            type="button"
-            class="swatch"
-            classList={{ on: rgbHex(ed.selectedColor()!) === c }}
-            aria-pressed={rgbHex(ed.selectedColor()!) === c}
-            style={{ background: c }}
-            aria-label={t("Color {color}", { color: c })}
-            data-tip={c}
-            onClick={() => ed.setColor(c)}
-          />
-        )}
-      </For>
+    <SwatchGroup
+      label={t("Color")}
+      options={PRESET_COLORS}
+      selected={(c) => rgbHex(ed.selectedColor()!) === c}
+      onSelect={(c) => ed.setColor(c)}
+      paint={(c) => c}
+      name={(c) => t("Color {color}", { color: c })}
+      tip={(c) => c}
+    >
       <label class="swatch swatch-custom" data-tip={t("Custom color")}>
         <input
           type="color"
@@ -816,7 +824,7 @@ function ColorRow() {
           onInput={(e) => ed.setColor(e.currentTarget.value)}
         />
       </label>
-    </div>
+    </SwatchGroup>
   );
 }
 
@@ -1740,6 +1748,11 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                   type="button"
                   class="frame-card"
                   classList={{ on: framePresetExact() === f.id, [f.id]: true }}
+                  style={{
+                    "--pad": FRAME_VALUES[f.id]?.padding ?? 0,
+                    "--rad": FRAME_VALUES[f.id]?.radius ?? 0,
+                    "--sh": FRAME_VALUES[f.id]?.shadow ?? 0,
+                  }}
                   aria-pressed={framePresetExact() === f.id}
                   data-tip={f.tip}
                   onClick={() => ed.applyFramePreset(f.id)}
@@ -1796,23 +1809,19 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
           </Show>
           <Show when={ed.framePreset() !== "none"}>
             <Field label={t("Backdrop")} stack>
-              <div class="swatches">
-                <For each={ed.BG_SWATCHES()}>
-                  {(sw) => (
-                    <button
-                      type="button"
-                      class="swatch"
-                      style={{ background: sw.css }}
-                      aria-label={t("Backdrop: {label}", { label: sw.label })}
-                      aria-pressed={ed.bgPreset() === sw.name}
-                      data-tip={sw.label}
-                      onClick={() => ed.applyBackground(sw.name)}
-                    />
-                  )}
-                </For>
+              <SwatchGroup
+                label={t("Backdrop")}
+                tile
+                options={ed.BG_SWATCHES()}
+                selected={(sw) => ed.bgPreset() === sw.name}
+                onSelect={(sw) => ed.applyBackground(sw.name)}
+                paint={(sw) => sw.css}
+                name={(sw) => t("Backdrop: {label}", { label: sw.label })}
+                tip={(sw) => sw.label}
+              >
                 <button
                   type="button"
-                  class="swatch swatch-custom"
+                  class="swatch swatch-tile swatch-custom"
                   aria-label={t("Custom backdrop")}
                   aria-pressed={ed.bgPreset() === "" && !isPicture()}
                   data-tip={t("Your own colors")}
@@ -1824,7 +1833,7 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                 />
                 <button
                   type="button"
-                  class="swatch swatch-picture"
+                  class="swatch swatch-tile swatch-picture"
                   aria-label={t("Picture backdrop")}
                   aria-pressed={isPicture()}
                   data-tip={t("Your own picture")}
@@ -1832,7 +1841,7 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                 >
                   <Icon name="image" size={14} />
                 </button>
-              </div>
+              </SwatchGroup>
             </Field>
             <Show when={isPicture()}>
               <div class="bg-picture">
@@ -2278,21 +2287,15 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                 </Field>
                 <Show when={pointerLook(c()) !== "image"}>
                   <Field label={t("Color")} stack>
-                    <div class="swatches">
-                      <For each={PRESET_COLORS}>
-                        {(hex) => (
-                          <button
-                            type="button"
-                            class="swatch"
-                            classList={{ on: pointerHex(c().color) === hex }}
-                            style={{ background: hex }}
-                            aria-label={t("Pointer color {hex}", { hex })}
-                            aria-pressed={pointerHex(c().color) === hex}
-                            data-tip={hex === PRESET_COLORS[0] ? t("White, the classic pointer") : hex}
-                            onClick={() => ed.setCursorColor(hex === PRESET_COLORS[0] ? null : hex)}
-                          />
-                        )}
-                      </For>
+                    <SwatchGroup
+                      label={t("Color")}
+                      options={PRESET_COLORS}
+                      selected={(hex) => pointerHex(c().color) === hex}
+                      onSelect={(hex) => ed.setCursorColor(hex === PRESET_COLORS[0] ? null : hex)}
+                      paint={(hex) => hex}
+                      name={(hex) => t("Pointer color {hex}", { hex })}
+                      tip={(hex) => (hex === PRESET_COLORS[0] ? t("White, the classic pointer") : hex)}
+                    >
                       <label class="swatch swatch-custom" data-tip={t("Custom color")}>
                         <input
                           type="color"
@@ -2301,7 +2304,7 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                           onInput={(e) => ed.setCursorColor(e.currentTarget.value)}
                         />
                       </label>
-                    </div>
+                    </SwatchGroup>
                   </Field>
                 </Show>
                 <Field label={t("Highlight")} description={t("A soft yellow disc under the pointer, so viewers never lose it")}>
@@ -2429,21 +2432,15 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
               </div>
             </Field>
             <Field label={t("Click color")} stack>
-              <div class="swatches">
-                <For each={CLICK_COLORS}>
-                  {(hex) => (
-                    <button
-                      type="button"
-                      class="swatch"
-                      classList={{ on: pointerHex(ed.clickStyle().color) === hex }}
-                      style={{ background: hex }}
-                      aria-label={t("Click color {hex}", { hex })}
-                      aria-pressed={pointerHex(ed.clickStyle().color) === hex}
-                      data-tip={hex === CLICK_COLORS[0] ? t("White") : hex}
-                      onClick={() => ed.setClickColor(hex === CLICK_COLORS[0] ? null : hex)}
-                    />
-                  )}
-                </For>
+              <SwatchGroup
+                label={t("Click color")}
+                options={CLICK_COLORS}
+                selected={(hex) => pointerHex(ed.clickStyle().color) === hex}
+                onSelect={(hex) => ed.setClickColor(hex === CLICK_COLORS[0] ? null : hex)}
+                paint={(hex) => hex}
+                name={(hex) => t("Click color {hex}", { hex })}
+                tip={(hex) => (hex === CLICK_COLORS[0] ? t("White") : hex)}
+              >
                 <label class="swatch swatch-custom" data-tip={t("Custom color")}>
                   <input
                     type="color"
@@ -2452,7 +2449,7 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                     onInput={(e) => ed.setClickColor(e.currentTarget.value)}
                   />
                 </label>
-              </div>
+              </SwatchGroup>
             </Field>
             <Field label={t("Click size")} stack>
               <Slider

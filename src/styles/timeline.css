@@ -161,7 +161,7 @@
     --c: var(--t-speed);
   }
   .tl-ins.cut {
-    --c: var(--record-text);
+    --c: var(--t-cut);
   }
   .tl-tools {
     display: flex;
@@ -348,7 +348,7 @@
     color: var(--ink);
   }
   .tl-mute[aria-pressed="true"] {
-    color: var(--record-text);
+    color: var(--muted);
   }
   .tl-swatch {
     width: 8px;
@@ -396,19 +396,21 @@
     height: 100%;
     pointer-events: none;
   }
+  /* Tick hierarchy rises with weight in every theme: minor --line < mid --line-2 < major --text-2. */
   .tl-tick i {
     position: absolute;
     bottom: 0;
     width: 1px;
     height: 5px;
-    background: var(--line-strong);
+    background: var(--line);
   }
   .tl-tick.mid i {
     height: 8px;
+    background: var(--line-2);
   }
   .tl-tick.major i {
     height: 11px;
-    background: var(--faint);
+    background: var(--text-2);
   }
   .tl-tick b {
     position: absolute;
@@ -517,7 +519,7 @@
     padding: 0;
     overflow: visible;
     border: 1px solid color-mix(in srgb, var(--c) 55%, transparent);
-    border-radius: 7px;
+    border-radius: var(--r-sm);
     background: color-mix(in srgb, var(--c) 22%, var(--panel));
     color: var(--text);
     font-size: var(--fs-xs);
@@ -525,11 +527,12 @@
     white-space: nowrap;
     transition: opacity var(--dur-fast) var(--ease-standard);
   }
+  /* background-color only: per-kind patterns (speed chevrons) survive hover & selection. */
   .tl-seg:hover {
-    background: color-mix(in srgb, var(--c) 32%, var(--panel));
+    background-color: color-mix(in srgb, var(--c) 32%, var(--panel));
   }
   .tl-seg.selected {
-    background: color-mix(in srgb, var(--c) 38%, var(--panel));
+    background-color: color-mix(in srgb, var(--c) 38%, var(--panel));
     box-shadow: 0 0 0 2px var(--sel);
     color: var(--text);
     z-index: 3;
@@ -564,13 +567,13 @@
     --c: var(--t-note);
   }
   .tl-arrow {
-    --c: var(--t-audio);
+    --c: var(--t-note);
   }
   .tl-box {
     --c: var(--t-box);
   }
   .tl-stroke {
-    --c: var(--t-cut);
+    --c: var(--t-pen);
   }
   .tl-speed,
   .tl-cut {
@@ -578,16 +581,38 @@
     bottom: 4px;
     padding: 0;
   }
+  /* Speed: a crisp, static chevron rhythm (> > >) reads as "time runs faster here". */
   .tl-speed {
     --c: var(--t-speed);
+    --chev: color-mix(in srgb, var(--c) 34%, transparent);
+    background-image:
+      linear-gradient(to top right, transparent calc(50% - 1px), var(--chev) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)),
+      linear-gradient(to bottom right, transparent calc(50% - 1px), var(--chev) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px));
+    background-position:
+      0 0,
+      0 100%;
+    background-size: 9px 50%;
+    background-repeat: repeat-x;
   }
+  .tl-speed:hover,
+  .tl-speed.selected {
+    --chev: color-mix(in srgb, var(--c) 48%, transparent);
+  }
+  /* Cut: negative space, not a hue. A crisp --t-cut edge around a recessed --backdrop wash
+     with a neutral hatch, so removed time reads as a hole in the take. */
   .tl-cut {
-    --c: var(--record-text);
-    background-image: repeating-linear-gradient(
-      -45deg,
-      transparent 0 6px,
-      color-mix(in srgb, var(--record-text) 20%, transparent) 6px 9px
-    );
+    --c: var(--t-cut);
+    border: 1px solid var(--t-cut);
+    background: repeating-linear-gradient(-45deg, transparent 0 5px, var(--line) 5px 6px),
+      color-mix(in srgb, var(--backdrop) 82%, transparent);
+  }
+  .tl-cut:hover {
+    background: repeating-linear-gradient(-45deg, transparent 0 5px, var(--line-2) 5px 6px),
+      color-mix(in srgb, var(--backdrop) 70%, var(--panel));
+  }
+  .tl-cut.selected {
+    background: repeating-linear-gradient(-45deg, transparent 0 5px, var(--line-strong) 5px 6px),
+      var(--backdrop);
   }
   .tl-seg-body {
     display: flex;
@@ -680,7 +705,7 @@
     justify-content: center;
     gap: 4px;
     border: 1px dashed color-mix(in srgb, var(--t-zoom) 60%, transparent);
-    border-radius: 7px;
+    border-radius: var(--r-sm);
     background: color-mix(in srgb, var(--t-zoom) 8%, transparent);
     color: var(--t-zoom);
     font-size: var(--fs-xs);
@@ -751,7 +776,7 @@
     top: 3px;
     left: 5px;
     padding: 1px 5px;
-    border-radius: 4px;
+    border-radius: var(--r-xs);
     background: var(--raised);
     border: 1px solid var(--line-2);
     color: var(--text-2);
@@ -760,15 +785,22 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+  /* Playhead: positioned by Timeline.tsx via transform: translate3d(xPx, 0, 0) from left 0,
+     so scrubbing and playback stay on the compositor. Ink needle + keyline, never crimson. */
   .tl-playhead {
     position: absolute;
     top: 0;
     bottom: 0;
+    left: 0;
     z-index: 9;
     width: 2px;
     margin-left: -1px;
-    background: var(--record);
+    background: var(--playhead);
+    box-shadow:
+      -1px 0 0 color-mix(in srgb, var(--playhead-key) 55%, transparent),
+      1px 0 0 color-mix(in srgb, var(--playhead-key) 55%, transparent);
     pointer-events: none;
+    will-change: transform;
   }
   .tl-playhead-cap {
     position: absolute;
@@ -790,8 +822,10 @@
     width: 12px;
     height: 12px;
     border-radius: 3px 3px 6px 6px;
-    background: var(--record);
-    box-shadow: 0 0 0 2px var(--panel);
+    background: var(--playhead);
+    box-shadow:
+      0 0 0 1px var(--playhead-key),
+      0 0 0 2px var(--panel);
   }
   .tl-playhead-cap:focus-visible {
     outline: 2px solid var(--focus-ring);

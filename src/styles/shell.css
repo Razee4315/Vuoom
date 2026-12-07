@@ -437,10 +437,11 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--record);
+    background: var(--accent);
     box-shadow: 0 0 0 1.5px var(--panel);
   }
   .rail-tool.on .rail-lockdot {
+    background: var(--ink-text);
     box-shadow: 0 0 0 1.5px var(--ink);
   }
   .rail.compact .rail-lockdot {
@@ -510,7 +511,18 @@
   }
   .sb-dot.busy {
     background: var(--warn);
-    animation: pulse 1s var(--ease-standard) infinite;
+  }
+  /* The busy pulse only runs during real work (export, captions, saves) and only when motion
+     is allowed; playback shows the calm static .playing dot instead, so watching a take never
+     leaves an indicator pulsing. */
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .sb-dot.busy {
+      animation: pulse 1s var(--ease-standard) infinite;
+    }
+  }
+  .sb-dot.playing {
+    background: var(--ok);
+    box-shadow: 0 0 0 2px var(--ok-soft);
   }
   .sb-item {
     display: inline-flex;

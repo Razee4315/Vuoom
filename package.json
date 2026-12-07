@@ -17,18 +17,18 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.0",
-    "@tauri-apps/api": "^2.12.5",
-    "@tauri-apps/plugin-dialog": "^2.8.4",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2.7.3",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
     "solid-js": "^1.9.14"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.8",
-    "@tauri-apps/cli": "^2.12.6",
+    "@biomejs/biome": "^2.6.10",
+    "@tauri-apps/cli": "^2.13.0",
     "typescript": "~5.9.3",
-    "vite": "^8.3.8",
+    "vite": "^8.4.1",
     "vite-plugin-solid": "^2.11.17"
   }
 }

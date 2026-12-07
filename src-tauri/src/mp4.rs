@@ -427,14 +427,14 @@ pub fn pixels_to_nv12_strided<const BGRA: bool>(
 /// 8-row-pair strips.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn rgba_to_nv12(rgba: &[u8], w: usize, y: &mut [u8], uv: &mut [u8]) {
-    let h = if w == 0 { 0 } else { y.len() / w };
+    let h = y.len().checked_div(w).unwrap_or(0);
     pixels_to_nv12_strided::<false>(rgba, w * 4, w, h, y, w, uv, w);
 }
 
 /// Direct BGRA -> NV12 conversion (eliminates intermediate 33 MB RGBA swizzle on 1:1 frames).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn bgra_to_nv12(bgra: &[u8], w: usize, y: &mut [u8], uv: &mut [u8]) {
-    let h = if w == 0 { 0 } else { y.len() / w };
+    let h = y.len().checked_div(w).unwrap_or(0);
     pixels_to_nv12_strided::<true>(bgra, w * 4, w, h, y, w, uv, w);
 }
 

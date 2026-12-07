@@ -3,7 +3,12 @@
 //! and the decoded frames preview and export draw. See `docs/17-Camera.md`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Monotonic ID assigned to every decoded webcam frame so GPU texture upload deduplication
+/// never collides across clip switches.
+static NEXT_CAMERA_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 
 use serde::Serialize;
 use vuoom_camera::{CameraRecorder, Clock, TrackReader, FILE_NAME};
@@ -188,6 +193,7 @@ pub fn copy_track(from: &Path, to: &Path) -> Result<(), String> {
 
 /// A decoded camera frame.
 pub struct Decoded {
+    frame_id: u64,
     width: u32,
     height: u32,
     bgra: Vec<u8>,
@@ -200,6 +206,7 @@ impl Decoded {
             bgra: &self.bgra,
             width: self.width,
             height: self.height,
+            frame_id: Some(self.frame_id),
         }
     }
 }
@@ -245,6 +252,7 @@ impl Frames {
             }
         };
         let d = Arc::new(Decoded {
+            frame_id: NEXT_CAMERA_FRAME_ID.fetch_add(1, Ordering::Relaxed),
             width,
             height,
             bgra,

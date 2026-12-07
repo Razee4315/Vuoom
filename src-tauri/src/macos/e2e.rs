@@ -29,7 +29,9 @@ fn sample_take_exports_gif_and_mp4() {
     let summary = session.load_sample().expect("sample loads");
     println!("sample: {summary:?}");
     assert!(summary.frames > 10);
-    session.seek(1.0, Some(960)).expect("a frame composites");
+    session
+        .seek_with_gen(1.0, Some(960), session.bump_seek_gen())
+        .expect("a frame composites");
 
     let dir = out_dir();
     let gif = dir.join("sample.gif");

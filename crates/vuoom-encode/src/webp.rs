@@ -100,6 +100,25 @@ impl OwnedAnimEncoder {
         Ok(())
     }
 
+    fn assemble_len(self, end_timestamp_ms: i32) -> Result<u64, EncodeError> {
+        // Flush the final frame duration by passing a null picture at the end timestamp.
+        // SAFETY: `self.0` is live; passing null `frame` and null `config` terminates the stream.
+        let ok = unsafe {
+            libwebp_sys::WebPAnimEncoderAdd(self.0, ptr::null_mut(), end_timestamp_ms, ptr::null())
+        };
+        if ok == 0 {
+            return Err(EncodeError::Webp(self.last_error()));
+        }
+
+        let mut data = OwnedWebPData::new();
+        // SAFETY: `self.0` is live and `data.0` is initialized empty.
+        let ok = unsafe { libwebp_sys::WebPAnimEncoderAssemble(self.0, &mut data.0) };
+        if ok == 0 {
+            return Err(EncodeError::Webp(self.last_error()));
+        }
+        Ok(data.as_slice().len() as u64)
+    }
+
     fn assemble(self, end_timestamp_ms: i32) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::new();
         self.assemble_to_writer(end_timestamp_ms, &mut out)?;
@@ -117,19 +136,14 @@ impl Drop for OwnedAnimEncoder {
     }
 }
 
-/// RAII wrapper around `libwebp_sys::WebPPicture`.
+/// RAII wrapper around `libwebp_sys::WebPPicture`, pre-allocated once per animation and
+/// reused across frames via [`Self::import_rgba`] to eliminate per-frame C-heap churn.
 struct OwnedPicture(libwebp_sys::WebPPicture);
 
 impl OwnedPicture {
-    fn from_rgba(img: &RgbaImage) -> Result<Self, EncodeError> {
-        if !img.is_valid() {
-            return Err(EncodeError::Webp(format!(
-                "pixel buffer {} != {}x{}x4",
-                img.pixels.len(),
-                img.width,
-                img.height
-            )));
-        }
+    fn new(w: u32, h: u32) -> Result<Self, EncodeError> {
+        let wi = i32::try_from(w).map_err(|_| EncodeError::Webp("width overflows i32".into()))?;
+        let hi = i32::try_from(h).map_err(|_| EncodeError::Webp("height overflows i32".into()))?;
         let mut pic = MaybeUninit::<libwebp_sys::WebPPicture>::uninit();
         // SAFETY: must pass `WEBP_ENCODER_ABI_VERSION` (do not use `WebPPicture::new()`, which
         // passes `WEBP_DECODER_ABI_VERSION` in `libwebp-sys` 0.14).
@@ -145,21 +159,53 @@ impl OwnedPicture {
         // SAFETY: `WebPPictureInitInternal` succeeded and initialized the struct.
         let mut owned = Self(unsafe { pic.assume_init() });
         owned.0.use_argb = 1;
-        owned.0.width = i32::try_from(img.width)
-            .map_err(|_| EncodeError::Webp("width overflows i32".into()))?;
-        owned.0.height = i32::try_from(img.height)
-            .map_err(|_| EncodeError::Webp("height overflows i32".into()))?;
-        let stride = i32::try_from(img.width.saturating_mul(4))
-            .map_err(|_| EncodeError::Webp("stride overflows i32".into()))?;
-        // Composited frames are opaque; ImportRGBX skips scanning/allocating an alpha plane.
-        // SAFETY: `img.is_valid()` verified `pixels.len() == width * height * 4`.
-        let imported = unsafe {
-            libwebp_sys::WebPPictureImportRGBX(&mut owned.0, img.pixels.as_ptr(), stride)
-        };
-        if imported == 0 {
-            return Err(EncodeError::Webp("WebPPictureImportRGBX failed".into()));
+        owned.0.width = wi;
+        owned.0.height = hi;
+        // Allocate the internal ARGB32 plane once for the whole clip.
+        // SAFETY: `owned.0` is initialized with valid dimensions and `use_argb = 1`.
+        let alloc_ok = unsafe { libwebp_sys::WebPPictureAlloc(&mut owned.0) };
+        if alloc_ok == 0 || owned.0.argb.is_null() {
+            return Err(EncodeError::Webp("WebPPictureAlloc failed".into()));
         }
         Ok(owned)
+    }
+
+    fn import_rgba(&mut self, img: &RgbaImage) -> Result<(), EncodeError> {
+        if !img.is_valid() {
+            return Err(EncodeError::Webp(format!(
+                "pixel buffer {} != {}x{}x4",
+                img.pixels.len(),
+                img.width,
+                img.height
+            )));
+        }
+        if img.width as i32 != self.0.width || img.height as i32 != self.0.height {
+            return Err(EncodeError::Webp("frame dimensions differ".into()));
+        }
+        let (w, h) = (img.width as usize, img.height as usize);
+        let Ok(stride) = usize::try_from(self.0.argb_stride) else {
+            return Err(EncodeError::Webp("invalid WebPPicture argb_stride".into()));
+        };
+        if stride < w {
+            return Err(EncodeError::Webp("invalid WebPPicture argb_stride".into()));
+        }
+        // Pack opaque RGBA directly into libwebp's ARGB32 layout (`0xFF_RR_GG_BB`), matching
+        // `WebPPictureImportRGBX` without `WebPSafeFree` + `WebPSafeMalloc` on every frame.
+        // SAFETY: `WebPPictureAlloc` allocated at least `stride * h` `u32` pixels at `argb`.
+        let dst_all = unsafe { std::slice::from_raw_parts_mut(self.0.argb, stride * h) };
+        let (src_px, _) = img.pixels.as_chunks::<4>();
+        if stride == w {
+            for (d, &[r, g, b, _]) in dst_all.iter_mut().zip(src_px) {
+                *d = 0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            }
+        } else {
+            for (dst_row, src_row) in dst_all.chunks_exact_mut(stride).zip(src_px.chunks_exact(w)) {
+                for (d, &[r, g, b, _]) in dst_row[..w].iter_mut().zip(src_row) {
+                    *d = 0xFF00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -219,7 +265,10 @@ fn build_options() -> Result<libwebp_sys::WebPAnimEncoderOptions, EncodeError> {
     Ok(opts)
 }
 
-fn build_config(settings: &WebpSettings) -> Result<libwebp_sys::WebPConfig, EncodeError> {
+fn build_config(
+    settings: &WebpSettings,
+    fast_estimate: bool,
+) -> Result<libwebp_sys::WebPConfig, EncodeError> {
     let quality = f32::from(settings.quality.min(100));
     let mut cfg = MaybeUninit::<libwebp_sys::WebPConfig>::uninit();
     // SAFETY: must pass `WEBP_ENCODER_ABI_VERSION` (do not use `WebPConfig::new()`).
@@ -249,8 +298,9 @@ fn build_config(settings: &WebpSettings) -> Result<libwebp_sys::WebPConfig, Enco
     cfg.image_hint = libwebp_sys::WebPImageHint::WEBP_HINT_GRAPH;
     cfg.thread_level = 1;
     // Enable sharp YUV on high-quality lossy exports (quality >= 90) so colored 1px UI text
-    // and syntax highlighting stay razor-sharp without 4:2:0 chroma bleeding.
-    cfg.use_sharp_yuv = i32::from(!settings.lossless && settings.quality >= 90);
+    // and syntax highlighting stay razor-sharp without 4:2:0 chroma bleeding. Skip during fast
+    // size estimation since sharp YUV runs 2-3x slower with minimal effect on byte count.
+    cfg.use_sharp_yuv = i32::from(!fast_estimate && !settings.lossless && settings.quality >= 90);
     // SAFETY: `cfg` is initialized.
     if unsafe { libwebp_sys::WebPValidateConfig(&cfg) } == 0 {
         return Err(EncodeError::Webp("invalid WebP encoder config".into()));
@@ -304,6 +354,60 @@ pub fn encode_webp_to_vec(
         settings,
         &|_, _| {},
     )
+}
+
+/// Fast animated WebP byte-size estimator for live UI slider previews: borrows `frames`
+/// without cloning RGBA buffers, skips `use_sharp_yuv` (2-3x faster on quality >= 90),
+/// reuses a single [`OwnedPicture`], and returns only the assembled byte length.
+///
+/// # Errors
+/// Returns [`EncodeError`] if there are no frames, dimensions are invalid/mismatched, or
+/// libwebp rejects the encode.
+pub fn estimate_webp_bytes_fast(
+    frames: &[RgbaImage],
+    settings: &WebpSettings,
+) -> Result<u64, EncodeError> {
+    if frames.is_empty() {
+        return Err(EncodeError::NoFrames);
+    }
+    let opts = build_options()?;
+    let cfg = build_config(settings, true)?;
+    fn scale_ref(img: &RgbaImage, width: Option<u32>) -> std::borrow::Cow<'_, RgbaImage> {
+        match width {
+            Some(cap) if cap > 0 && cap < img.width => {
+                std::borrow::Cow::Owned(downscale_rgba(img, cap))
+            }
+            _ => std::borrow::Cow::Borrowed(img),
+        }
+    }
+
+    let first = scale_ref(&frames[0], settings.width);
+    let (w, h) = (first.width, first.height);
+    validate_dims(w, h)?;
+
+    let mut encoder = OwnedAnimEncoder::new(w, h, &opts)?;
+    let mut pic = OwnedPicture::new(w, h)?;
+    let mut prev_ts = frame_timestamp_ms(0, settings.fps, 0);
+    pic.import_rgba(&first)?;
+    encoder.add_frame(&mut pic, prev_ts, &cfg)?;
+
+    for (i, raw) in frames.iter().enumerate().skip(1) {
+        let img = scale_ref(raw, settings.width);
+        if img.width != w || img.height != h {
+            return Err(EncodeError::Webp("frame dimensions differ".into()));
+        }
+        let ts = frame_timestamp_ms(i, settings.fps, prev_ts);
+        pic.import_rgba(&img)?;
+        encoder.add_frame(&mut pic, ts, &cfg)?;
+        prev_ts = ts;
+    }
+
+    let raw_end = ((frames.len() as u64 * 1000) + u64::from(settings.fps.max(1)) / 2)
+        / u64::from(settings.fps.max(1));
+    let end_ts = i32::try_from(raw_end)
+        .unwrap_or(i32::MAX)
+        .max(prev_ts.saturating_add(1));
+    encoder.assemble_len(end_ts)
 }
 
 /// Encode RGBA `frames` into an animated WebP file at `out`.
@@ -430,7 +534,7 @@ where
     };
 
     let opts = build_options()?;
-    let cfg = build_config(settings)?;
+    let cfg = build_config(settings, false)?;
     let total_work = count + 1;
 
     let first = match frame(0).map_err(EncodeError::Webp)? {
@@ -443,11 +547,11 @@ where
     validate_dims(w, h)?;
 
     let mut encoder = OwnedAnimEncoder::new(w, h, &opts)?;
+    let mut pic = OwnedPicture::new(w, h)?;
     let mut prev_ts = frame_timestamp_ms(0, settings.fps, 0);
-    let mut pic = OwnedPicture::from_rgba(&first)?;
+    pic.import_rgba(&first)?;
     on_release(first.pixels);
     encoder.add_frame(&mut pic, prev_ts, &cfg)?;
-    drop(pic);
     progress(1, total_work);
 
     for i in 1..count {
@@ -463,7 +567,7 @@ where
                     return Err(EncodeError::Webp("frame dimensions differ".into()));
                 }
                 let ts = frame_timestamp_ms(i, settings.fps, prev_ts);
-                let mut pic = OwnedPicture::from_rgba(&img)?;
+                pic.import_rgba(&img)?;
                 on_release(img.pixels);
                 encoder.add_frame(&mut pic, ts, &cfg)?;
                 prev_ts = ts;
@@ -765,5 +869,30 @@ mod tests {
         let (info, timestamps) = decode_webp(&bytes);
         assert_eq!(info.frame_count, 2);
         assert_eq!(timestamps, vec![300, 500]);
+    }
+
+    #[test]
+    fn fast_estimator_tracks_encoded_size_without_sharp_yuv() {
+        let frames = vec![
+            solid(24, 24, [240, 60, 40, 255]),
+            solid(24, 24, [40, 200, 240, 255]),
+        ];
+        assert!(matches!(
+            estimate_webp_bytes_fast(&[], &WebpSettings::balanced()),
+            Err(EncodeError::NoFrames)
+        ));
+        // Below sharp-YUV threshold (quality 80): exact byte match.
+        let s80 = WebpSettings {
+            fps: 20,
+            width: None,
+            quality: 80,
+            lossless: false,
+            method: 2,
+        };
+        let exact = encode_webp_to_vec(&frames, &s80).unwrap().len() as u64;
+        assert_eq!(estimate_webp_bytes_fast(&frames, &s80).unwrap(), exact);
+        // Above sharp-YUV threshold (quality 95): fast estimate succeeds and is non-zero.
+        let s95 = WebpSettings { quality: 95, ..s80 };
+        assert!(estimate_webp_bytes_fast(&frames, &s95).unwrap() > 0);
     }
 }

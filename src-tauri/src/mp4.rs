@@ -42,22 +42,22 @@ fn chroma(wr: i32, wg: i32, wb: i32, (r, g, b): (i32, i32, i32)) -> u8 {
     (((wr * r + wg * g + wb * b + (1 << 16)) >> 17) + 128) as u8
 }
 
-/// Two rows of tightly-packed 4-byte pixels (`BGRA = false` for RGBA, `BGRA = true` for
-/// BGRA) into two rows of luma and one row of interleaved chroma (2×2 box average).
+/// Two rows of 4-byte pixels (`BGRA = false` for RGBA, `BGRA = true` for BGRA) into two
+/// rows of luma and one row of interleaved chroma (2×2 box average).
 #[inline]
 fn nv12_row_pair_scalar<const BGRA: bool>(
-    src: &[u8],
+    top: &[u8],
+    bottom: &[u8],
     w: usize,
-    y_rows: &mut [u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
     uv_row: &mut [u8],
 ) {
-    let (top, bottom) = src.split_at(w * 4);
-    let (y_top, y_bottom) = y_rows.split_at_mut(w);
-    let (top, _) = top.as_chunks::<8>();
-    let (bottom, _) = bottom.as_chunks::<8>();
-    let (y_top, _) = y_top.as_chunks_mut::<2>();
-    let (y_bottom, _) = y_bottom.as_chunks_mut::<2>();
-    let (uv, _) = uv_row.as_chunks_mut::<2>();
+    let (top, _) = top[..w * 4].as_chunks::<8>();
+    let (bottom, _) = bottom[..w * 4].as_chunks::<8>();
+    let (y_top, _) = y_top[..w].as_chunks_mut::<2>();
+    let (y_bottom, _) = y_bottom[..w].as_chunks_mut::<2>();
+    let (uv, _) = uv_row[..w].as_chunks_mut::<2>();
     let lumas = y_top.iter_mut().zip(y_bottom);
     let blocks = top.iter().zip(bottom).zip(lumas).zip(uv);
     let (ir, ib) = if BGRA {
@@ -79,14 +79,17 @@ fn nv12_row_pair_scalar<const BGRA: bool>(
     }
 }
 
-/// Bit-exact AVX2 BT.709 studio-range row-pair converter (processes 8 pixels / 4 2×2 blocks
-/// per iteration, falling back to scalar for any trailing `< 8` pixels).
+/// Bit-exact AVX2 BT.709 studio-range row-pair converter using 16-bit `_mm256_madd_epi16`
+/// (processes 16 pixels / 8 2×2 blocks per iteration, delegating any trailing `< 16` pixels
+/// to [`nv12_row_pair_scalar`]).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn nv12_row_pair_avx2<const BGRA: bool>(
-    src: &[u8],
+    top: &[u8],
+    bottom: &[u8],
     w: usize,
-    y_rows: &mut [u8],
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
     uv_row: &mut [u8],
 ) {
     #[cfg(target_arch = "x86")]
@@ -94,205 +97,345 @@ unsafe fn nv12_row_pair_avx2<const BGRA: bool>(
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    let (top, bottom) = src.split_at(w * 4);
-    let (y_top, y_bottom) = y_rows.split_at_mut(w);
-    let simd_w = w & !7usize;
+    let simd_w = w & !15usize;
+    let zero = _mm256_setzero_si256();
 
-    // Deinterleave shuffle: from 4 pixels [c0,c1,c2,c3, ...] per 128-bit lane, extract
-    // R0..3, G0..3, B0..3 into bytes 0..4, 4..8, 8..12 of each 128-bit lane.
-    let shuf_rgb = if BGRA {
-        _mm256_setr_epi8(
-            2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12, -1, -1, -1, -1, 2, 6, 10, 14, 1, 5, 9, 13, 0,
-            4, 8, 12, -1, -1, -1, -1,
-        )
+    let (w_y0, w_y2) = if BGRA {
+        (Y_B as i16, Y_R as i16)
     } else {
-        _mm256_setr_epi8(
-            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6,
-            10, 14, -1, -1, -1, -1,
-        )
+        (Y_R as i16, Y_B as i16)
     };
-    let k_yr = _mm256_set1_epi32(Y_R);
-    let k_yg = _mm256_set1_epi32(Y_G);
-    let k_yb = _mm256_set1_epi32(Y_B);
+    let w_y1 = Y_G as i16;
+    let k_y = _mm256_setr_epi16(
+        w_y0, w_y1, w_y2, 0, w_y0, w_y1, w_y2, 0, w_y0, w_y1, w_y2, 0, w_y0, w_y1, w_y2, 0,
+    );
+
+    let (w_cb0, w_cb2) = if BGRA {
+        (CB_B as i16, CB_R as i16)
+    } else {
+        (CB_R as i16, CB_B as i16)
+    };
+    let w_cb1 = CB_G as i16;
+    let k_cb = _mm256_setr_epi16(
+        w_cb0, w_cb1, w_cb2, 0, w_cb0, w_cb1, w_cb2, 0, w_cb0, w_cb1, w_cb2, 0, w_cb0, w_cb1,
+        w_cb2, 0,
+    );
+
+    let (w_cr0, w_cr2) = if BGRA {
+        (CR_B as i16, CR_R as i16)
+    } else {
+        (CR_R as i16, CR_B as i16)
+    };
+    let w_cr1 = CR_G as i16;
+    let k_cr = _mm256_setr_epi16(
+        w_cr0, w_cr1, w_cr2, 0, w_cr0, w_cr1, w_cr2, 0, w_cr0, w_cr1, w_cr2, 0, w_cr0, w_cr1,
+        w_cr2, 0,
+    );
+
     let k_y_round = _mm256_set1_epi32(1 << 14);
-    let k_y_off = _mm256_set1_epi32(16);
+    let k_y_off16 = _mm_set1_epi8(16);
+    let k_c_round = _mm256_set1_epi32(1 << 16);
+    let k_c_off = _mm256_set1_epi32(128);
+    // Reorder [Cb0, Cb1, Cr0, Cr1, Cb2, Cb3, Cr2, Cr3, ...] -> [Cb0, Cr0, Cb1, Cr1, ...].
+    let shuf_uv = _mm_setr_epi8(0, 2, 1, 3, 4, 6, 5, 7, 8, 10, 9, 11, 12, 14, 13, 15);
 
-    let k_cbr = _mm_set1_epi32(CB_R);
-    let k_cbg = _mm_set1_epi32(CB_G);
-    let k_cbb = _mm_set1_epi32(CB_B);
-    let k_crr = _mm_set1_epi32(CR_R);
-    let k_crg = _mm_set1_epi32(CR_G);
-    let k_crb = _mm_set1_epi32(CR_B);
-    let k_c_round = _mm_set1_epi32(1 << 16);
-    let k_c_off = _mm_set1_epi32(128);
+    macro_rules! luma8 {
+        ($lo:expr, $hi:expr) => {{
+            let y = _mm256_hadd_epi32(_mm256_madd_epi16($lo, k_y), _mm256_madd_epi16($hi, k_y));
+            _mm256_srai_epi32::<15>(_mm256_add_epi32(y, k_y_round))
+        }};
+    }
 
-    // Pack 8 i32 luma values (already in 16..=235) into 8 contiguous u8 bytes.
-    let pack8_u8 = |v: __m256i| -> u64 {
-        let lo = _mm256_castsi256_si128(v);
-        let hi = _mm256_extracti128_si256::<1>(v);
-        let p16 = _mm_packs_epi32(lo, hi);
-        let p8 = _mm_packus_epi16(p16, p16);
-        _mm_cvtsi128_si64(p8) as u64
-    };
-
-    // Unpack 4+4 u8 channel bytes from bytes [offset..offset+4] of each 128-bit lane into
-    // 8 i32s in lane order (pixels 0..7).
-    let unpack_ch = |deint: __m256i, shift_bytes: i32| -> __m256i {
-        let lo = _mm256_castsi256_si128(deint);
-        let hi = _mm256_extracti128_si256::<1>(deint);
-        let (lo_s, hi_s) = match shift_bytes {
-            0 => (lo, hi),
-            4 => (_mm_srli_si128::<4>(lo), _mm_srli_si128::<4>(hi)),
-            _ => (_mm_srli_si128::<8>(lo), _mm_srli_si128::<8>(hi)),
-        };
-        let lo32 = _mm_cvtepu8_epi32(lo_s);
-        let hi32 = _mm_cvtepu8_epi32(hi_s);
-        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo32), hi32)
-    };
-
-    // Pairwise-sum 8 i32s (pixels 0..7) into 4 i32s (pairs [0+1, 2+3, 4+5, 6+7]).
-    let pair_sum4 = |v: __m256i| -> __m128i {
-        let lo = _mm256_castsi256_si128(v);
-        let hi = _mm256_extracti128_si256::<1>(v);
-        _mm_hadd_epi32(lo, hi)
-    };
+    macro_rules! pack16_y {
+        ($a:expr, $b:expr) => {{
+            let p16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32($a, $b));
+            let lo = _mm256_castsi256_si128(p16);
+            let hi = _mm256_extracti128_si256::<1>(p16);
+            _mm_add_epi8(_mm_packus_epi16(lo, hi), k_y_off16)
+        }};
+    }
 
     let mut x = 0usize;
     while x < simd_w {
-        let t_raw = _mm256_loadu_si256(top.as_ptr().add(x * 4).cast::<__m256i>());
-        let b_raw = _mm256_loadu_si256(bottom.as_ptr().add(x * 4).cast::<__m256i>());
-        let t_deint = _mm256_shuffle_epi8(t_raw, shuf_rgb);
-        let b_deint = _mm256_shuffle_epi8(b_raw, shuf_rgb);
+        let t0 = _mm256_loadu_si256(top.as_ptr().add(x * 4).cast::<__m256i>());
+        let t1 = _mm256_loadu_si256(top.as_ptr().add(x * 4 + 32).cast::<__m256i>());
+        let b0 = _mm256_loadu_si256(bottom.as_ptr().add(x * 4).cast::<__m256i>());
+        let b1 = _mm256_loadu_si256(bottom.as_ptr().add(x * 4 + 32).cast::<__m256i>());
 
-        let tr = unpack_ch(t_deint, 0);
-        let tg = unpack_ch(t_deint, 4);
-        let tb = unpack_ch(t_deint, 8);
-        let br = unpack_ch(b_deint, 0);
-        let bg = unpack_ch(b_deint, 4);
-        let bb = unpack_ch(b_deint, 8);
+        let t0_lo = _mm256_unpacklo_epi8(t0, zero);
+        let t0_hi = _mm256_unpackhi_epi8(t0, zero);
+        let t1_lo = _mm256_unpacklo_epi8(t1, zero);
+        let t1_hi = _mm256_unpackhi_epi8(t1, zero);
+        let b0_lo = _mm256_unpacklo_epi8(b0, zero);
+        let b0_hi = _mm256_unpackhi_epi8(b0, zero);
+        let b1_lo = _mm256_unpacklo_epi8(b1, zero);
+        let b1_hi = _mm256_unpackhi_epi8(b1, zero);
 
-        let yt = _mm256_add_epi32(
-            _mm256_srai_epi32::<15>(_mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_add_epi32(_mm256_mullo_epi32(k_yr, tr), _mm256_mullo_epi32(k_yg, tg)),
-                    _mm256_mullo_epi32(k_yb, tb),
-                ),
-                k_y_round,
-            )),
-            k_y_off,
+        let yt0 = luma8!(t0_lo, t0_hi);
+        let yt1 = luma8!(t1_lo, t1_hi);
+        let yb0 = luma8!(b0_lo, b0_hi);
+        let yb1 = luma8!(b1_lo, b1_hi);
+
+        _mm_storeu_si128(
+            y_top.as_mut_ptr().add(x).cast::<__m128i>(),
+            pack16_y!(yt0, yt1),
         );
-        let yb = _mm256_add_epi32(
-            _mm256_srai_epi32::<15>(_mm256_add_epi32(
-                _mm256_add_epi32(
-                    _mm256_add_epi32(_mm256_mullo_epi32(k_yr, br), _mm256_mullo_epi32(k_yg, bg)),
-                    _mm256_mullo_epi32(k_yb, bb),
-                ),
-                k_y_round,
-            )),
-            k_y_off,
+        _mm_storeu_si128(
+            y_bottom.as_mut_ptr().add(x).cast::<__m128i>(),
+            pack16_y!(yb0, yb1),
         );
 
-        std::ptr::write_unaligned(y_top.as_mut_ptr().add(x).cast::<u64>(), pack8_u8(yt));
-        std::ptr::write_unaligned(y_bottom.as_mut_ptr().add(x).cast::<u64>(), pack8_u8(yb));
+        // Sum vertical pairs, then horizontal pairs inside each 128-bit lane -> 4 + 4 2×2
+        // block channel sums (each in 0..=1020, exact in i16).
+        let v0_lo = _mm256_add_epi16(t0_lo, b0_lo);
+        let v0_hi = _mm256_add_epi16(t0_hi, b0_hi);
+        let sum0 = _mm256_add_epi16(
+            _mm256_unpacklo_epi64(v0_lo, v0_hi),
+            _mm256_unpackhi_epi64(v0_lo, v0_hi),
+        );
+        let v1_lo = _mm256_add_epi16(t1_lo, b1_lo);
+        let v1_hi = _mm256_add_epi16(t1_hi, b1_hi);
+        let sum1 = _mm256_add_epi16(
+            _mm256_unpacklo_epi64(v1_lo, v1_hi),
+            _mm256_unpackhi_epi64(v1_lo, v1_hi),
+        );
 
-        let sr = pair_sum4(_mm256_add_epi32(tr, br));
-        let sg = pair_sum4(_mm256_add_epi32(tg, bg));
-        let sb = pair_sum4(_mm256_add_epi32(tb, bb));
-
-        let cb = _mm_add_epi32(
-            _mm_srai_epi32::<17>(_mm_add_epi32(
-                _mm_add_epi32(
-                    _mm_add_epi32(_mm_mullo_epi32(k_cbr, sr), _mm_mullo_epi32(k_cbg, sg)),
-                    _mm_mullo_epi32(k_cbb, sb),
-                ),
-                k_c_round,
-            )),
+        let uv0 = _mm256_hadd_epi32(_mm256_madd_epi16(sum0, k_cb), _mm256_madd_epi16(sum0, k_cr));
+        let uv1 = _mm256_hadd_epi32(_mm256_madd_epi16(sum1, k_cb), _mm256_madd_epi16(sum1, k_cr));
+        let uv0 = _mm256_add_epi32(
+            _mm256_srai_epi32::<17>(_mm256_add_epi32(uv0, k_c_round)),
             k_c_off,
         );
-        let cr = _mm_add_epi32(
-            _mm_srai_epi32::<17>(_mm_add_epi32(
-                _mm_add_epi32(
-                    _mm_add_epi32(_mm_mullo_epi32(k_crr, sr), _mm_mullo_epi32(k_crg, sg)),
-                    _mm_mullo_epi32(k_crb, sb),
-                ),
-                k_c_round,
-            )),
+        let uv1 = _mm256_add_epi32(
+            _mm256_srai_epi32::<17>(_mm256_add_epi32(uv1, k_c_round)),
             k_c_off,
         );
-        // Interleave [cb0, cr0, cb1, cr1, cb2, cr2, cb3, cr3] into 8 bytes.
-        let cb16 = _mm_packs_epi32(cb, cb);
-        let cr16 = _mm_packs_epi32(cr, cr);
-        let cb8 = _mm_packus_epi16(cb16, cb16);
-        let cr8 = _mm_packus_epi16(cr16, cr16);
-        let uv8 = _mm_unpacklo_epi8(cb8, cr8);
-        let uv64 = _mm_cvtsi128_si64(uv8) as u64;
-        std::ptr::write_unaligned(uv_row.as_mut_ptr().add(x).cast::<u64>(), uv64);
 
-        x += 8;
+        let uv16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(uv0, uv1));
+        let uv_lo = _mm256_castsi256_si128(uv16);
+        let uv_hi = _mm256_extracti128_si256::<1>(uv16);
+        let uv8 = _mm_shuffle_epi8(_mm_packus_epi16(uv_lo, uv_hi), shuf_uv);
+        _mm_storeu_si128(uv_row.as_mut_ptr().add(x).cast::<__m128i>(), uv8);
+
+        x += 16;
     }
 
     if simd_w < w {
-        let (ir, ib) = if BGRA {
-            (2usize, 0usize)
-        } else {
-            (0usize, 2usize)
-        };
-        while x + 1 < w {
-            let t0 = x * 4;
-            let t1 = t0 + 4;
-            y_top[x] = luma(top[t0 + ir], top[t0 + 1], top[t0 + ib]);
-            y_top[x + 1] = luma(top[t1 + ir], top[t1 + 1], top[t1 + ib]);
-            y_bottom[x] = luma(bottom[t0 + ir], bottom[t0 + 1], bottom[t0 + ib]);
-            y_bottom[x + 1] = luma(bottom[t1 + ir], bottom[t1 + 1], bottom[t1 + ib]);
-            let sum = |c: usize| {
-                i32::from(top[t0 + c])
-                    + i32::from(top[t1 + c])
-                    + i32::from(bottom[t0 + c])
-                    + i32::from(bottom[t1 + c])
-            };
-            let rgb = (sum(ir), sum(1), sum(ib));
-            uv_row[x] = chroma(CB_R, CB_G, CB_B, rgb);
-            uv_row[x + 1] = chroma(CR_R, CR_G, CR_B, rgb);
-            x += 2;
-        }
+        nv12_row_pair_scalar::<BGRA>(
+            &top[simd_w * 4..],
+            &bottom[simd_w * 4..],
+            w - simd_w,
+            &mut y_top[simd_w..],
+            &mut y_bottom[simd_w..],
+            &mut uv_row[simd_w..],
+        );
     }
 }
 
-fn pixels_to_nv12<const BGRA: bool>(pixels: &[u8], w: usize, y: &mut [u8], uv: &mut [u8]) {
+/// Bit-exact AArch64 NEON BT.709 studio-range row-pair converter (processes 16 pixels / 8
+/// 2×2 blocks per iteration, delegating any trailing `< 16` pixels to [`nv12_row_pair_scalar`]).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn nv12_row_pair_neon<const BGRA: bool>(
+    top: &[u8],
+    bottom: &[u8],
+    w: usize,
+    y_top: &mut [u8],
+    y_bottom: &mut [u8],
+    uv_row: &mut [u8],
+) {
+    use std::arch::aarch64::*;
+
+    let simd_w = w & !15usize;
+    let k_yr = vdup_n_u16(Y_R as u16);
+    let k_yg = vdup_n_u16(Y_G as u16);
+    let k_yb = vdup_n_u16(Y_B as u16);
+    let k_y_round = vdupq_n_u32(1 << 14);
+    let k_y_off = vdupq_n_u8(16);
+
+    let k_cbr = vdup_n_s16(CB_R as i16);
+    let k_cbg = vdup_n_s16(CB_G as i16);
+    let k_cbb = vdup_n_s16(CB_B as i16);
+    let k_crr = vdup_n_s16(CR_R as i16);
+    let k_crg = vdup_n_s16(CR_G as i16);
+    let k_crb = vdup_n_s16(CR_B as i16);
+    let k_c_round = vdupq_n_s32(1 << 16);
+    let k_c_off = vdupq_n_s32(128);
+
+    macro_rules! luma4 {
+        ($r:expr, $g:expr, $b:expr) => {{
+            let acc = vmull_u16($r, k_yr);
+            let acc = vmlal_u16(acc, $g, k_yg);
+            let acc = vmlal_u16(acc, $b, k_yb);
+            vmovn_u32(vshrq_n_u32::<15>(vaddq_u32(acc, k_y_round)))
+        }};
+    }
+
+    macro_rules! luma16 {
+        ($r:expr, $g:expr, $b:expr) => {{
+            let rl = vmovl_u8(vget_low_u8($r));
+            let gl = vmovl_u8(vget_low_u8($g));
+            let bl = vmovl_u8(vget_low_u8($b));
+            let rh = vmovl_u8(vget_high_u8($r));
+            let gh = vmovl_u8(vget_high_u8($g));
+            let bh = vmovl_u8(vget_high_u8($b));
+            let y0 = luma4!(vget_low_u16(rl), vget_low_u16(gl), vget_low_u16(bl));
+            let y1 = luma4!(vget_high_u16(rl), vget_high_u16(gl), vget_high_u16(bl));
+            let y2 = luma4!(vget_low_u16(rh), vget_low_u16(gh), vget_low_u16(bh));
+            let y3 = luma4!(vget_high_u16(rh), vget_high_u16(gh), vget_high_u16(bh));
+            let lo8 = vmovn_u16(vcombine_u16(y0, y1));
+            let hi8 = vmovn_u16(vcombine_u16(y2, y3));
+            vaddq_u8(vcombine_u8(lo8, hi8), k_y_off)
+        }};
+    }
+
+    macro_rules! chroma4 {
+        ($r:expr, $g:expr, $b:expr, $wr:expr, $wg:expr, $wb:expr) => {{
+            let acc = vmull_s16($r, $wr);
+            let acc = vmlal_s16(acc, $g, $wg);
+            let acc = vmlal_s16(acc, $b, $wb);
+            let shifted = vshrq_n_s32::<17>(vaddq_s32(acc, k_c_round));
+            vmovn_s32(vaddq_s32(shifted, k_c_off))
+        }};
+    }
+
+    let mut x = 0usize;
+    while x < simd_w {
+        let t = vld4q_u8(top.as_ptr().add(x * 4));
+        let b = vld4q_u8(bottom.as_ptr().add(x * 4));
+        let (tr, tg, tb) = if BGRA {
+            (t.2, t.1, t.0)
+        } else {
+            (t.0, t.1, t.2)
+        };
+        let (br, bg, bb) = if BGRA {
+            (b.2, b.1, b.0)
+        } else {
+            (b.0, b.1, b.2)
+        };
+
+        let yt = luma16!(tr, tg, tb);
+        let yb = luma16!(br, bg, bb);
+        vst1q_u8(y_top.as_mut_ptr().add(x), yt);
+        vst1q_u8(y_bottom.as_mut_ptr().add(x), yb);
+
+        // 2×2 block channel sums in `0..=1020` (8 blocks across the 16-pixel span).
+        let sr = vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(tr), br));
+        let sg = vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(tg), bg));
+        let sb = vreinterpretq_s16_u16(vpadalq_u8(vpaddlq_u8(tb), bb));
+        let (sr_lo, sr_hi) = (vget_low_s16(sr), vget_high_s16(sr));
+        let (sg_lo, sg_hi) = (vget_low_s16(sg), vget_high_s16(sg));
+        let (sb_lo, sb_hi) = (vget_low_s16(sb), vget_high_s16(sb));
+
+        let cb_lo = chroma4!(sr_lo, sg_lo, sb_lo, k_cbr, k_cbg, k_cbb);
+        let cb_hi = chroma4!(sr_hi, sg_hi, sb_hi, k_cbr, k_cbg, k_cbb);
+        let cr_lo = chroma4!(sr_lo, sg_lo, sb_lo, k_crr, k_crg, k_crb);
+        let cr_hi = chroma4!(sr_hi, sg_hi, sb_hi, k_crr, k_crg, k_crb);
+
+        let cb8 = vqmovun_s16(vcombine_s16(cb_lo, cb_hi));
+        let cr8 = vqmovun_s16(vcombine_s16(cr_lo, cr_hi));
+        vst2_u8(uv_row.as_mut_ptr().add(x), uint8x8x2_t(cb8, cr8));
+
+        x += 16;
+    }
+
+    if simd_w < w {
+        nv12_row_pair_scalar::<BGRA>(
+            &top[simd_w * 4..],
+            &bottom[simd_w * 4..],
+            w - simd_w,
+            &mut y_top[simd_w..],
+            &mut y_bottom[simd_w..],
+            &mut uv_row[simd_w..],
+        );
+    }
+}
+
+/// Convert strided RGBA (`BGRA = false`) or BGRA (`BGRA = true`) pixels to strided NV12
+/// planes (`y` and interleaved `uv`) using BT.709 studio-range integer math. Dispatches
+/// 16-px/iter AVX2 on x86/x86_64 and 16-px/iter NEON on AArch64, parallelized across
+/// 8-row-pair strips.
+#[allow(clippy::too_many_arguments)]
+pub fn pixels_to_nv12_strided<const BGRA: bool>(
+    pixels: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    y: &mut [u8],
+    y_stride: usize,
+    uv: &mut [u8],
+    uv_stride: usize,
+) {
     use rayon::prelude::*;
+    let pairs = h / 2;
+    if w < 2 || pairs == 0 {
+        return;
+    }
+    debug_assert!(src_stride >= w * 4 && y_stride >= w && uv_stride >= w);
     const PAIR_GROUP: usize = 8;
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let use_avx2 = std::is_x86_feature_detected!("avx2");
-    y.par_chunks_mut(w * 2 * PAIR_GROUP)
-        .zip(uv.par_chunks_mut(w * PAIR_GROUP))
-        .zip(pixels.par_chunks(w * 8 * PAIR_GROUP))
+    let y_len = pairs * 2 * y_stride;
+    let uv_len = pairs * uv_stride;
+    let src_len = pairs * 2 * src_stride;
+    y[..y_len]
+        .par_chunks_mut(y_stride * 2 * PAIR_GROUP)
+        .zip(uv[..uv_len].par_chunks_mut(uv_stride * PAIR_GROUP))
+        .zip(pixels[..src_len].par_chunks(src_stride * 2 * PAIR_GROUP))
         .for_each(|((y_strip, uv_strip), src_strip)| {
-            for ((y_rows, uv_row), src) in y_strip
-                .chunks_mut(w * 2)
-                .zip(uv_strip.chunks_mut(w))
-                .zip(src_strip.chunks(w * 8))
+            for ((y_rows, uv_row), src_rows) in y_strip
+                .chunks_mut(y_stride * 2)
+                .zip(uv_strip.chunks_mut(uv_stride))
+                .zip(src_strip.chunks(src_stride * 2))
             {
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                if use_avx2 {
-                    // SAFETY: runtime feature check confirmed AVX2 support.
-                    unsafe { nv12_row_pair_avx2::<BGRA>(src, w, y_rows, uv_row) };
-                    continue;
+                let (src_top, src_bottom) = src_rows.split_at(src_stride);
+                let (y_top, y_bottom) = y_rows.split_at_mut(y_stride);
+                let top = &src_top[..w * 4];
+                let bottom = &src_bottom[..w * 4];
+                let yt = &mut y_top[..w];
+                let yb = &mut y_bottom[..w];
+                let uv_out = &mut uv_row[..w];
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // SAFETY: AArch64 mandates NEON support on every CPU.
+                    unsafe { nv12_row_pair_neon::<BGRA>(top, bottom, w, yt, yb, uv_out) };
                 }
-                nv12_row_pair_scalar::<BGRA>(src, w, y_rows, uv_row);
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                {
+                    if use_avx2 {
+                        // SAFETY: runtime feature check confirmed AVX2 support.
+                        unsafe { nv12_row_pair_avx2::<BGRA>(top, bottom, w, yt, yb, uv_out) };
+                    } else {
+                        nv12_row_pair_scalar::<BGRA>(top, bottom, w, yt, yb, uv_out);
+                    }
+                }
+                #[cfg(not(any(
+                    target_arch = "x86",
+                    target_arch = "x86_64",
+                    target_arch = "aarch64"
+                )))]
+                {
+                    nv12_row_pair_scalar::<BGRA>(top, bottom, w, yt, yb, uv_out);
+                }
             }
         });
 }
 
 /// Convert a tightly packed RGBA frame, `w` pixels wide (`w` and the height even), to NV12:
 /// `y` gets the full-size luma plane and `uv` the half-height interleaved chroma plane.
-/// BT.709, studio range. Dispatches AVX2 on x86_64 and parallelizes across 8-row-pair strips.
+/// BT.709, studio range. Dispatches AVX2 on x86_64 / NEON on AArch64 and parallelizes across
+/// 8-row-pair strips.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn rgba_to_nv12(rgba: &[u8], w: usize, y: &mut [u8], uv: &mut [u8]) {
-    pixels_to_nv12::<false>(rgba, w, y, uv);
+    let h = if w == 0 { 0 } else { y.len() / w };
+    pixels_to_nv12_strided::<false>(rgba, w * 4, w, h, y, w, uv, w);
 }
 
 /// Direct BGRA -> NV12 conversion (eliminates intermediate 33 MB RGBA swizzle on 1:1 frames).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) fn bgra_to_nv12(bgra: &[u8], w: usize, y: &mut [u8], uv: &mut [u8]) {
-    pixels_to_nv12::<true>(bgra, w, y, uv);
+    let h = if w == 0 { 0 } else { y.len() / w };
+    pixels_to_nv12_strided::<true>(bgra, w * 4, w, h, y, w, uv, w);
 }
 
 /// The largest frame H.264 encoders take, by the High profile's level 5.2 and in practice:
@@ -436,6 +579,7 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
     let tmp = path.with_extension("faststart.tmp");
     let write_res = (|| -> Result<(), String> {
         let mut out = File::create(&tmp).map_err(|e| format!("create faststart tmp: {e}"))?;
+        let mut copy_buf = vec![0u8; 1024 * 1024];
         let mut inserted_moov = false;
         for (i, &b) in boxes.iter().enumerate() {
             if i == moov_idx {
@@ -448,8 +592,19 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
             }
             file.seek(SeekFrom::Start(b.offset))
                 .map_err(|e| format!("seek copy: {e}"))?;
-            let mut limited = (&mut file).take(b.size);
-            std::io::copy(&mut limited, &mut out).map_err(|e| format!("copy box: {e}"))?;
+            let mut rem = b.size;
+            while rem > 0 {
+                let want = rem.min(copy_buf.len() as u64) as usize;
+                let n = match file.read(&mut copy_buf[..want]) {
+                    Ok(0) => return Err("copy box: unexpected EOF".into()),
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("copy box: {e}")),
+                };
+                out.write_all(&copy_buf[..n])
+                    .map_err(|e| format!("copy box: {e}"))?;
+                rem -= n as u64;
+            }
         }
         if !inserted_moov {
             out.write_all(&moov)
@@ -1207,6 +1362,7 @@ mod imp {
         }
 
         /// Encode one RGBA frame of exactly the encoder's size (tightly packed rows).
+        #[allow(dead_code)]
         pub fn write_rgba(&self, rgba: &[u8], index: u32) -> Result<(), String> {
             self.write_pixels::<false>(rgba, index)
         }
@@ -1214,6 +1370,30 @@ mod imp {
         /// Encode one BGRA frame directly to NV12 (zero intermediate RGBA swizzle).
         pub fn write_bgra(&self, bgra: &[u8], index: u32) -> Result<(), String> {
             self.write_pixels::<true>(bgra, index)
+        }
+
+        /// Encode one tightly packed NV12 frame (`w * h` Y bytes followed by `w * h / 2` UV
+        /// bytes) directly without CPU RGBA/BGRA -> NV12 conversion.
+        pub fn write_nv12(&self, nv12: &[u8], index: u32) -> Result<(), String> {
+            let (w, h) = (self.w as usize, self.h as usize);
+            let nv12_len = w * h * 3 / 2;
+            if nv12.len() != nv12_len {
+                return Err("NV12 frame is not the encoder's size".into());
+            }
+            // SAFETY: buffer is locked, written within exact NV12 bounds, unlocked before use.
+            let buffer = unsafe {
+                let buffer = ok(MFCreateMemoryBuffer(nv12_len as u32))?;
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                ok(buffer.Lock(&mut ptr, None, None))?;
+                let dst = std::slice::from_raw_parts_mut(ptr, nv12_len);
+                dst.copy_from_slice(nv12);
+                ok(buffer.Unlock())?;
+                ok(buffer.SetCurrentLength(nv12_len as u32))?;
+                buffer
+            };
+            self.submit_buffer(&buffer, index)?;
+            *self.last_buf.borrow_mut() = Some(buffer);
+            Ok(())
         }
 
         /// Re-emit the previously converted NV12 `IMFMediaBuffer` at `index` (zero-copy,
@@ -1384,10 +1564,14 @@ impl Mp4Encoder {
     pub fn write_audio(&self, _samples: &[i16], _start: u64) -> Result<(), String> {
         Err("MP4 export is Windows/macOS-only".into())
     }
+    #[allow(dead_code)]
     pub fn write_rgba(&self, _rgba: &[u8], _i: u32) -> Result<(), String> {
         Err("MP4 export is Windows/macOS-only".into())
     }
     pub fn write_bgra(&self, _bgra: &[u8], _i: u32) -> Result<(), String> {
+        Err("MP4 export is Windows/macOS-only".into())
+    }
+    pub fn write_nv12(&self, _nv12: &[u8], _i: u32) -> Result<(), String> {
         Err("MP4 export is Windows/macOS-only".into())
     }
     pub fn write_repeat(&self, _i: u32) -> Result<(), String> {
@@ -1460,39 +1644,100 @@ mod tests {
 
     #[test]
     fn bgra_and_simd_match_scalar_nv12_bit_exact() {
-        let (w, h) = (38usize, 6usize); // exercises AVX2 8-px loop + scalar tail (38 = 4*8 + 6)
-        let mut rgba = Vec::with_capacity(w * h * 4);
-        let mut bgra = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            for x in 0..w {
-                let r = ((x * 7 + y * 31) % 256) as u8;
-                let g = ((x * 13 + y * 59) % 256) as u8;
-                let b = ((x * 29 + y * 17) % 256) as u8;
-                rgba.extend_from_slice(&[r, g, b, 255]);
-                bgra.extend_from_slice(&[b, g, r, 255]);
+        // Exercises 16-px/iter AVX2 & NEON loops plus scalar tails across edge widths and
+        // extreme color combinations (min/max luma & chroma blocks).
+        for w in [2usize, 6, 14, 16, 18, 30, 32, 34, 38, 66] {
+            let h = 6usize;
+            let mut rgba = Vec::with_capacity(w * h * 4);
+            let mut bgra = Vec::with_capacity(w * h * 4);
+            let extremes: [[u8; 3]; 8] = [
+                [0, 0, 0],
+                [255, 255, 255],
+                [255, 0, 0],
+                [0, 255, 0],
+                [0, 0, 255],
+                [255, 255, 0],
+                [0, 255, 255],
+                [255, 0, 255],
+            ];
+            for y in 0..h {
+                for x in 0..w {
+                    let [r, g, b] = if y < 2 {
+                        extremes[(x + y * 3) % extremes.len()]
+                    } else {
+                        [
+                            ((x * 7 + y * 31) % 256) as u8,
+                            ((x * 13 + y * 59) % 256) as u8,
+                            ((x * 29 + y * 17) % 256) as u8,
+                        ]
+                    };
+                    rgba.extend_from_slice(&[r, g, b, 255]);
+                    bgra.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+            let mut y_ref = vec![0u8; w * h];
+            let mut uv_ref = vec![0u8; w * h / 2];
+            for row_pair in 0..(h / 2) {
+                let top = &rgba[row_pair * w * 8..row_pair * w * 8 + w * 4];
+                let bottom = &rgba[row_pair * w * 8 + w * 4..(row_pair + 1) * w * 8];
+                let (yt, yb) = y_ref[row_pair * w * 2..(row_pair + 1) * w * 2].split_at_mut(w);
+                nv12_row_pair_scalar::<false>(
+                    top,
+                    bottom,
+                    w,
+                    yt,
+                    yb,
+                    &mut uv_ref[row_pair * w..(row_pair + 1) * w],
+                );
+            }
+            let mut y_rgba = vec![0u8; w * h];
+            let mut uv_rgba = vec![0u8; w * h / 2];
+            rgba_to_nv12(&rgba, w, &mut y_rgba, &mut uv_rgba);
+            assert_eq!(y_rgba, y_ref, "RGBA Y mismatch at width {w}");
+            assert_eq!(uv_rgba, uv_ref, "RGBA UV mismatch at width {w}");
+
+            let mut y_bgra = vec![0u8; w * h];
+            let mut uv_bgra = vec![0u8; w * h / 2];
+            bgra_to_nv12(&bgra, w, &mut y_bgra, &mut uv_bgra);
+            assert_eq!(y_bgra, y_ref, "BGRA Y mismatch at width {w}");
+            assert_eq!(uv_bgra, uv_ref, "BGRA UV mismatch at width {w}");
+
+            // Also verify strided input and strided Y/UV output planes.
+            let src_stride = w * 4 + 28;
+            let y_stride = w + 19;
+            let uv_stride = w + 13;
+            let mut strided_src = vec![0xAAu8; h * src_stride];
+            for r in 0..h {
+                strided_src[r * src_stride..r * src_stride + w * 4]
+                    .copy_from_slice(&rgba[r * w * 4..(r + 1) * w * 4]);
+            }
+            let mut y_strided = vec![0x55u8; h * y_stride];
+            let mut uv_strided = vec![0x55u8; (h / 2) * uv_stride];
+            pixels_to_nv12_strided::<false>(
+                &strided_src,
+                src_stride,
+                w,
+                h,
+                &mut y_strided,
+                y_stride,
+                &mut uv_strided,
+                uv_stride,
+            );
+            for r in 0..h {
+                assert_eq!(
+                    &y_strided[r * y_stride..r * y_stride + w],
+                    &y_ref[r * w..(r + 1) * w],
+                    "strided Y row {r} at width {w}"
+                );
+            }
+            for r in 0..(h / 2) {
+                assert_eq!(
+                    &uv_strided[r * uv_stride..r * uv_stride + w],
+                    &uv_ref[r * w..(r + 1) * w],
+                    "strided UV row {r} at width {w}"
+                );
             }
         }
-        let mut y_ref = vec![0u8; w * h];
-        let mut uv_ref = vec![0u8; w * h / 2];
-        for row_pair in 0..(h / 2) {
-            nv12_row_pair_scalar::<false>(
-                &rgba[row_pair * w * 8..(row_pair + 1) * w * 8],
-                w,
-                &mut y_ref[row_pair * w * 2..(row_pair + 1) * w * 2],
-                &mut uv_ref[row_pair * w..(row_pair + 1) * w],
-            );
-        }
-        let mut y_rgba = vec![0u8; w * h];
-        let mut uv_rgba = vec![0u8; w * h / 2];
-        rgba_to_nv12(&rgba, w, &mut y_rgba, &mut uv_rgba);
-        assert_eq!(y_rgba, y_ref);
-        assert_eq!(uv_rgba, uv_ref);
-
-        let mut y_bgra = vec![0u8; w * h];
-        let mut uv_bgra = vec![0u8; w * h / 2];
-        bgra_to_nv12(&bgra, w, &mut y_bgra, &mut uv_bgra);
-        assert_eq!(y_bgra, y_ref);
-        assert_eq!(uv_bgra, uv_ref);
     }
 
     #[test]

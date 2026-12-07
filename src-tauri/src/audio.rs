@@ -345,14 +345,10 @@ impl WavStream {
         }
     }
 
-    fn sample(&mut self, time: f64) -> io::Result<(f32, f32)> {
-        let position = time * f64::from(self.rate);
-        let frame = position as u64;
-        if time < 0.0 || frame >= self.frames {
-            return Ok((0.0, 0.0));
-        }
+    fn ensure_page(&mut self, frame: u64) -> io::Result<()> {
         let next = (frame + 1).min(self.frames - 1);
-        if frame < self.first || next - self.first >= (self.page.len() / self.stride) as u64 {
+        let cached_frames = (self.page.len() / self.stride) as u64;
+        if frame < self.first || next.saturating_sub(self.first) >= cached_frames {
             let page_frames = (65536 / self.stride).max(1) as u64;
             self.first = frame / page_frames * page_frames;
             let count = (self.frames - self.first).min(page_frames + 1);
@@ -361,6 +357,17 @@ impl WavStream {
                 .seek(SeekFrom::Start(self.data + self.first * self.stride as u64))?;
             self.file.read_exact(&mut self.page)?;
         }
+        Ok(())
+    }
+
+    fn sample(&mut self, time: f64) -> io::Result<(f32, f32)> {
+        let position = time * f64::from(self.rate);
+        let frame = position as u64;
+        if time < 0.0 || frame >= self.frames {
+            return Ok((0.0, 0.0));
+        }
+        let next = (frame + 1).min(self.frames - 1);
+        self.ensure_page(frame)?;
         let fraction = (position - frame as f64) as f32;
         let at = |i, ch| {
             let j = (i - self.first) as usize * self.stride + ch;
@@ -372,6 +379,151 @@ impl WavStream {
         };
         let left = lerp(0);
         Ok((left, if self.stride == 2 { left } else { lerp(2) }))
+    }
+
+    /// 1:1 bulk accumulation fast path when `self.rate == vuoom_audio::OUTPUT_RATE` and speed
+    /// is 1.0: streams whole 64 KB pages in tight slice loops without per-sample `f64` math or
+    /// page checks.
+    fn accumulate_1to1(
+        &mut self,
+        t0: f64,
+        count: usize,
+        gain: f32,
+        acc: &mut [f32],
+    ) -> io::Result<()> {
+        if count == 0 || self.frames == 0 {
+            return Ok(());
+        }
+        let pos0 = t0 * f64::from(self.rate);
+        if pos0.is_nan() || pos0 >= self.frames as f64 {
+            return Ok(());
+        }
+        let skip = if pos0 < 0.0 {
+            let s = (-pos0).ceil();
+            if s >= count as f64 {
+                return Ok(());
+            }
+            s as usize
+        } else {
+            0
+        };
+        let pos = (pos0 + skip as f64).max(0.0);
+        let base_frame = pos.floor() as u64;
+        if base_frame >= self.frames {
+            return Ok(());
+        }
+        let frac = (pos - base_frame as f64) as f32;
+        let avail = (count - skip).min((self.frames - base_frame) as usize);
+        let scale = gain / 32768.0;
+        let mut done = 0usize;
+
+        while done < avail {
+            let cur_frame = base_frame + done as u64;
+            self.ensure_page(cur_frame)?;
+            let page_frames = self.page.len() / self.stride;
+            let off = (cur_frame - self.first) as usize;
+            if frac == 0.0 {
+                let run = (avail - done).min(page_frames - off);
+                let dst = &mut acc[(skip + done) * 2..(skip + done + run) * 2];
+                let src = &self.page[off * self.stride..(off + run) * self.stride];
+                if self.stride == 4 {
+                    for (d, s) in dst
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<4>().0)
+                    {
+                        d[0] += f32::from(i16::from_le_bytes([s[0], s[1]])) * scale;
+                        d[1] += f32::from(i16::from_le_bytes([s[2], s[3]])) * scale;
+                    }
+                } else if self.stride == 2 {
+                    for (d, s) in dst
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<2>().0)
+                    {
+                        let v = f32::from(i16::from_le_bytes(*s)) * scale;
+                        d[0] += v;
+                        d[1] += v;
+                    }
+                } else {
+                    for (d, s) in dst
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(src.chunks_exact(self.stride))
+                    {
+                        d[0] += f32::from(i16::from_le_bytes([s[0], s[1]])) * scale;
+                        d[1] += f32::from(i16::from_le_bytes([s[2], s[3]])) * scale;
+                    }
+                }
+                done += run;
+            } else {
+                let has_next = page_frames.saturating_sub(off + 1);
+                if has_next == 0 {
+                    // Single final sample frame of the file (`next == cur_frame`).
+                    let s = &self.page[off * self.stride..(off + 1) * self.stride];
+                    let l = f32::from(i16::from_le_bytes([s[0], s[1]])) * scale;
+                    let r = if self.stride == 2 {
+                        l
+                    } else {
+                        f32::from(i16::from_le_bytes([s[2], s[3]])) * scale
+                    };
+                    let o = (skip + done) * 2;
+                    acc[o] += l;
+                    acc[o + 1] += r;
+                    done += 1;
+                } else {
+                    let run = (avail - done).min(has_next);
+                    let dst = &mut acc[(skip + done) * 2..(skip + done + run) * 2];
+                    let stride = self.stride;
+                    let base = off * stride;
+                    if stride == 4 {
+                        for (j, d) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            let p = base + j * 4;
+                            let a0 =
+                                f32::from(i16::from_le_bytes([self.page[p], self.page[p + 1]]));
+                            let a1 =
+                                f32::from(i16::from_le_bytes([self.page[p + 2], self.page[p + 3]]));
+                            let b0 =
+                                f32::from(i16::from_le_bytes([self.page[p + 4], self.page[p + 5]]));
+                            let b1 =
+                                f32::from(i16::from_le_bytes([self.page[p + 6], self.page[p + 7]]));
+                            d[0] += (a0 + (b0 - a0) * frac) * scale;
+                            d[1] += (a1 + (b1 - a1) * frac) * scale;
+                        }
+                    } else if stride == 2 {
+                        for (j, d) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            let p = base + j * 2;
+                            let a = f32::from(i16::from_le_bytes([self.page[p], self.page[p + 1]]));
+                            let b =
+                                f32::from(i16::from_le_bytes([self.page[p + 2], self.page[p + 3]]));
+                            let v = (a + (b - a) * frac) * scale;
+                            d[0] += v;
+                            d[1] += v;
+                        }
+                    } else {
+                        for (j, d) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                            let p = base + j * stride;
+                            let q = p + stride;
+                            let a0 =
+                                f32::from(i16::from_le_bytes([self.page[p], self.page[p + 1]]));
+                            let a1 =
+                                f32::from(i16::from_le_bytes([self.page[p + 2], self.page[p + 3]]));
+                            let b0 =
+                                f32::from(i16::from_le_bytes([self.page[q], self.page[q + 1]]));
+                            let b1 =
+                                f32::from(i16::from_le_bytes([self.page[q + 2], self.page[q + 3]]));
+                            d[0] += (a0 + (b0 - a0) * frac) * scale;
+                            d[1] += (a1 + (b1 - a1) * frac) * scale;
+                        }
+                    }
+                    done += run;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -420,6 +572,24 @@ impl Track {
             },
             Samples::Memory(pcm) => vuoom_audio::mix::sample_stereo(pcm, t),
             Samples::Failed => (0., 0.),
+        }
+    }
+
+    fn accumulate(&mut self, src_start: f64, count: usize, out_rate: f64, acc: &mut [f32]) {
+        if let Samples::File(wav) = &mut self.samples {
+            if wav.rate == vuoom_audio::OUTPUT_RATE {
+                if let Err(e) = wav.accumulate_1to1(src_start - self.offset, count, self.gain, acc)
+                {
+                    tracing::warn!("audio track read failed during export: {e}");
+                    self.samples = Samples::Failed;
+                }
+                return;
+            }
+        }
+        for (k, d) in acc.as_chunks_mut::<2>().0[..count].iter_mut().enumerate() {
+            let (l, r) = self.sample(src_start + k as f64 / out_rate);
+            d[0] += l * self.gain;
+            d[1] += r * self.gain;
         }
     }
 }
@@ -494,29 +664,41 @@ impl Mix {
 
     pub fn render(&self, start: u64, n: usize) -> Vec<i16> {
         let mut out = vec![0; 2 * n];
+        if n == 0 {
+            return out;
+        }
         let mut tracks = self.tracks.lock().unwrap_or_else(|p| p.into_inner());
         let rate = f64::from(vuoom_audio::OUTPUT_RATE);
         let fade = (vuoom_audio::mix::FADE_SECS * rate) as u64;
         let end = start.saturating_add(n as u64);
         let first = self.spans.partition_point(|sp| sp.end <= start);
+        let mut mix_buf: Vec<f32> = Vec::new();
         for sp in self.spans[first..].iter().take_while(|sp| sp.start < end) {
-            for f in sp.start.max(start)..sp.end.min(end) {
-                let source = sp.source + (f - sp.start) as f64 / rate;
+            let f_lo = sp.start.max(start);
+            let f_hi = sp.end.min(end);
+            let count = (f_hi - f_lo) as usize;
+            if count == 0 {
+                continue;
+            }
+            mix_buf.clear();
+            mix_buf.resize(count * 2, 0.0);
+            let src_start = sp.source + (f_lo - sp.start) as f64 / rate;
+            for track in tracks.iter_mut() {
+                track.accumulate(src_start, count, rate, &mut mix_buf);
+            }
+            let out_base = (f_lo - start) as usize * 2;
+            let dst_pairs = out[out_base..out_base + count * 2].as_chunks_mut::<2>().0;
+            let src_pairs = mix_buf.as_chunks::<2>().0;
+            for (k, (d, s)) in dst_pairs.iter_mut().zip(src_pairs).enumerate() {
+                let f = f_lo + k as u64;
                 let edge = (f - sp.start).min(sp.end - 1 - f);
                 let envelope = if edge < fade {
                     (edge as f32 + 0.5) / fade as f32
                 } else {
                     1.0
                 };
-                let mut stereo = (0.0, 0.0);
-                for track in tracks.iter_mut() {
-                    let (l, r) = track.sample(source);
-                    stereo.0 += l * track.gain;
-                    stereo.1 += r * track.gain;
-                }
-                let i = (f - start) as usize * 2;
-                out[i] = vuoom_audio::mix::to_i16(stereo.0 * envelope);
-                out[i + 1] = vuoom_audio::mix::to_i16(stereo.1 * envelope);
+                d[0] = vuoom_audio::mix::to_i16(s[0] * envelope);
+                d[1] = vuoom_audio::mix::to_i16(s[1] * envelope);
             }
         }
         out
@@ -633,5 +815,57 @@ mod tests {
         assert_eq!(warning(&[]), None);
         let w = warning(&["microphone unavailable".into()]).unwrap();
         assert!(w.contains("microphone unavailable"));
+    }
+
+    #[test]
+    fn wav_stream_48k_bulk_fast_path_matches_reference_mixer() {
+        let dir = tempfile::tempdir().unwrap();
+        // > 20,000 stereo frames so reads cross multiple 64 KB WAV pages.
+        let frames = 24_000usize;
+        let samples: Vec<i16> = (0..frames)
+            .flat_map(|i| {
+                let l = ((i as i32 * 13 % 20_000) - 10_000) as i16;
+                let r = ((i as i32 * 29 % 20_000) - 10_000) as i16;
+                [l, r]
+            })
+            .collect();
+        let pcm = Pcm {
+            rate: vuoom_audio::OUTPUT_RATE,
+            channels: 2,
+            samples,
+        };
+        std::fs::write(
+            dir.path().join("system.wav"),
+            vuoom_audio::wav::encode(&pcm),
+        )
+        .unwrap();
+        for offset in [0.0, -0.000_51, 0.01] {
+            let mut p = project();
+            let mut tr = AudioTrack::new(AudioKind::System);
+            tr.offset = offset;
+            p.audio = vec![tr];
+            let mix = Mix::load(dir.path(), &p, 0.0, 0.5, &[], &[]).unwrap();
+            let plan = vuoom_audio::Plan::new(
+                &[vuoom_audio::Segment {
+                    src_start: 0.0,
+                    src_end: 0.5,
+                    factor: 1.0,
+                }],
+                vuoom_audio::OUTPUT_RATE,
+            );
+            let ref_track = vuoom_audio::MixTrack {
+                pcm: &pcm,
+                gain: 1.0,
+                offset,
+            };
+            let got = mix.render(0, frames);
+            let want = plan.render(&[ref_track], 0, frames);
+            for (k, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (i32::from(g) - i32::from(w)).abs() <= 1,
+                    "offset={offset} sample {k}: got {g}, want {w}"
+                );
+            }
+        }
     }
 }

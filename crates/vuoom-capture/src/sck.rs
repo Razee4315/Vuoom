@@ -223,6 +223,9 @@ struct Sink {
     stop: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     recycle: Mutex<Receiver<Vec<u8>>>,
+    /// Parked buffer from a dropped (`TrySendError::Full`) frame so the next callback reuses
+    /// it instead of allocating a fresh 33-59 MB Retina BGRA buffer.
+    spare: Mutex<Option<Vec<u8>>>,
     pacer: Mutex<FramePacer>,
     clock: Clock,
     /// Set when the consumer hung up: the take is over.
@@ -265,13 +268,19 @@ impl Sink {
             return;
         };
         let mut bgra = self
-            .recycle
+            .spare
             .lock()
             .ok()
-            .and_then(|r| r.try_recv().ok())
+            .and_then(|mut s| s.take())
+            .or_else(|| self.recycle.lock().ok().and_then(|r| r.try_recv().ok()))
             .unwrap_or_default();
         let (w, h) = copy_tight(&image, &mut bgra);
         if w == 0 || h == 0 {
+            if bgra.capacity() > 0 {
+                if let Ok(mut s) = self.spare.lock() {
+                    *s = Some(bgra);
+                }
+            }
             return;
         }
         let frame = CapturedFrame {
@@ -286,7 +295,10 @@ impl Sink {
             Ok(()) => {
                 self.delivered.fetch_add(1, Ordering::Relaxed);
             }
-            Err(TrySendError::Full(_)) => {
+            Err(TrySendError::Full(frame)) => {
+                if let Ok(mut s) = self.spare.lock() {
+                    *s = Some(frame.bgra);
+                }
                 let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(60) {
                     tracing::warn!("frame drain can't keep up, dropped {n} frame(s) so far");
@@ -540,6 +552,7 @@ pub(crate) fn run(
         stop: Arc::clone(&stop),
         dropped: out.dropped,
         recycle: Mutex::new(out.recycle),
+        spare: Mutex::new(None),
         pacer: Mutex::new(FramePacer::new(opts.max_fps, clock.freq())),
         clock,
         dead: Arc::clone(&dead),

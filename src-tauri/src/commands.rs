@@ -1359,7 +1359,11 @@ pub fn set_record_paused(engine: tauri::State<'_, Engine>, paused: bool) -> Resu
 /// `max_width` pixels wide (how wide the stage shows it; omitted = full size).
 #[tauri::command]
 pub async fn seek(app: AppHandle, t: f64, max_width: Option<u32>) -> Result<(), String> {
-    run_blocking(app, "seek", move |s| s.seek(t, max_width)).await
+    let seek_gen = app.state::<Engine>().session()?.bump_seek_gen();
+    run_blocking(app, "seek", move |s| {
+        s.seek_with_gen(t, max_width, seek_gen)
+    })
+    .await
 }
 
 /// Payload for the `export-progress` event the export panel listens to.

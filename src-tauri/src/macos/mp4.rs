@@ -13,7 +13,7 @@
 //! arrived; the export feeds the soundtrack [`super::AUDIO_LEAD_SECS`] ahead and calls
 //! [`Mp4Encoder::end_audio`] once it is all written, so neither track waits on the other.
 
-use super::{bgra_to_nv12, bitrate, rgba_to_nv12};
+use super::{bitrate, pixels_to_nv12_strided};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -109,10 +109,10 @@ pub struct Mp4Encoder {
     fps: u32,
     /// Whether the soundtrack has been marked finished (see [`Self::end_audio`]).
     audio_ended: std::cell::Cell<bool>,
-    /// Tight NV12 planes, reused frame to frame.
-    planes: RefCell<(Vec<u8>, Vec<u8>)>,
     /// Last submitted CVPixelBuffer, retained for zero-copy [`Self::write_repeat`].
     last_pixel_buffer: RefCell<Option<CFRetained<CVPixelBuffer>>>,
+    /// Buffered stereo PCM16 samples coalesced to ~4096 frames before submitting to AAC.
+    audio_pending: RefCell<(u64, Vec<i16>)>,
 }
 
 impl Mp4Encoder {
@@ -250,7 +250,6 @@ impl Mp4Encoder {
                 "MP4 encoder ready: {w}x{h} at {fps} fps, high_profile={high_profile}, audio={}",
                 audio.is_some()
             );
-            let luma = (w * h) as usize;
             Ok(Self {
                 writer,
                 video,
@@ -260,8 +259,8 @@ impl Mp4Encoder {
                 h,
                 fps,
                 audio_ended: std::cell::Cell::new(false),
-                planes: RefCell::new((vec![0; luma], vec![0; luma / 2])),
                 last_pixel_buffer: RefCell::new(None),
+                audio_pending: RefCell::new((0, Vec::new())),
             })
         }
     }
@@ -320,10 +319,17 @@ impl Mp4Encoder {
         Ok(())
     }
 
-    fn append_planes(&self, y: &[u8], uv: &[u8], index: u32) -> Result<(), String> {
+    /// Acquire a pooled `CVPixelBuffer`, lock it, let `fill` write directly into its strided
+    /// Y and UV planes (zero intermediate plane buffer), unlock, tag BT.709, and append.
+    fn write_planes_with(
+        &self,
+        index: u32,
+        fill: impl FnOnce(&mut [u8], usize, &mut [u8], usize),
+    ) -> Result<(), String> {
         let (w, h) = (self.w as usize, self.h as usize);
         self.wait_ready(&self.video)?;
-        // SAFETY: the pool's buffer is locked while its planes are written within bounds.
+        // SAFETY: the pool's buffer is locked while its strided planes are written within
+        // bounds, unlocked before tagging/submission, and retained only after unlock.
         unsafe {
             let pool = self
                 .adaptor
@@ -341,10 +347,29 @@ impl Mp4Encoder {
             let buffer: CFRetained<CVPixelBuffer> =
                 CFRetained::from_raw(NonNull::new_unchecked(out));
             let flags = CVPixelBufferLockFlags(0);
-            objc2_core_video::CVPixelBufferLockBaseAddress(&buffer, flags);
-            copy_plane(&buffer, 0, y, w, h);
-            copy_plane(&buffer, 1, uv, w, h / 2);
+            let lock_status = objc2_core_video::CVPixelBufferLockBaseAddress(&buffer, flags);
+            if lock_status != 0 {
+                return Err(format!(
+                    "lock pixel buffer for frame {index} ({lock_status})"
+                ));
+            }
+            let y_base =
+                objc2_core_video::CVPixelBufferGetBaseAddressOfPlane(&buffer, 0).cast::<u8>();
+            let y_stride = objc2_core_video::CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0);
+            let uv_base =
+                objc2_core_video::CVPixelBufferGetBaseAddressOfPlane(&buffer, 1).cast::<u8>();
+            let uv_stride = objc2_core_video::CVPixelBufferGetBytesPerRowOfPlane(&buffer, 1);
+            let ok_planes =
+                !y_base.is_null() && !uv_base.is_null() && y_stride >= w && uv_stride >= w;
+            if ok_planes {
+                let y_slice = std::slice::from_raw_parts_mut(y_base, y_stride * h);
+                let uv_slice = std::slice::from_raw_parts_mut(uv_base, uv_stride * (h / 2));
+                fill(y_slice, y_stride, uv_slice, uv_stride);
+            }
             objc2_core_video::CVPixelBufferUnlockBaseAddress(&buffer, flags);
+            if !ok_planes {
+                return Err(format!("invalid pixel buffer planes for frame {index}"));
+            }
             tag_bt709(&buffer);
             let at = CMTime::new(i64::from(index), self.fps as i32);
             if !self
@@ -361,56 +386,81 @@ impl Mp4Encoder {
         Ok(())
     }
 
-    /// Encode one RGBA frame of exactly the encoder's size (tightly packed rows).
-    pub fn write_rgba(&self, rgba: &[u8], index: u32) -> Result<(), String> {
+    fn write_pixels<const BGRA: bool>(&self, pixels: &[u8], index: u32) -> Result<(), String> {
         let (w, h) = (self.w as usize, self.h as usize);
-        if rgba.len() != w * h * 4 {
+        if pixels.len() != w * h * 4 {
             return Err("frame is not the encoder's size".into());
         }
-        let mut planes = self.planes.borrow_mut();
-        let (y, uv) = &mut *planes;
-        rgba_to_nv12(rgba, w, y, uv);
-        self.append_planes(y, uv, index)
+        self.write_planes_with(index, |y, y_stride, uv, uv_stride| {
+            pixels_to_nv12_strided::<BGRA>(pixels, w * 4, w, h, y, y_stride, uv, uv_stride);
+        })
     }
 
-    /// Encode one BGRA frame directly to NV12 (zero intermediate RGBA swizzle).
+    /// Encode one RGBA frame of exactly the encoder's size (tightly packed rows), converting
+    /// directly into the locked `CVPixelBuffer`'s strided Y/UV planes.
+    #[allow(dead_code)]
+    pub fn write_rgba(&self, rgba: &[u8], index: u32) -> Result<(), String> {
+        self.write_pixels::<false>(rgba, index)
+    }
+
+    /// Encode one BGRA frame directly into the locked `CVPixelBuffer`'s strided Y/UV planes
+    /// (zero intermediate RGBA swizzle and zero intermediate NV12 buffer copy).
     pub fn write_bgra(&self, bgra: &[u8], index: u32) -> Result<(), String> {
+        self.write_pixels::<true>(bgra, index)
+    }
+
+    /// Encode one tightly packed NV12 frame (`w * h` Y bytes followed by `w * h / 2` UV bytes)
+    /// directly into a pooled `CVPixelBuffer`.
+    pub fn write_nv12(&self, nv12: &[u8], index: u32) -> Result<(), String> {
         let (w, h) = (self.w as usize, self.h as usize);
-        if bgra.len() != w * h * 4 {
-            return Err("frame is not the encoder's size".into());
+        let luma = w * h;
+        if nv12.len() != luma * 3 / 2 {
+            return Err("NV12 frame is not the encoder's size".into());
         }
-        let mut planes = self.planes.borrow_mut();
-        let (y, uv) = &mut *planes;
-        bgra_to_nv12(bgra, w, y, uv);
-        self.append_planes(y, uv, index)
+        let (y_src, uv_src) = nv12.split_at(luma);
+        self.write_planes_with(index, |y_dst, y_stride, uv_dst, uv_stride| {
+            let copy_plane = |src: &[u8], rows: usize, dst: &mut [u8], stride: usize| {
+                if stride == w {
+                    dst[..w * rows].copy_from_slice(src);
+                } else {
+                    for (dst_row, src_row) in dst
+                        .chunks_exact_mut(stride)
+                        .take(rows)
+                        .zip(src.chunks_exact(w))
+                    {
+                        dst_row[..w].copy_from_slice(src_row);
+                    }
+                }
+            };
+            copy_plane(y_src, h, y_dst, y_stride);
+            copy_plane(uv_src, h / 2, uv_dst, uv_stride);
+        })
     }
 
     /// Re-emit the previously retained `CVPixelBuffer` at `index` (zero plane copy).
     pub fn write_repeat(&self, index: u32) -> Result<(), String> {
-        if let Some(buffer) = self.last_pixel_buffer.borrow().as_ref() {
-            self.wait_ready(&self.video)?;
-            // SAFETY: re-appending an immutable, already-unlocked retained CVPixelBuffer.
-            unsafe {
-                let at = CMTime::new(i64::from(index), self.fps as i32);
-                if !self
-                    .adaptor
-                    .appendPixelBuffer_withPresentationTime(buffer, at)
-                {
-                    return Err(format!(
-                        "encode frame {index}: {}",
-                        writer_error(&self.writer)
-                    ));
-                }
+        let last = self.last_pixel_buffer.borrow();
+        let Some(buffer) = last.as_ref() else {
+            return Err("no previous frame to repeat".into());
+        };
+        self.wait_ready(&self.video)?;
+        // SAFETY: re-appending an immutable, already-unlocked retained CVPixelBuffer.
+        unsafe {
+            let at = CMTime::new(i64::from(index), self.fps as i32);
+            if !self
+                .adaptor
+                .appendPixelBuffer_withPresentationTime(buffer, at)
+            {
+                return Err(format!(
+                    "encode frame {index}: {}",
+                    writer_error(&self.writer)
+                ));
             }
-            return Ok(());
         }
-        let planes = self.planes.borrow();
-        self.append_planes(&planes.0, &planes.1, index)
+        Ok(())
     }
 
-    /// Encode interleaved 16-bit stereo samples (48 kHz) starting at output sample frame
-    /// `start`. A no-op when the file has no soundtrack.
-    pub fn write_audio(&self, samples: &[i16], start: u64) -> Result<(), String> {
+    fn flush_audio_samples(&self, samples: &[i16], start: u64) -> Result<(), String> {
         let Some((input, format)) = &self.audio else {
             return Ok(());
         };
@@ -458,12 +508,49 @@ impl Mp4Encoder {
         Ok(())
     }
 
-    /// The whole soundtrack has been written. AVAssetWriter interleaves its tracks and
-    /// holds video back while it expects more audio; once there is none to come, saying so
-    /// lets the last frames through.
+    /// Encode interleaved 16-bit stereo samples (48 kHz) starting at output sample frame
+    /// `start`. Coalesces small 60 fps chunks (~800 frames) into ~4096-frame batches to cut
+    /// per-frame CoreMedia/AAC submission overhead. A no-op when the file has no soundtrack.
+    pub fn write_audio(&self, samples: &[i16], start: u64) -> Result<(), String> {
+        if self.audio.is_none() || self.audio_ended.get() || samples.is_empty() {
+            return Ok(());
+        }
+        const BATCH_SAMPLES: usize = 4096 * 2; // 4096 stereo frames (~85 ms)
+        let mut pending = self.audio_pending.borrow_mut();
+        let contiguous = pending.1.is_empty() || pending.0 + (pending.1.len() / 2) as u64 == start;
+        if !contiguous {
+            let (p_start, p_buf) = (pending.0, std::mem::take(&mut pending.1));
+            drop(pending);
+            self.flush_audio_samples(&p_buf, p_start)?;
+            pending = self.audio_pending.borrow_mut();
+        }
+        if pending.1.is_empty() {
+            pending.0 = start;
+        }
+        pending.1.extend_from_slice(samples);
+        if pending.1.len() >= BATCH_SAMPLES {
+            let (p_start, p_buf) = (pending.0, std::mem::take(&mut pending.1));
+            drop(pending);
+            self.flush_audio_samples(&p_buf, p_start)?;
+        }
+        Ok(())
+    }
+
+    /// The whole soundtrack has been written. Flushes any coalesced audio samples, then
+    /// marks the audio input finished so `AVAssetWriter` lets the remaining video frames
+    /// through without waiting on more audio.
     pub fn end_audio(&self) {
         if let Some((input, _)) = &self.audio {
             if !self.audio_ended.replace(true) {
+                let (p_start, p_buf) = {
+                    let mut pending = self.audio_pending.borrow_mut();
+                    (pending.0, std::mem::take(&mut pending.1))
+                };
+                if !p_buf.is_empty() {
+                    if let Err(e) = self.flush_audio_samples(&p_buf, p_start) {
+                        tracing::warn!("failed flushing final audio samples: {e}");
+                    }
+                }
                 // SAFETY: finishing an input of a writer that is writing.
                 unsafe { input.markAsFinished() };
             }
@@ -510,22 +597,6 @@ impl Mp4Encoder {
             } else {
                 Err(writer_error(&self.writer))
             }
-        }
-    }
-}
-
-/// Copy a tight plane (`row` bytes × `rows`) into plane `index` of a locked pixel buffer,
-/// whose rows may be padded.
-unsafe fn copy_plane(buffer: &CVPixelBuffer, index: usize, src: &[u8], row: usize, rows: usize) {
-    let base = objc2_core_video::CVPixelBufferGetBaseAddressOfPlane(buffer, index).cast::<u8>();
-    let stride = objc2_core_video::CVPixelBufferGetBytesPerRowOfPlane(buffer, index);
-    if base.is_null() || stride < row {
-        return;
-    }
-    for r in 0..rows {
-        // SAFETY: row `r` of the plane holds `stride >= row` bytes; `src` holds `row * rows`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr().add(r * row), base.add(r * stride), row);
         }
     }
 }

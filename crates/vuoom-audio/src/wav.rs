@@ -112,13 +112,30 @@ impl WavWriter {
     /// # Errors
     /// Returns a message if the disk write fails.
     pub fn write(&mut self, samples: &[i16]) -> Result<(), String> {
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for s in samples {
-            bytes.extend_from_slice(&s.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: on little-endian targets `i16` is already in WAV little-endian byte order
+            // and `u8` has alignment 1, so viewing `[i16]` as `[u8]` is zero-copy and valid.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    samples.as_ptr().cast::<u8>(),
+                    std::mem::size_of_val(samples),
+                )
+            };
+            self.out
+                .write_all(bytes)
+                .map_err(|e| format!("audio write: {e}"))?;
         }
-        self.out
-            .write_all(&bytes)
-            .map_err(|e| format!("audio write: {e}"))?;
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = Vec::with_capacity(samples.len() * 2);
+            for s in samples {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            self.out
+                .write_all(&bytes)
+                .map_err(|e| format!("audio write: {e}"))?;
+        }
         self.frames += (samples.len() / usize::from(self.channels)) as u64;
         Ok(())
     }
@@ -128,12 +145,21 @@ impl WavWriter {
     /// # Errors
     /// Returns a message if the disk write fails.
     pub fn write_silence(&mut self, frames: u64) -> Result<(), String> {
-        const CHUNK: usize = 4096;
-        let zeros = vec![0i16; CHUNK * usize::from(self.channels)];
+        static ZERO_BYTES: [u8; 16384] = [0u8; 16384];
+        let frame_bytes = usize::from(self.channels) * 2;
+        let max_frames = (ZERO_BYTES.len() / frame_bytes).max(1);
         let mut left = frames;
         while left > 0 {
-            let n = left.min(CHUNK as u64) as usize;
-            self.write(&zeros[..n * usize::from(self.channels)])?;
+            let n = left.min(max_frames as u64) as usize;
+            let mut need_bytes = n * frame_bytes;
+            while need_bytes > 0 {
+                let take = need_bytes.min(ZERO_BYTES.len());
+                self.out
+                    .write_all(&ZERO_BYTES[..take])
+                    .map_err(|e| format!("audio write: {e}"))?;
+                need_bytes -= take;
+            }
+            self.frames += n as u64;
             left -= n as u64;
         }
         Ok(())
@@ -242,6 +268,18 @@ pub fn encode(pcm: &Pcm) -> Vec<u8> {
     let data_len = u32::try_from(pcm.samples.len() * 2).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(HEADER_LEN as usize + pcm.samples.len() * 2);
     out.extend_from_slice(&header(pcm.rate, pcm.channels, data_len));
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: little-endian `i16` slice has identical byte layout to WAV PCM16.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                pcm.samples.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(pcm.samples.as_slice()),
+            )
+        };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
     for s in &pcm.samples {
         out.extend_from_slice(&s.to_le_bytes());
     }

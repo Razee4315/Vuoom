@@ -18,14 +18,14 @@ pub use image::{
     encode_png_fast_to_vec, encode_png_to_vec, read_png, swizzle_rb, write_png, RgbaImage,
 };
 pub use native::{
-    downscale_rgba, estimate_gif_native_bytes, export_gif_native, export_gif_native_streaming,
-    export_gif_stream_dedup, export_gif_stream_dedup_with_recycle, frame_delay_cs,
-    quality_to_speed,
+    downscale_rgba, estimate_gif_native_bytes, estimate_gif_native_window_and_key,
+    export_gif_native, export_gif_native_streaming, export_gif_stream_dedup,
+    export_gif_stream_dedup_with_recycle, frame_delay_cs, quality_to_speed,
 };
 pub use plan::{estimate_delta_total_bytes, estimate_total_bytes, plan_frames, EmittedFrame};
 pub use settings::{GifSettings, WebpSettings};
 pub use webp::{
-    encode_webp_to_vec, export_webp, export_webp_stream_dedup,
+    encode_webp_to_vec, estimate_webp_bytes_fast, export_webp, export_webp_stream_dedup,
     export_webp_stream_dedup_with_recycle, export_webp_streaming,
 };
 

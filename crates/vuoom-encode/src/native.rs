@@ -64,12 +64,29 @@ const DITHER_SPREAD: i32 = 9;
 /// as that color, undithered: the palette holds it (to within the quantizer's own rounding).
 const DITHER_MIN_ERROR: i32 = 3;
 
+/// Precomputed per-tile Bayer dithering offsets (`-DITHER_SPREAD..=+DITHER_SPREAD`),
+/// averaging zero over every 8x8 block and identical across frames.
+const BAYER_OFFSET: [[i8; 8]; 8] = {
+    let mut t = [[0i8; 8]; 8];
+    let mut y = 0;
+    while y < 8 {
+        let mut x = 0;
+        while x < 8 {
+            let rank = BAYER[y][x] as i32;
+            // rank 0..=63 -> -63..=63 in steps of 2, then scaled to the spread.
+            t[y][x] = ((rank * 2 - 63) * DITHER_SPREAD / 63) as i8;
+            x += 1;
+        }
+        y += 1;
+    }
+    t
+};
+
 /// The nudge for the pixel at (`x`, `y`): between -[`DITHER_SPREAD`] and +[`DITHER_SPREAD`],
 /// averaging zero over any 8x8 block, and the same in every frame.
+#[cfg(test)]
 fn dither_offset(x: usize, y: usize) -> i32 {
-    let rank = i32::from(BAYER[y & 7][x & 7]);
-    // rank 0..=63 -> -63..=63 in steps of 2, then scaled to the spread.
-    (rank * 2 - 63) * DITHER_SPREAD / 63
+    i32::from(BAYER_OFFSET[y & 7][x & 7])
 }
 
 /// Number of entries in the fast linear -> sRGB lookup table (8 KB, L1-cache resident,
@@ -289,12 +306,13 @@ fn validate_gif_dims(w: u32, h: u32) -> Result<(u16, u16), EncodeError> {
     Ok((w16, h16))
 }
 
-/// Zero-allocation writer that only counts encoded bytes (used for in-memory GIF estimation).
-struct CountingWriter(u64);
+/// Zero-allocation writer that counts encoded bytes into a shared [`std::cell::Cell`] so
+/// callers can snapshot frame-0 bytes mid-stream without owning the encoder's writer.
+struct SharedCounter<'a>(&'a std::cell::Cell<u64>);
 
-impl Write for CountingWriter {
+impl Write for SharedCounter<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len() as u64;
+        self.0.set(self.0.get() + buf.len() as u64);
         Ok(buf.len())
     }
 
@@ -303,31 +321,53 @@ impl Write for CountingWriter {
     }
 }
 
-/// RAII checkout guard that keeps each worker thread's 64 KB RGB24->palette LUT warm across
+/// Per-thread direct-mapped RGB24 -> `(palette_index, holds)` table: 64 KB entry array plus
+/// a 2 KB bitset caching whether each RGB24 is already held within [`DITHER_MIN_ERROR`].
+struct ThreadLut {
+    entries: Vec<u32>,
+    holds: Vec<u64>,
+}
+
+impl ThreadLut {
+    fn new() -> Self {
+        Self {
+            entries: vec![u32::MAX; LUT_LEN],
+            holds: vec![0u64; LUT_LEN / 64],
+        }
+    }
+}
+
+/// RAII checkout guard that keeps each worker thread's 66 KB RGB24->palette LUT warm across
 /// frames instead of allocating and throwing away a cold LUT on every frame.
 struct LutGuard<'a> {
-    pool: &'a Mutex<Vec<Vec<u32>>>,
-    lut: Vec<u32>,
+    pool: &'a Mutex<Vec<ThreadLut>>,
+    lut: ThreadLut,
 }
 
 impl Drop for LutGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut pool) = self.pool.lock() {
-            pool.push(std::mem::take(&mut self.lut));
+            pool.push(std::mem::replace(
+                &mut self.lut,
+                ThreadLut {
+                    entries: Vec::new(),
+                    holds: Vec::new(),
+                },
+            ));
         }
     }
 }
 
 /// One global NeuQuant palette for the whole clip, queried in parallel across CPU cores
-/// via L1/L2-friendly 64 KB per-thread direct-mapped RGB24 lookup tables (composited frames
-/// are opaque, so alpha is ignored). Identical colors always map to identical indices, which
+/// via L1/L2-friendly per-thread direct-mapped RGB24 lookup tables (composited frames are
+/// opaque, so alpha is ignored). Identical colors always map to identical indices, which
 /// is what makes index-level frame diffing exact without a 33.5 MB L3-thrashing array.
 struct GlobalQuantizer {
     quant: NeuQuant,
     /// The palette's colors as RGB triples, by index.
     colors: Vec<u8>,
-    /// Reusable pool of warm 64 KB direct-mapped lookup tables shared across frames.
-    lut_pool: Mutex<Vec<Vec<u32>>>,
+    /// Reusable pool of warm direct-mapped lookup tables shared across frames.
+    lut_pool: Mutex<Vec<ThreadLut>>,
 }
 
 impl GlobalQuantizer {
@@ -368,7 +408,7 @@ impl GlobalQuantizer {
             .lock()
             .ok()
             .and_then(|mut pool| pool.pop())
-            .unwrap_or_else(|| vec![u32::MAX; LUT_LEN]);
+            .unwrap_or_else(ThreadLut::new);
         LutGuard {
             pool: &self.lut_pool,
             lut,
@@ -383,26 +423,42 @@ impl GlobalQuantizer {
     }
 
     #[inline]
-    fn index(&self, cache: &mut [u32], r: u8, g: u8, b: u8) -> u8 {
+    fn index_with_holds(&self, cache: &mut ThreadLut, r: u8, g: u8, b: u8) -> (u8, bool) {
         let rgb24 = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
         let slot = ((rgb24.wrapping_mul(0x9E37_79B1)) >> (32 - LUT_BITS)) as usize & LUT_MASK;
-        let entry = cache[slot];
+        let entry = cache.entries[slot];
         if entry != u32::MAX && (entry >> 8) == rgb24 {
-            return entry as u8;
+            let holds = ((cache.holds[slot >> 6] >> (slot & 63)) & 1) != 0;
+            return (entry as u8, holds);
         }
-        let i = self.quant.index_of(&[r, g, b, 255]).min(PALETTE_COLORS - 1);
-        cache[slot] = (rgb24 << 8) | (i as u32);
-        i as u8
+        let i = self.quant.index_of(&[r, g, b, 255]).min(PALETTE_COLORS - 1) as u8;
+        let h = self.holds_rgb(i, r, g, b);
+        cache.entries[slot] = (rgb24 << 8) | u32::from(i);
+        let word = &mut cache.holds[slot >> 6];
+        let bit = 1u64 << (slot & 63);
+        if h {
+            *word |= bit;
+        } else {
+            *word &= !bit;
+        }
+        (i, h)
     }
 
     /// Quantize a frame in parallel to global-palette indices (one byte per pixel), dithering
     /// it first when `dither` is on.
     fn index_frame(&self, img: &RgbaImage, dither: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.index_frame_into(img, dither, &mut out);
+        out
+    }
+
+    /// Same as [`Self::index_frame`], writing into a caller-reused buffer `out`.
+    fn index_frame_into(&self, img: &RgbaImage, dither: bool, out: &mut Vec<u8>) {
         let len = img.pixels.len() / 4;
         let w = img.width.max(1) as usize;
-        let mut out = vec![0u8; len];
+        out.resize(len, 0);
         if len == 0 {
-            return out;
+            return;
         }
         if !dither {
             out.par_chunks_mut(w)
@@ -410,12 +466,22 @@ impl GlobalQuantizer {
                 .for_each_init(
                     || self.checkout_lut(),
                     |guard, (dst, src)| {
+                        let mut last_rgb = u32::MAX;
+                        let mut last_idx = 0u8;
                         for (o, px) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
-                            *o = self.index(&mut guard.lut, px[0], px[1], px[2]);
+                            let rgb = (u32::from(px[0]) << 16)
+                                | (u32::from(px[1]) << 8)
+                                | u32::from(px[2]);
+                            if rgb != last_rgb {
+                                last_rgb = rgb;
+                                last_idx =
+                                    self.index_with_holds(&mut guard.lut, px[0], px[1], px[2]).0;
+                            }
+                            *o = last_idx;
                         }
                     },
                 );
-            return out;
+            return;
         }
         let nudge = |c: u8, by: i32| (i32::from(c) + by).clamp(0, 255) as u8;
         out.par_chunks_mut(w)
@@ -424,59 +490,116 @@ impl GlobalQuantizer {
             .for_each_init(
                 || self.checkout_lut(),
                 |guard, (y, (dst, src))| {
+                    let row_dither = &BAYER_OFFSET[y & 7];
+                    let mut last_rgb = u32::MAX;
+                    let mut last_nearest = 0u8;
+                    let mut last_holds = false;
                     for (x, (o, px)) in dst.iter_mut().zip(src.as_chunks::<4>().0).enumerate() {
-                        let nearest = self.index(&mut guard.lut, px[0], px[1], px[2]);
-                        *o = if self.holds(nearest, px) {
-                            nearest
+                        let rgb =
+                            (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
+                        if rgb != last_rgb {
+                            last_rgb = rgb;
+                            let (idx, holds) =
+                                self.index_with_holds(&mut guard.lut, px[0], px[1], px[2]);
+                            last_nearest = idx;
+                            last_holds = holds;
+                        }
+                        if last_holds {
+                            *o = last_nearest;
                         } else {
-                            let by = dither_offset(x, y);
-                            self.index(
-                                &mut guard.lut,
-                                nudge(px[0], by),
-                                nudge(px[1], by),
-                                nudge(px[2], by),
-                            )
-                        };
+                            let by = i32::from(row_dither[x & 7]);
+                            *o = if by == 0 {
+                                last_nearest
+                            } else {
+                                self.index_with_holds(
+                                    &mut guard.lut,
+                                    nudge(px[0], by),
+                                    nudge(px[1], by),
+                                    nudge(px[2], by),
+                                )
+                                .0
+                            };
+                        }
                     }
                 },
             );
-        out
     }
 
-    /// Whether palette color `index` is `px` to within [`DITHER_MIN_ERROR`] on every channel.
+    /// Whether palette color `index` is `(r, g, b)` to within [`DITHER_MIN_ERROR`] on every channel.
     #[inline]
-    fn holds(&self, index: u8, px: &[u8; 4]) -> bool {
+    fn holds_rgb(&self, index: u8, r: u8, g: u8, b: u8) -> bool {
         let at = usize::from(index) * 3;
         let Some(color) = self.colors.get(at..at + 3) else {
             return true;
         };
-        let close = |a: u8, b: u8| (i32::from(a) - i32::from(b)).abs() < DITHER_MIN_ERROR;
-        close(color[0], px[0]) && close(color[1], px[1]) && close(color[2], px[2])
+        let close = |a: u8, c: u8| (i32::from(a) - i32::from(c)).abs() < DITHER_MIN_ERROR;
+        close(color[0], r) && close(color[1], g) && close(color[2], b)
     }
+
+    /// Whether palette color `index` is `px` to within [`DITHER_MIN_ERROR`] on every channel.
+    #[cfg(test)]
+    fn holds(&self, index: u8, px: &[u8; 4]) -> bool {
+        self.holds_rgb(index, px[0], px[1], px[2])
+    }
+}
+
+#[inline]
+fn diff_bbox_row(p: &[u8], c: &[u8], w: usize) -> Option<(usize, usize)> {
+    if p == c {
+        return None;
+    }
+    // The rows differ, so both positions exist.
+    let first = p.iter().zip(c).position(|(a, b)| a != b).unwrap_or(0);
+    let last = w - p
+        .iter()
+        .rev()
+        .zip(c.iter().rev())
+        .position(|(a, b)| a != b)
+        .unwrap_or(0);
+    Some((first, last))
 }
 
 /// Bounding box `(x0, y0, x1, y1)` (x1/y1 exclusive) of pixels whose palette index
 /// differs between two same-sized index buffers, or `None` if they are identical.
 fn diff_bbox(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if w.saturating_mul(h) >= 262_144 {
+        let (x0, y0, x1, y1) = prev
+            .par_chunks_exact(w)
+            .zip(cur.par_chunks_exact(w))
+            .enumerate()
+            .fold(
+                || (w, h, 0usize, 0usize),
+                |(mut x0, mut y0, mut x1, mut y1), (y, (p, c))| {
+                    if let Some((first, last)) = diff_bbox_row(p, c, w) {
+                        x0 = x0.min(first);
+                        x1 = x1.max(last);
+                        y0 = y0.min(y);
+                        y1 = y1.max(y + 1);
+                    }
+                    (x0, y0, x1, y1)
+                },
+            )
+            .reduce(
+                || (w, h, 0usize, 0usize),
+                |(ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1)| {
+                    (ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1))
+                },
+            );
+        return (y1 > 0).then_some((x0, y0, x1, y1));
+    }
     let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, h, 0usize);
     for y in 0..h {
         let p = &prev[y * w..(y + 1) * w];
         let c = &cur[y * w..(y + 1) * w];
-        if p == c {
-            continue;
+        if let Some((first, last)) = diff_bbox_row(p, c, w) {
+            x0 = x0.min(first);
+            x1 = x1.max(last);
+            y0 = y0.min(y);
+            y1 = y + 1;
         }
-        // The rows differ, so both positions exist.
-        let first = p.iter().zip(c).position(|(a, b)| a != b).unwrap_or(0);
-        let last = w - p
-            .iter()
-            .rev()
-            .zip(c.iter().rev())
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-        x0 = x0.min(first);
-        x1 = x1.max(last);
-        y0 = y0.min(y);
-        y1 = y + 1;
     }
     (y1 > 0).then_some((x0, y0, x1, y1))
 }
@@ -526,7 +649,28 @@ pub fn export_gif_native(
     out: &Path,
 ) -> Result<(), EncodeError> {
     let file = File::create(out)?;
-    export_gif_native_to_writer(frames, settings, BufWriter::new(file))
+    export_gif_native_to_writer(frames, settings, BufWriter::new(file), || {})
+}
+
+/// Measure both the full encoded GIF size of `frames` and the encoded size right after
+/// writing frame 0 (`(window_bytes, keyframe_bytes)`) in a single pass without running
+/// NeuQuant twice.
+///
+/// # Errors
+/// Returns [`EncodeError`] on invalid inputs or encoding failure.
+pub fn estimate_gif_native_window_and_key(
+    frames: &[RgbaImage],
+    settings: &GifSettings,
+) -> Result<(u64, u64), EncodeError> {
+    let written = std::cell::Cell::new(0u64);
+    let mut key_bytes = 0u64;
+    export_gif_native_to_writer(frames, settings, SharedCounter(&written), || {
+        // Header + global palette + loop extension + frame 0 are now written; add 1 byte for
+        // the GIF trailer `0x3B` a standalone 1-frame encode would finish with.
+        key_bytes = written.get() + 1;
+    })?;
+    let total = written.get();
+    Ok((total, key_bytes.min(total)))
 }
 
 /// Measure the exact encoded GIF size of `frames` in memory without creating temp files on disk.
@@ -537,15 +681,14 @@ pub fn estimate_gif_native_bytes(
     frames: &[RgbaImage],
     settings: &GifSettings,
 ) -> Result<u64, EncodeError> {
-    let mut counter = CountingWriter(0);
-    export_gif_native_to_writer(frames, settings, &mut counter)?;
-    Ok(counter.0)
+    estimate_gif_native_window_and_key(frames, settings).map(|(total, _)| total)
 }
 
 fn export_gif_native_to_writer<W: Write>(
     frames: &[RgbaImage],
     settings: &GifSettings,
     writer: W,
+    mut on_first_frame: impl FnMut(),
 ) -> Result<(), EncodeError> {
     if frames.is_empty() {
         return Err(EncodeError::NoFrames);
@@ -572,6 +715,7 @@ fn export_gif_native_to_writer<W: Write>(
         .map_err(|e| EncodeError::Gif(e.to_string()))?;
 
     let mut prev = quant.index_frame(&scaled[0], settings.dither);
+    let mut cur = Vec::new();
     // First frame is a full keyframe (it uses no transparent pixels: real colors only
     // ever map to indices 0..=254).
     let mut pending = PendingFrame {
@@ -582,27 +726,38 @@ fn export_gif_native_to_writer<W: Write>(
         buffer: prev.clone(),
         delay_cs: frame_delay_cs_at(0, settings.fps),
     };
+    let mut wrote_first = false;
+    let mut flush_pending =
+        |enc: &mut gif::Encoder<W>, p: &PendingFrame| -> Result<(), EncodeError> {
+            write_pending(enc, p)?;
+            if !wrote_first {
+                wrote_first = true;
+                on_first_frame();
+            }
+            Ok(())
+        };
 
     for (idx, img) in scaled[1..].iter().enumerate() {
         let delay = frame_delay_cs_at(idx + 1, settings.fps);
-        let cur = quant.index_frame(img, settings.dither);
+        quant.index_frame_into(img, settings.dither, &mut cur);
         match diff_bbox(&prev, &cur, wu, hu) {
             // Identical frame: hold the pending frame on screen longer instead.
             None => pending.delay_cs += delay,
             Some((x0, y0, x1, y1)) => {
-                write_pending(&mut encoder, &pending)?;
+                flush_pending(&mut encoder, &pending)?;
                 let (bw, bh) = (x1 - x0, y1 - y0);
                 let mut buf = Vec::with_capacity(bw * bh);
                 for y in y0..y1 {
-                    let row = y * wu;
-                    for x in x0..x1 {
-                        let i = row + x;
-                        buf.push(if cur[i] == prev[i] {
+                    let row_start = y * wu + x0;
+                    let cur_row = &cur[row_start..row_start + bw];
+                    let prev_row = &prev[row_start..row_start + bw];
+                    buf.extend(cur_row.iter().zip(prev_row).map(|(&c, &p)| {
+                        if c == p {
                             TRANSPARENT_INDEX
                         } else {
-                            cur[i]
-                        });
-                    }
+                            c
+                        }
+                    }));
                 }
                 pending = PendingFrame {
                     left: x0 as u16,
@@ -612,11 +767,11 @@ fn export_gif_native_to_writer<W: Write>(
                     buffer: buf,
                     delay_cs: delay,
                 };
-                prev = cur;
+                std::mem::swap(&mut prev, &mut cur);
             }
         }
     }
-    write_pending(&mut encoder, &pending)?;
+    flush_pending(&mut encoder, &pending)?;
     Ok(())
 }
 
@@ -785,89 +940,165 @@ where
 
     let mut prev = quant.index_frame(&first, settings.dither);
     on_release(first.pixels);
-    let mut pending = PendingFrame {
+    let mut pending = Some(PendingFrame {
         left: 0,
         top: 0,
         width: w16,
         height: h16,
         buffer: prev.clone(),
         delay_cs: frame_delay_cs_at(0, settings.fps),
-    };
+    });
     work += 1;
     progress(work, total_work);
 
-    let max_delay = u32::from(u16::MAX);
-    let hold = |encoder: &mut gif::Encoder<BufWriter<File>>,
-                pending: &mut PendingFrame,
-                delay: u32|
-     -> Result<(), EncodeError> {
-        if pending.delay_cs + delay <= max_delay {
-            pending.delay_cs += delay;
-        } else {
-            write_pending(encoder, pending)?;
-            *pending = PendingFrame {
-                left: 0,
-                top: 0,
-                width: 1,
-                height: 1,
-                buffer: vec![TRANSPARENT_INDEX],
-                delay_cs: delay,
-            };
-        }
-        Ok(())
-    };
+    // Offload LZW compression + file I/O onto a dedicated scoped writer thread so it overlaps
+    // with parallel quantization and GPU compositing, recycling delta buffers back.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PendingFrame>(2);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
 
-    for i in 1..count {
-        let delay = frame_delay_cs_at(i, settings.fps);
-        match next_frame(i).map_err(EncodeError::Gif)? {
-            StreamFrame::Repeat => {
-                hold(&mut encoder, &mut pending, delay)?;
+    std::thread::scope(|scope| -> Result<(), EncodeError> {
+        let writer = scope.spawn(move || -> Result<(), EncodeError> {
+            for frame in rx {
+                write_pending(&mut encoder, &frame)?;
+                let mut buf = frame.buffer;
+                buf.clear();
+                let _ = recycle_tx.try_send(buf);
             }
-            StreamFrame::Image(raw) => {
-                let img = scale(raw);
-                if img.width != w || img.height != h {
-                    on_release(img.pixels);
-                    return Err(EncodeError::Gif("frame dimensions differ".into()));
+            Ok(())
+        });
+
+        let max_delay = u32::from(u16::MAX);
+        let mut cur = Vec::new();
+        let mut producer_err: Option<EncodeError> = None;
+        let mut writer_closed = false;
+
+        for i in 1..count {
+            let delay = frame_delay_cs_at(i, settings.fps);
+            match next_frame(i).map_err(EncodeError::Gif) {
+                Err(e) => {
+                    producer_err = Some(e);
+                    break;
                 }
-                let cur = quant.index_frame(&img, settings.dither);
-                on_release(img.pixels);
-                match diff_bbox(&prev, &cur, wu, hu) {
-                    None => {
-                        hold(&mut encoder, &mut pending, delay)?;
+                Ok(StreamFrame::Repeat) => {
+                    let fits = pending
+                        .as_ref()
+                        .is_some_and(|p| p.delay_cs + delay <= max_delay);
+                    if fits {
+                        if let Some(p) = pending.as_mut() {
+                            p.delay_cs += delay;
+                        }
+                    } else {
+                        if let Some(old) = pending.take() {
+                            if tx.send(old).is_err() {
+                                writer_closed = true;
+                                break;
+                            }
+                        }
+                        let mut buf = recycle_rx.try_recv().unwrap_or_default();
+                        buf.clear();
+                        buf.push(TRANSPARENT_INDEX);
+                        pending = Some(PendingFrame {
+                            left: 0,
+                            top: 0,
+                            width: 1,
+                            height: 1,
+                            buffer: buf,
+                            delay_cs: delay,
+                        });
                     }
-                    Some((x0, y0, x1, y1)) => {
-                        write_pending(&mut encoder, &pending)?;
-                        let (bw, bh) = (x1 - x0, y1 - y0);
-                        let mut buf = Vec::with_capacity(bw * bh);
-                        for y in y0..y1 {
-                            let row = y * wu;
-                            for x in x0..x1 {
-                                let p = row + x;
-                                buf.push(if cur[p] == prev[p] {
-                                    TRANSPARENT_INDEX
-                                } else {
-                                    cur[p]
+                }
+                Ok(StreamFrame::Image(raw)) => {
+                    let img = scale(raw);
+                    if img.width != w || img.height != h {
+                        on_release(img.pixels);
+                        producer_err = Some(EncodeError::Gif("frame dimensions differ".into()));
+                        break;
+                    }
+                    quant.index_frame_into(&img, settings.dither, &mut cur);
+                    on_release(img.pixels);
+                    match diff_bbox(&prev, &cur, wu, hu) {
+                        None => {
+                            let fits = pending
+                                .as_ref()
+                                .is_some_and(|p| p.delay_cs + delay <= max_delay);
+                            if fits {
+                                if let Some(p) = pending.as_mut() {
+                                    p.delay_cs += delay;
+                                }
+                            } else {
+                                if let Some(old) = pending.take() {
+                                    if tx.send(old).is_err() {
+                                        writer_closed = true;
+                                        break;
+                                    }
+                                }
+                                let mut buf = recycle_rx.try_recv().unwrap_or_default();
+                                buf.clear();
+                                buf.push(TRANSPARENT_INDEX);
+                                pending = Some(PendingFrame {
+                                    left: 0,
+                                    top: 0,
+                                    width: 1,
+                                    height: 1,
+                                    buffer: buf,
+                                    delay_cs: delay,
                                 });
                             }
                         }
-                        pending = PendingFrame {
-                            left: x0 as u16,
-                            top: y0 as u16,
-                            width: bw as u16,
-                            height: bh as u16,
-                            buffer: buf,
-                            delay_cs: delay,
-                        };
-                        prev = cur;
+                        Some((x0, y0, x1, y1)) => {
+                            if let Some(old) = pending.take() {
+                                if tx.send(old).is_err() {
+                                    writer_closed = true;
+                                    break;
+                                }
+                            }
+                            let (bw, bh) = (x1 - x0, y1 - y0);
+                            let mut buf = recycle_rx.try_recv().unwrap_or_default();
+                            buf.clear();
+                            buf.reserve(bw * bh);
+                            for y in y0..y1 {
+                                let row_start = y * wu + x0;
+                                let cur_row = &cur[row_start..row_start + bw];
+                                let prev_row = &prev[row_start..row_start + bw];
+                                buf.extend(cur_row.iter().zip(prev_row).map(|(&c, &p)| {
+                                    if c == p {
+                                        TRANSPARENT_INDEX
+                                    } else {
+                                        c
+                                    }
+                                }));
+                            }
+                            pending = Some(PendingFrame {
+                                left: x0 as u16,
+                                top: y0 as u16,
+                                width: bw as u16,
+                                height: bh as u16,
+                                buffer: buf,
+                                delay_cs: delay,
+                            });
+                            std::mem::swap(&mut prev, &mut cur);
+                        }
                     }
                 }
             }
+            work += 1;
+            progress(work, total_work);
         }
-        work += 1;
-        progress(work, total_work);
-    }
-    write_pending(&mut encoder, &pending)?;
-    Ok(())
+
+        if producer_err.is_none() && !writer_closed {
+            if let Some(last) = pending.take() {
+                let _ = tx.send(last);
+            }
+        }
+        drop(tx);
+        let write_res = writer
+            .join()
+            .unwrap_or_else(|_| Err(EncodeError::Gif("GIF writer thread panicked".into())));
+        if let Some(err) = producer_err {
+            return Err(err);
+        }
+        write_res
+    })
 }
 
 #[cfg(test)]
@@ -1271,5 +1502,29 @@ mod tests {
         assert_eq!(actual.len(), expected.len());
         assert_eq!(actual[0].delay, 30);
         assert_eq!(actual[1].delay, 20);
+    }
+
+    #[test]
+    fn estimate_window_and_key_single_pass_is_consistent() {
+        let a = solid(32, 32, [220, 40, 40, 255]);
+        let mut b = a.clone();
+        for y in 8..24usize {
+            for x in 8..24usize {
+                let o = (y * 32 + x) * 4;
+                b.pixels[o..o + 4].copy_from_slice(&[40, 200, 80, 255]);
+            }
+        }
+        let settings = GifSettings {
+            width: None,
+            ..GifSettings::readme()
+        };
+        let (win, key) = estimate_gif_native_window_and_key(&[a.clone(), b], &settings).unwrap();
+        assert!(key > 0 && key < win, "key={key} win={win}");
+        // Single-frame and all-identical clips have win == key.
+        let (s_win, s_key) = estimate_gif_native_window_and_key(&[a.clone()], &settings).unwrap();
+        assert_eq!(s_win, s_key);
+        let (dup_win, dup_key) =
+            estimate_gif_native_window_and_key(&[a.clone(), a], &settings).unwrap();
+        assert_eq!(dup_win, dup_key);
     }
 }

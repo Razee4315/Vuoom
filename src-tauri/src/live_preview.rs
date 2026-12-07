@@ -53,6 +53,21 @@ pub struct PreviewFrame {
 #[must_use]
 pub fn sample(frame: &CapturedFrame) -> PreviewFrame {
     let (w, h) = (frame.width, frame.height);
+    // Zero-copy empty-dirty duplicate marker from DXGI: carry an empty buffer so `run`
+    // retains the previous pixels without indexing out of bounds.
+    if frame.bgra.is_empty() {
+        return PreviewFrame {
+            frame: CapturedFrame {
+                width: 0,
+                height: 0,
+                bgra: Vec::new(),
+                qpc: frame.qpc,
+                dirty: frame.dirty,
+            },
+            full_w: w,
+            full_h: h,
+        };
+    }
     let step = w.div_ceil(TAP_MAX_WIDTH).max(1) as usize;
     let (sw, sh, bgra) = if step == 1 {
         (w as usize, h as usize, frame.bgra.clone())
@@ -214,16 +229,22 @@ fn run(frames: &Receiver<PreviewFrame>, feed: &Feed, sink: &FrameSink, stop: &At
         };
         match frames.recv_timeout(wait) {
             Ok(f) => {
-                latest = Some(f);
-                fresh = true;
+                if !f.frame.bgra.is_empty() {
+                    latest = Some(f);
+                    fresh = true;
+                } else if !fresh {
+                    feed.busy.store(false, Ordering::Release);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             // The recording ended (or its drain stopped): nothing more to show.
             Err(RecvTimeoutError::Disconnected) => break,
         }
         while let Ok(f) = frames.try_recv() {
-            latest = Some(f);
-            fresh = true;
+            if !f.frame.bgra.is_empty() {
+                latest = Some(f);
+                fresh = true;
+            }
         }
         let t = clock.seconds_between(start, clock.now());
 
@@ -308,6 +329,8 @@ pub(crate) fn shrink(
     viewport: (u32, u32, u32, u32),
     width: u32,
 ) -> RgbaImage {
+    use rayon::prelude::*;
+
     let (x0, y0, vw, vh) = viewport;
     let (dw, stride) = (width.max(1) as usize, stride as usize);
     let dh = ((u64::from(vh) * dw as u64) / u64::from(vw.max(1))).max(1) as usize;
@@ -322,7 +345,7 @@ pub(crate) fn shrink(
     let len = dw * dh * 4;
     let mut out = Vec::with_capacity(len + vuoom_preview::META_LEN);
     out.resize(len, 0);
-    for (dy, out_row) in out.chunks_mut(dw * 4).enumerate() {
+    let shrink_row = |(dy, out_row): (usize, &mut [u8])| {
         let a = dy * vh / dh;
         let b = ((dy + 1) * vh / dh).clamp(a + 1, vh);
         let (out_px, _) = out_row.as_chunks_mut::<4>();
@@ -343,6 +366,11 @@ pub(crate) fn shrink(
             // BGRA in, RGBA out.
             *px = [avg(sum[2]), avg(sum[1]), avg(sum[0]), 255];
         }
+    };
+    if vw.saturating_mul(vh) >= 500_000 {
+        out.par_chunks_mut(dw * 4).enumerate().for_each(shrink_row);
+    } else {
+        out.chunks_mut(dw * 4).enumerate().for_each(shrink_row);
     }
     RgbaImage::new(dw as u32, dh as u32, out)
 }

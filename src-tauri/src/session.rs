@@ -30,8 +30,8 @@ use vuoom_capture::{
     CropRegion,
 };
 use vuoom_encode::{
-    encode_png_fast_to_vec, encode_webp_to_vec, estimate_delta_total_bytes,
-    estimate_gif_native_bytes, export_gif_stream_dedup_with_recycle,
+    encode_png_fast_to_vec, estimate_delta_total_bytes, estimate_gif_native_window_and_key,
+    estimate_webp_bytes_fast, export_gif_stream_dedup_with_recycle,
     export_webp_stream_dedup_with_recycle, read_png, swizzle_rb, GifSettings, RgbaImage,
     StreamFrame, WebpSettings,
 };
@@ -480,6 +480,9 @@ pub struct Session {
     clip_rev: AtomicU64,
     /// Monotonic invalidation token for the last-published preview frame cache.
     preview_gen: AtomicU64,
+    /// Monotonic seek generation token: bumped on every new seek so superseded delta replays
+    /// abort mid-GOP without touching the GPU or WebSocket.
+    seek_gen: AtomicU64,
     /// Signature of the last composited preview frame pushed to `preview.sink()`, so visually
     /// identical `seek()` calls skip disk decode, GPU compositing, and WebSocket transfer.
     last_preview: Mutex<Option<PreviewKey>>,
@@ -560,6 +563,7 @@ impl Session {
             estimate_gen: AtomicU64::new(0),
             clip_rev: AtomicU64::new(0),
             preview_gen: AtomicU64::new(0),
+            seek_gen: AtomicU64::new(0),
             last_preview: Mutex::new(None),
             captions_cancel: Arc::new(AtomicBool::new(false)),
         })
@@ -573,7 +577,14 @@ impl Session {
     /// fresh frame (called on clip changes, record-flow transitions, and WS reconnects).
     pub fn invalidate_preview(&self) {
         self.preview_gen.fetch_add(1, Ordering::SeqCst);
+        self.seek_gen.fetch_add(1, Ordering::Relaxed);
         *self.last_preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Advance the seek generation so any in-flight `seek_with_gen()` aborts before finishing
+    /// a stale delta decode or GPU composite.
+    pub fn bump_seek_gen(&self) -> u64 {
+        self.seek_gen.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Abort any in-flight export size estimation by advancing its generation token.
@@ -1740,13 +1751,24 @@ impl Session {
         self.append_next.store(on, Ordering::Relaxed);
     }
 
-    /// Composite the frame at time `t` (seconds) and publish it to the preview.
+    /// Composite the frame at time `t` (seconds) and publish it to the preview, using a
+    /// generation token reserved before `spawn_blocking` so queued seeks are cancelled
+    /// immediately if a newer scrub arrives first.
     ///
     /// `max_width` is how wide the editor's stage shows it, in screen pixels. The frame is
     /// composited at that size, not the take's: the stage would only scale a full-size
     /// frame down again, after it had been rendered, read back, sent and drawn at up to
     /// ten times the pixels. `None` renders at full size.
-    pub fn seek(&self, t: f64, max_width: Option<u32>) -> Result<(), String> {
+    pub fn seek_with_gen(
+        &self,
+        t: f64,
+        max_width: Option<u32>,
+        my_seek: u64,
+    ) -> Result<(), String> {
+        let is_stale = || self.seek_gen.load(Ordering::Relaxed) != my_seek;
+        if is_stale() {
+            return Ok(());
+        }
         // Snapshot the consistent (project, track, frames, epoch, clip_rev) tuple under a
         // short lock, then release it before the disk read + GPU composite + readback
         // (~50-150ms at 4K) so a scrub never serializes with edits. Cloning the handles
@@ -1806,9 +1828,14 @@ impl Session {
             return Ok(());
         }
 
+        let Some(frame) = store.frame_cancellable(idx, &is_stale)? else {
+            return Ok(());
+        };
+        if is_stale() {
+            return Ok(());
+        }
         self.sync_backdrop(compositor, &project.frame);
         self.sync_pointer(compositor, project.cursor.as_ref());
-        let frame = store.frame(idx)?;
         let cam = cam_idx.and_then(|_| crate::camera::frame_for(&scene, cam_frames.as_deref()));
         let rgba = compositor.composite_scene_with_quality(
             &frame.bgra,
@@ -1822,6 +1849,10 @@ impl Session {
             cam.as_deref().map(Decoded::image),
             RenderQuality::Preview,
         );
+        if is_stale() {
+            compositor.recycle(rgba);
+            return Ok(());
+        }
         let meta = FrameMeta {
             stride: out_w * 4,
             height: out_h,
@@ -2283,7 +2314,8 @@ impl Session {
         progress: &(dyn Fn(u32, u32) + Sync),
     ) -> Result<(), String> {
         enum Mp4Msg {
-            Image(Vec<u8>),
+            /// Direct GPU-mapped RGBA -> NV12 frame (`w * h * 3 / 2` bytes, 62.5% smaller than RGBA).
+            Nv12(Vec<u8>),
             /// Plain 1:1 frame passed directly from `FrameStore` BGRA -> NV12 (zero 33 MB RGBA copy).
             Bgra(Arc<Vec<u8>>),
             Repeat,
@@ -2312,14 +2344,19 @@ impl Session {
         let cancel = &self.export_cancel;
         let clock = self.clock;
         let high_res = u64::from(out_w) * u64::from(out_h) > 2_500_000;
+        // Direct NV12 buffers are 62.5% smaller than RGBA (12.4 MB vs 33.2 MB at 4K), so we can
+        // keep 2 frames in flight at 4K with less total RAM than 1 RGBA frame while eliminating
+        // GPU-CPU pipeline bubbles.
         let (read_cap, enc_cap) = if high_res {
-            (2, 1)
+            (2, 2)
         } else {
             (READ_AHEAD, ENCODE_AHEAD)
         };
+        let nv12_len = (out_w as usize) * (out_h as usize) * 3 / 2;
         let result = std::thread::scope(|scope| -> Result<(), String> {
             let (frames_tx, frames_rx) = sync_channel::<Result<ReadMsg, String>>(read_cap);
             let (rgba_tx, rgba_rx) = sync_channel::<Mp4Msg>(enc_cap);
+            let (nv12_rec_tx, nv12_rec_rx) = sync_channel::<Vec<u8>>(enc_cap + 2);
             let (store_ref, project_ref, track_ref) = (&store, &project, &track);
             let (timeline_ref, cam_ref) = (&timeline, &cam_frames);
             scope.spawn(move || {
@@ -2362,7 +2399,7 @@ impl Session {
                         return Err("export cancelled".into());
                     }
                     let write_res = match &msg {
-                        Mp4Msg::Image(rgba) => encoder.write_rgba(rgba, i as u32),
+                        Mp4Msg::Nv12(nv12) => encoder.write_nv12(nv12, i as u32),
                         Mp4Msg::Bgra(bgra) => encoder.write_bgra(bgra, i as u32),
                         Mp4Msg::Repeat => encoder.write_repeat(i as u32),
                     };
@@ -2386,7 +2423,7 @@ impl Session {
                             )?;
                             mix = mix.filter(|_| encoder.has_audio());
                             match &msg {
-                                Mp4Msg::Image(rgba) => encoder.write_rgba(rgba, 0)?,
+                                Mp4Msg::Nv12(nv12) => encoder.write_nv12(nv12, 0)?,
                                 Mp4Msg::Bgra(bgra) => encoder.write_bgra(bgra, 0)?,
                                 Mp4Msg::Repeat => encoder.write_repeat(0)?,
                             }
@@ -2395,8 +2432,8 @@ impl Session {
                             return Err(hw_err);
                         }
                     }
-                    if let Mp4Msg::Image(rgba) = msg {
-                        compositor.recycle(rgba);
+                    if let Mp4Msg::Nv12(nv12) = msg {
+                        let _ = nv12_rec_tx.try_send(nv12);
                     }
                     if let Some(mix) = &mix {
                         let lead = crate::mp4::AUDIO_LEAD_SECS;
@@ -2423,9 +2460,27 @@ impl Session {
 
             let mut frame_err: Option<String> = None;
             let mut stream = compositor.begin_export_stream();
-            let mut emit = |rgba: Vec<u8>| -> Result<(), ()> {
-                rgba_tx.send(Mp4Msg::Image(rgba)).map_err(|_| ())
-            };
+            let mut emit_mapped =
+                |rgba_rows: &[u8], padded_bpr: u32, w: u32, h: u32| -> Result<(), ()> {
+                    let mut nv12 = nv12_rec_rx
+                        .try_recv()
+                        .ok()
+                        .filter(|b| b.len() == nv12_len)
+                        .unwrap_or_else(|| vec![0u8; nv12_len]);
+                    let (w, h) = (w as usize, h as usize);
+                    let (y_plane, uv_plane) = nv12.split_at_mut(w * h);
+                    crate::mp4::pixels_to_nv12_strided::<false>(
+                        rgba_rows,
+                        padded_bpr as usize,
+                        w,
+                        h,
+                        y_plane,
+                        w,
+                        uv_plane,
+                        w,
+                    );
+                    rgba_tx.send(Mp4Msg::Nv12(nv12)).map_err(|_| ())
+                };
             for item in frames_rx {
                 if cancel.load(Ordering::SeqCst) {
                     frame_err = Some("export cancelled".into());
@@ -2433,7 +2488,8 @@ impl Session {
                 }
                 match item {
                     Ok(ReadMsg::Repeat) => {
-                        if stream.flush(&mut emit).is_err() || rgba_tx.send(Mp4Msg::Repeat).is_err()
+                        if stream.flush_mapped(&mut emit_mapped).is_err()
+                            || rgba_tx.send(Mp4Msg::Repeat).is_err()
                         {
                             break;
                         }
@@ -2443,7 +2499,7 @@ impl Session {
                         let cam_img = cam.as_deref().map(Decoded::image);
                         // Zero-copy 1:1 plain fast path: hand BGRA directly to NV12 encoder.
                         if is_plain_1to1(frame.width, frame.height, out_w, out_h, &scene, cam_img) {
-                            if stream.flush(&mut emit).is_err()
+                            if stream.flush_mapped(&mut emit_mapped).is_err()
                                 || rgba_tx.send(Mp4Msg::Bgra(Arc::clone(&frame.bgra))).is_err()
                             {
                                 break;
@@ -2451,7 +2507,7 @@ impl Session {
                             continue;
                         }
                         if stream
-                            .push(
+                            .push_mapped(
                                 &frame.bgra,
                                 Some(frame.pixels_id),
                                 frame.width,
@@ -2461,7 +2517,7 @@ impl Session {
                                 &scene,
                                 bg,
                                 cam_img,
-                                &mut emit,
+                                &mut emit_mapped,
                             )
                             .is_err()
                         {
@@ -2475,7 +2531,7 @@ impl Session {
                 }
             }
             if frame_err.is_none() {
-                let _ = stream.finish(&mut emit);
+                let _ = stream.finish_mapped(&mut emit_mapped);
             } else {
                 drop(stream);
             }
@@ -2515,8 +2571,8 @@ impl Session {
             dither,
             ..GifSettings::readme()
         };
-        self.estimate_delta_export(fps, width, |frames, k, tag| {
-            encode_sample_bytes(frames, &settings, k, tag)
+        self.estimate_delta_export(fps, width, |frames| {
+            estimate_gif_native_window_and_key(frames, &settings).map_err(|e| e.to_string())
         })
     }
 
@@ -2528,7 +2584,8 @@ impl Session {
         quality: u8,
         lossless: bool,
     ) -> Result<u64, String> {
-        // Method 2 keeps live slider estimates snappy while closely tracking method 4 output size.
+        // Method 2 + fast estimate (skips SharpYUV) keeps live slider feedback snappy while
+        // closely tracking final animated WebP output size.
         let settings = WebpSettings {
             fps,
             width: None,
@@ -2536,10 +2593,12 @@ impl Session {
             lossless,
             method: 2,
         };
-        self.estimate_delta_export(fps, width, |frames, _k, _tag| {
-            encode_webp_to_vec(frames, &settings)
-                .map(|bytes| bytes.len() as u64)
-                .map_err(|e| e.to_string())
+        self.estimate_delta_export(fps, width, |frames| {
+            let window_bytes =
+                estimate_webp_bytes_fast(frames, &settings).map_err(|e| e.to_string())?;
+            let key_bytes =
+                estimate_webp_bytes_fast(&frames[0..1], &settings).map_err(|e| e.to_string())?;
+            Ok((window_bytes, key_bytes))
         })
     }
 
@@ -2550,7 +2609,7 @@ impl Session {
         mut measure: M,
     ) -> Result<u64, String>
     where
-        M: FnMut(&[RgbaImage], usize, &str) -> Result<u64, String>,
+        M: FnMut(&[RgbaImage]) -> Result<(u64, u64), String>,
     {
         /// Sample windows can still miss the clip's busiest stretch; nudge up.
         const MOTION_FUDGE: f64 = 1.15;
@@ -2587,7 +2646,7 @@ impl Session {
         };
 
         let mut windows: Vec<(u64, u64, usize)> = Vec::with_capacity(starts.len());
-        for (k, &start) in starts.iter().enumerate() {
+        for &start in &starts {
             if is_cancelled() {
                 return Err("estimate cancelled".into());
             }
@@ -2600,11 +2659,7 @@ impl Session {
             if is_cancelled() {
                 return Err("estimate cancelled".into());
             }
-            let window_bytes = measure(&frames, k, "win")?;
-            if is_cancelled() {
-                return Err("estimate cancelled".into());
-            }
-            let key_bytes = measure(&frames[0..1], k, "key")?;
+            let (window_bytes, key_bytes) = measure(&frames)?;
             windows.push((window_bytes, key_bytes, frames.len()));
         }
         if is_cancelled() {
@@ -4733,17 +4788,6 @@ fn scaled_dims(out_w: u32, out_h: u32, max_w: Option<u32>, even: bool) -> (u32, 
     }
 }
 
-/// Measure the exact encoded GIF size of `frames` in memory without creating throwaway files
-/// in `%TEMP%` (zero disk I/O, zero Windows Defender AV latency during slider drags).
-fn encode_sample_bytes(
-    frames: &[RgbaImage],
-    settings: &GifSettings,
-    _window: usize,
-    _tag: &str,
-) -> Result<u64, String> {
-    estimate_gif_native_bytes(frames, settings).map_err(|e| e.to_string())
-}
-
 /// Recording length (s) implied by the stored frames' QPC span. Rebuilds the source
 /// duration when recovering a crashed take whose manifest is only the startup placeholder.
 /// The frame rate a take was recorded at, from the gaps between its frames.
@@ -5083,14 +5127,12 @@ fn rgb01(v: [f32; 3]) -> Color {
     Color::rgb(c(v[0]), c(v[1]), c(v[2]))
 }
 
-/// Resolve the project's backdrop into the compositor's [`BgFill`] (a linear 2-stop gradient;
-/// a solid fill is the degenerate `color2 == color` case). A picture backdrop draws the
-/// compositor's backdrop picture (see `Session::sync_backdrop`); Blur isn't rendered yet, so
-/// it falls back to a flat neutral dark.
+/// Resolve the project's backdrop into the compositor's [`BgFill`] (solid, linear 2-stop
+/// gradient, picture backdrop, or GPU mip-blurred recording backdrop).
 fn background_fill(frame: &FrameStyle) -> BgFill {
     let rgba = |c: Color| [c.r, c.g, c.b, c.a];
     match &frame.background {
-        Background::Solid(c) => BgFill::solid(rgba(*c)),
+        Background::Solid(c) => BgFill::Solid(rgba(*c)),
         Background::Gradient {
             from,
             to,
@@ -5100,18 +5142,16 @@ fn background_fill(frame: &FrameStyle) -> BgFill {
             // projects each pixel onto it and normalizes across the frame, so `from` lands on
             // the corner the axis points away from and `to` on the corner it points toward.
             let rad = angle_deg.to_radians();
-            BgFill {
+            BgFill::Gradient {
                 color: rgba(*from),
                 color2: rgba(*to),
                 dir: [rad.cos() as f32, rad.sin() as f32],
-                image: false,
             }
         }
-        Background::Image { .. } => BgFill {
-            image: true,
-            ..BgFill::solid([0.08, 0.08, 0.09, 1.0])
+        Background::Image { .. } => BgFill::Image,
+        Background::Blur { radius } => BgFill::Blur {
+            radius: *radius as f32,
         },
-        Background::Blur { .. } => BgFill::solid([0.08, 0.08, 0.09, 1.0]),
     }
 }
 

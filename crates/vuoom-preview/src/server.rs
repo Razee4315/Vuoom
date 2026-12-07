@@ -77,6 +77,7 @@ impl PreviewServer {
             loop {
                 match listener.accept().await {
                     Ok((stream, _addr)) => {
+                        let _ = stream.set_nodelay(true);
                         tokio::spawn(serve_client(stream, tx.subscribe(), accept_token.clone()));
                     }
                     Err(e) => tracing::warn!("preview accept failed: {e}"),
@@ -130,6 +131,12 @@ async fn serve_client(stream: TcpStream, mut rx: watch::Receiver<Message>, token
         }
     };
     let (mut write, mut read) = ws.split();
+    // Immediately deliver the latest published frame to newly connected or reconnecting
+    // clients so hidden-window reconnects restore the stage without waiting for a new seek.
+    let initial = rx.borrow_and_update().clone();
+    if !initial.is_empty() && write.send(initial).await.is_err() {
+        return;
+    }
     loop {
         let should_send = {
             let changed = std::pin::pin!(rx.changed());

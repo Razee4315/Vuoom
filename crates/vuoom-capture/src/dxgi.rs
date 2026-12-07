@@ -242,13 +242,28 @@ impl Readback {
         let _mapping = Mapping(self);
         let row = self.width as usize * 4;
         let pitch = mapped.RowPitch as usize;
-        for y in rows.0 as usize..rows.1 as usize {
-            // SAFETY: the mapping spans `height` rows of `RowPitch` bytes, each holding at
-            // least `row` bytes of pixels, and `y` is below `height`.
+        let (y0, y1) = (rows.0 as usize, rows.1 as usize);
+        if y0 >= y1 {
+            return Ok(());
+        }
+        if pitch == row {
+            let byte_start = y0 * row;
+            let byte_len = (y1 - y0) * row;
+            // SAFETY: `pitch == row` so rows `y0..y1` are tightly contiguous in the mapped
+            // staging texture and `y1 <= self.height`.
             let src = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), row)
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(byte_start), byte_len)
             };
-            out[y * row..(y + 1) * row].copy_from_slice(src);
+            out[byte_start..byte_start + byte_len].copy_from_slice(src);
+        } else {
+            for y in y0..y1 {
+                // SAFETY: the mapping spans `height` rows of `RowPitch` bytes, each holding at
+                // least `row` bytes of pixels, and `y` is below `height`.
+                let src = unsafe {
+                    std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * pitch), row)
+                };
+                out[y * row..(y + 1) * row].copy_from_slice(src);
+            }
         }
         Ok(())
     }
@@ -256,41 +271,49 @@ impl Readback {
 
 /// The rows (top, bottom) of the crop at (`x0`, `y0`, `w`, `h`) this frame changed, from the
 /// dirty and move rectangles Duplication reports. `None` when nothing inside the crop
-/// changed; all rows when the rectangles can't be read.
+/// changed; all rows when the rectangles can't be read. Reuses caller-owned metadata buffers.
 fn changed_rows(
     dup: &IDXGIOutputDuplication,
     info: &DXGI_OUTDUPL_FRAME_INFO,
     (x0, y0, w, h): (u32, u32, u32, u32),
+    moves: &mut Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty: &mut Vec<RECT>,
+    spans: &mut Vec<RECT>,
 ) -> Option<(u32, u32)> {
     let all = Some((0, h));
     let size = info.TotalMetadataBufferSize;
     if size == 0 {
         return all;
     }
-    let mut spans: Vec<RECT> = Vec::new();
+    spans.clear();
     let moves_len = size as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() + 1;
-    let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); moves_len];
+    if moves.len() < moves_len {
+        moves.resize(moves_len, DXGI_OUTDUPL_MOVE_RECT::default());
+    }
     let mut used = 0u32;
-    let bytes = (moves.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
-    // SAFETY: the buffer holds `bytes` bytes; Duplication writes at most that many.
+    let bytes = (moves_len * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
+    // SAFETY: `moves` holds at least `moves_len` elements (`bytes` bytes); Duplication writes
+    // at most that many.
     if unsafe { dup.GetFrameMoveRects(bytes, moves.as_mut_ptr(), &mut used) }.is_err() {
         return all;
     }
-    let n = used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    let n = (used as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(moves_len);
     spans.extend(moves.iter().take(n).map(|m| m.DestinationRect));
     let dirty_len = size as usize / std::mem::size_of::<RECT>() + 1;
-    let mut dirty = vec![RECT::default(); dirty_len];
-    let bytes = (dirty.len() * std::mem::size_of::<RECT>()) as u32;
-    // SAFETY: as above.
+    if dirty.len() < dirty_len {
+        dirty.resize(dirty_len, RECT::default());
+    }
+    let bytes = (dirty_len * std::mem::size_of::<RECT>()) as u32;
+    // SAFETY: `dirty` holds at least `dirty_len` elements (`bytes` bytes).
     if unsafe { dup.GetFrameDirtyRects(bytes, dirty.as_mut_ptr(), &mut used) }.is_err() {
         return all;
     }
-    let n = used as usize / std::mem::size_of::<RECT>();
+    let n = (used as usize / std::mem::size_of::<RECT>()).min(dirty_len);
     spans.extend(dirty.iter().take(n));
     let (left, right) = (x0 as i32, (x0 + w) as i32);
     let (top, bottom) = (y0 as i32, (y0 + h) as i32);
     let mut band: Option<(u32, u32)> = None;
-    for r in spans {
+    for &r in spans.iter() {
         if r.right <= left || r.left >= right || r.bottom <= top || r.top >= bottom {
             continue;
         }
@@ -400,6 +423,10 @@ struct Pacer {
     sent_any: bool,
     /// A buffer to fill the next frame into, when one is at hand.
     spare: Option<Vec<u8>>,
+    /// Reusable DXGI metadata buffers hoisted out of [`changed_rows`].
+    moves: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty: Vec<RECT>,
+    spans: Vec<RECT>,
 }
 
 impl Pacer {
@@ -426,7 +453,9 @@ impl Pacer {
     /// one to report, and keep its buffer to fill again.
     fn undelivered(&mut self, frame: CapturedFrame) {
         self.owed = self.owed.add(frame.dirty);
-        self.spare = Some(frame.bgra);
+        if !frame.bgra.is_empty() {
+            self.spare = Some(frame.bgra);
+        }
         let wait = self.interval.max(BACKOFF_MIN) * self.clock.freq() as f64;
         self.hold_until = self.clock.now() + wait as i64;
     }
@@ -505,7 +534,14 @@ impl Pacer {
         let rows = if fresh || moved {
             Some((0, ch))
         } else {
-            changed_rows(frame.duplication(), &info, (x0, y0, cw, ch))
+            changed_rows(
+                frame.duplication(),
+                &info,
+                (x0, y0, cw, ch),
+                &mut self.moves,
+                &mut self.dirty,
+                &mut self.spans,
+            )
         };
         if let (Some(rows), Some(rb)) = (rows, self.readback.as_ref()) {
             rb.copy(frame.texture(), x0, y0, rows);
@@ -527,25 +563,38 @@ impl Pacer {
         }
         self.rows = None;
         let (cw, ch) = (rb.width, rb.height);
-        // Into a buffer the consumer is done with, when there is one: it already has its
-        // memory, where a fresh one this size has every page zeroed by the OS on first touch.
-        let recycled = self.spare.take().or_else(|| recycle.try_recv().ok());
-        let mut bgra = recycled.unwrap_or_default();
-        bgra.clear();
-        bgra.extend_from_slice(&self.clean);
-        let drawn = self.cursor && self.pointer.visible;
-        let mut pointer_rows = None;
-        if let Some(shape) = self.pointer.shape.as_ref().filter(|_| drawn) {
-            let (x0, y0) = self.origin;
-            let (px, py) = (self.pointer.x - x0 as i32, self.pointer.y - y0 as i32);
-            pointer::draw(&mut bgra, cw, ch, px, py, shape);
-            pointer_rows = pointer_span(py, shape.rows(), ch);
-        }
+        let drawn = self.cursor && self.pointer.visible && self.pointer.shape.is_some();
+        let was = self.pointer_rows;
+        let owed = std::mem::take(&mut self.owed);
+        let unchanged = self.sent_any
+            && matches!(owed, Owed::Nothing)
+            && screen_rows.is_none()
+            && !drawn
+            && was.is_none();
+        let (bgra, pointer_rows) = if unchanged {
+            // Zero-copy empty-dirty fast path: no screen rows changed, no pointer was or is
+            // drawn, and nothing is owed from a dropped frame, so skip copying `self.clean`.
+            (Vec::new(), None)
+        } else {
+            // Into a buffer the consumer is done with, when there is one: it already has its
+            // memory, where a fresh one this size has every page zeroed by the OS on first touch.
+            let recycled = self.spare.take().or_else(|| recycle.try_recv().ok());
+            let mut bgra = recycled.unwrap_or_default();
+            bgra.clear();
+            bgra.extend_from_slice(&self.clean);
+            let mut pointer_rows = None;
+            if let Some(shape) = self.pointer.shape.as_ref().filter(|_| drawn) {
+                let (x0, y0) = self.origin;
+                let (px, py) = (self.pointer.x - x0 as i32, self.pointer.y - y0 as i32);
+                pointer::draw(&mut bgra, cw, ch, px, py, shape);
+                pointer_rows = pointer_span(py, shape.rows(), ch);
+            }
+            (bgra, pointer_rows)
+        };
         // What differs from the last frame out: the rows the screen changed, the rows the
         // pointer was over then (they show the screen again) and the rows it is over now.
-        let was = std::mem::replace(&mut self.pointer_rows, pointer_rows);
+        self.pointer_rows = pointer_rows;
         let changed = union_opt(union_opt(screen_rows, was), pointer_rows);
-        let owed = std::mem::take(&mut self.owed);
         let dirty = if self.sent_any {
             owed.settle(changed)
         } else {
@@ -630,6 +679,9 @@ pub(crate) fn run(
         hold_until: 0,
         sent_any: false,
         spare: None,
+        moves: Vec::new(),
+        dirty: Vec::new(),
+        spans: Vec::new(),
     };
     let mut retries = 0;
     while !stop.load(Ordering::Relaxed) {

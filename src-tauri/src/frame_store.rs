@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -169,65 +169,126 @@ struct StripScratch {
     used: usize,
 }
 
+/// Compute `dst[i] = a[i] ^ b[i]` word-wide (`u64`) and return `true` if any byte differs.
+#[inline]
+fn xor_diff(a: &[u8], b: &[u8], dst: &mut [u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), dst.len());
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    let (dc, dr) = dst.as_chunks_mut::<8>();
+    let mut diff = 0u64;
+    for ((&x, &y), d) in ac.iter().zip(bc).zip(dc) {
+        let v = u64::from_ne_bytes(x) ^ u64::from_ne_bytes(y);
+        *d = v.to_ne_bytes();
+        diff |= v;
+    }
+    for ((&x, &y), d) in ar.iter().zip(br).zip(dr) {
+        let v = x ^ y;
+        *d = v;
+        diff |= u64::from(v);
+    }
+    diff != 0
+}
+
+/// XOR `src` into `dst` in place using `u64` word-wide chunks.
+#[inline]
+fn xor_in_place(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let (dc, dr) = dst.as_chunks_mut::<8>();
+    let (sc, sr) = src.as_chunks::<8>();
+    for (d, &s) in dc.iter_mut().zip(sc) {
+        let v = u64::from_ne_bytes(*d) ^ u64::from_ne_bytes(s);
+        *d = v.to_ne_bytes();
+    }
+    for (d, &s) in dr.iter_mut().zip(sr) {
+        *d ^= s;
+    }
+}
+
 /// Compress `cur` (optionally as an XOR delta against `prev`, same dimensions) into the
 /// strip container: `u8 n`, `n × u32 compressed len`, then the concatenated LZ4 blocks.
 ///
-/// In a delta, a strip that didn't change has an empty block: nothing to store, and nothing
-/// to decode later. `band` is the span of rows `(top, bottom)` that may differ from `prev`,
-/// when the capture knows it; strips outside it aren't even compared.
+/// In a delta, strip diff, word-wide XOR, and non-zero detection are fused into one
+/// parallel pass: a strip that didn't change has an empty block (`used == 0`), and if every
+/// strip is unchanged the function returns `(out, true)` without serializing a container so
+/// the caller can emit [`FLAG_DUP`]. `band` is the span of rows `(top, bottom)` that may
+/// differ from `prev`, when the capture knows it; strips outside it aren't even compared.
 fn encode_frame(
     cur: &[u8],
     prev: Option<&[u8]>,
     (w, h): (u32, u32),
     band: Option<(u32, u32)>,
     strips: &mut Vec<StripScratch>,
-) -> Vec<u8> {
+    mut out: Vec<u8>,
+) -> (Vec<u8>, bool) {
     use rayon::prelude::*;
     let count = strip_count(h);
     strips.resize_with(count, StripScratch::default);
     let row = w as usize * 4;
     encode_pool().install(|| {
-        strips.par_iter_mut().enumerate().for_each(|(k, strip)| {
-            let top = (k * h as usize / count) as u32;
-            let bottom = ((k + 1) * h as usize / count) as u32;
-            let range = top as usize * row..bottom as usize * row;
-            let now = &cur[range.clone()];
-            let input = if let Some(prev) = prev {
-                if band.is_some_and(|(a, b)| b <= top || a >= bottom) || now == &prev[range.clone()]
-                {
-                    strip.used = 0;
-                    return;
-                }
-                strip.xor.clear();
-                strip
-                    .xor
-                    .extend(now.iter().zip(&prev[range]).map(|(a, b)| a ^ b));
-                strip.xor.as_slice()
-            } else {
-                now
-            };
-            let needed = lz4_flex::block::get_maximum_output_size(input.len());
-            strip.compressed.resize(needed, 0);
-            strip.used = lz4_flex::block::compress_into(input, &mut strip.compressed)
-                .expect("strip output sized to LZ4 bound");
-        })
+        strips[..count]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(k, strip)| {
+                let top = (k * h as usize / count) as u32;
+                let bottom = ((k + 1) * h as usize / count) as u32;
+                let range = top as usize * row..bottom as usize * row;
+                let now = &cur[range.clone()];
+                let input = if let Some(prev) = prev {
+                    if band.is_some_and(|(a, b)| b <= top || a >= bottom) {
+                        strip.used = 0;
+                        return;
+                    }
+                    strip.xor.resize(now.len(), 0);
+                    if !xor_diff(now, &prev[range], &mut strip.xor) {
+                        strip.used = 0;
+                        return;
+                    }
+                    strip.xor.as_slice()
+                } else {
+                    now
+                };
+                let needed = lz4_flex::block::get_maximum_output_size(input.len());
+                strip.compressed.resize(needed, 0);
+                strip.used = lz4_flex::block::compress_into(input, &mut strip.compressed)
+                    .expect("strip output sized to LZ4 bound");
+            })
     });
-    let body: usize = strips.iter().map(|s| s.used).sum();
-    let mut out = Vec::with_capacity(1 + count * 4 + body);
+    let body: usize = strips[..count].iter().map(|s| s.used).sum();
+    if prev.is_some() && body == 0 {
+        return (out, true);
+    }
+    out.clear();
+    out.reserve(1 + count * 4 + body);
     out.push(count as u8);
-    for strip in strips.iter() {
+    for strip in &strips[..count] {
         out.extend_from_slice(&(strip.used as u32).to_le_bytes());
     }
-    for strip in strips.iter() {
+    for strip in &strips[..count] {
         out.extend_from_slice(&strip.compressed[..strip.used]);
     }
-    out
+    (out, false)
 }
 
 /// Decode a strip container into `out` (`w`×`h` BGRA). With `xor`, the decoded bytes are
 /// XORed into `out`, which must already hold the previous frame; a strip with an empty block
 /// is unchanged, so it is skipped without touching its bytes.
 fn decode_frame(payload: &[u8], w: u32, h: u32, out: &mut [u8], xor: bool) -> Result<(), String> {
+    let mut scratches = Vec::new();
+    decode_frame_with_scratches(payload, w, h, out, xor, &mut scratches)
+}
+
+/// Same as [`decode_frame`], reusing caller-owned per-strip scratch buffers when `xor` is
+/// set so sequential delta decoding performs zero per-strip heap allocations.
+fn decode_frame_with_scratches(
+    payload: &[u8],
+    w: u32,
+    h: u32,
+    out: &mut [u8],
+    xor: bool,
+    scratches: &mut Vec<Vec<u8>>,
+) -> Result<(), String> {
     use rayon::prelude::*;
     let n = *payload.first().ok_or("empty frame payload")? as usize;
     if n == 0 || n > h as usize || payload.len() < 1 + n * 4 {
@@ -252,10 +313,13 @@ fn decode_frame(payload: &[u8], w: u32, h: u32, out: &mut [u8], xor: bool) -> Re
         rest = tail;
         consumed = r.end;
     }
-    slices.into_par_iter().zip(blocks).try_for_each_init(
-        Vec::new,
-        |scratch: &mut Vec<u8>, (dst, block)| -> Result<(), String> {
-            if xor {
+    if xor {
+        scratches.resize_with(n, Vec::new);
+        slices
+            .into_par_iter()
+            .zip(blocks)
+            .zip(scratches[..n].par_iter_mut())
+            .try_for_each(|((dst, block), scratch)| -> Result<(), String> {
                 if block.is_empty() {
                     return Ok(());
                 }
@@ -265,19 +329,22 @@ fn decode_frame(payload: &[u8], w: u32, h: u32, out: &mut [u8], xor: bool) -> Re
                 if got != dst.len() {
                     return Err("frame decode: short delta".into());
                 }
-                for (d, x) in dst.iter_mut().zip(scratch.iter()) {
-                    *d ^= x;
-                }
-            } else {
+                xor_in_place(dst, &scratch[..dst.len()]);
+                Ok(())
+            })
+    } else {
+        slices
+            .into_par_iter()
+            .zip(blocks)
+            .try_for_each(|(dst, block)| -> Result<(), String> {
                 let got = lz4_flex::block::decompress_into(block, dst)
                     .map_err(|e| format!("frame decode: {e}"))?;
                 if got != dst.len() {
                     return Err("frame decode: short strip".into());
                 }
-            }
-            Ok(())
-        },
-    )
+                Ok(())
+            })
+    }
 }
 
 /// Root holding the per-session recovery subdirs. Each subdir is a full frame store
@@ -614,9 +681,15 @@ struct PrevFrame {
 /// (which then skips frames) rather than filling the memory.
 const DISK_QUEUE: usize = 16;
 
+/// Maximum capacity of an encoded payload buffer recycled back from [`DiskWriter`].
+/// Keeps a rare 33 MB raw fallback from sitting idle in the recycle pool forever.
+const MAX_RECYCLED_PACKED: usize = 16 << 20;
+
 /// Appends to `frames.raw` on its own thread, so writing never holds up encoding.
 struct DiskWriter {
     completed: std::sync::mpsc::Receiver<usize>,
+    /// Encoded output buffers returned by the writer thread for reuse by [`encode_frame`].
+    recycle_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     pending: usize,
     tx: Option<SyncSender<Vec<u8>>>,
     thread: Option<JoinHandle<Result<(), String>>>,
@@ -628,13 +701,15 @@ impl DiskWriter {
     fn new(file: File) -> Self {
         let (tx, rx) = sync_channel::<Vec<u8>>(DISK_QUEUE);
         let (done, completed) = std::sync::mpsc::channel();
+        let (recycle_tx, recycle_rx) = sync_channel::<Vec<u8>>(4);
         let failed = Arc::new(Mutex::new(None));
         let note = Arc::clone(&failed);
         let thread = std::thread::spawn(move || -> Result<(), String> {
             let mut out = BufWriter::with_capacity(1 << 20, file);
             let mut result = Ok(());
             // Once a write has failed the rest are dropped, but the queue is still drained.
-            for bytes in rx {
+            for mut bytes in rx {
+                let len = bytes.len();
                 if result.is_ok() {
                     result = out
                         .write_all(&bytes)
@@ -643,18 +718,28 @@ impl DiskWriter {
                         *note.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
                     }
                 }
-                let _ = done.send(bytes.len());
+                let _ = done.send(len);
+                if bytes.capacity() <= MAX_RECYCLED_PACKED {
+                    bytes.clear();
+                    let _ = recycle_tx.try_send(bytes);
+                }
             }
             result?;
             out.flush().map_err(|e| format!("frame flush: {e}"))
         });
         Self {
             completed,
+            recycle_rx,
             pending: 0,
             tx: Some(tx),
             thread: Some(thread),
             failed,
         }
+    }
+
+    /// Take a recycled encoded payload buffer if one is ready, else an empty `Vec`.
+    fn take_buf(&self) -> Vec<u8> {
+        self.recycle_rx.try_recv().unwrap_or_default()
     }
 
     /// Queue `bytes` for the disk. Fails once an earlier write has.
@@ -717,6 +802,8 @@ pub struct FrameWriter {
     /// The pixel buffer of a frame that is done with, for the capture to fill again (see
     /// [`Self::take_spare`]).
     spare: Option<Vec<u8>>,
+    /// Spare encoded output buffer parked when a delta pass detected an all-zero duplicate.
+    packed_spare: Option<Vec<u8>>,
 }
 
 /// Byte accounting for a store being written: what the frames would have cost raw versus
@@ -750,6 +837,7 @@ impl FrameWriter {
             since_key: 0,
             stats: StoreStats::default(),
             spare: None,
+            packed_spare: None,
         })
     }
 
@@ -777,6 +865,26 @@ impl FrameWriter {
         Ok(())
     }
 
+    fn emit_dup(&mut self, f: CapturedFrame) -> Result<FrameRec, String> {
+        // A duplicate never touches `frames.raw`, so it cannot fail on a full disk.
+        self.reserve_disk(REC_SIZE as u64)?;
+        let p = self.prev.as_ref().unwrap();
+        let rec = FrameRec {
+            qpc: f.qpc,
+            w: f.width,
+            h: f.height,
+            offset: p.offset,
+            len: p.len,
+            flags: FLAG_DUP,
+        };
+        self.spare = if f.bgra.is_empty() {
+            None
+        } else {
+            Some(f.bgra)
+        };
+        Ok(rec)
+    }
+
     /// Append one frame. Three shapes, cheapest first:
     /// - identical to the previous frame: a 28-byte [`FLAG_DUP`] record, no pixel I/O;
     /// - otherwise LZ4-compressed, as an XOR delta against the previous frame when the
@@ -789,7 +897,11 @@ impl FrameWriter {
     /// Takes the frame by value so a distinct frame's buffer MOVES into the `prev` slot,
     /// cloning it would add a multi-MB memcpy per frame to the drain's hot path.
     pub fn push(&mut self, f: CapturedFrame) -> Result<(), String> {
-        let raw_len = f.bgra.len() as u64;
+        let raw_len = if f.bgra.is_empty() {
+            u64::from(f.width) * u64::from(f.height) * 4
+        } else {
+            f.bgra.len() as u64
+        };
         self.stats.frames += 1;
         self.stats.raw_bytes += raw_len;
         let same_dims = self
@@ -803,73 +915,77 @@ impl FrameWriter {
             .filter(|_| same_dims)
             .map(|(top, bottom)| (top.min(f.height), bottom.min(f.height)));
         let row = f.width as usize * 4;
-        let is_dup = same_dims
-            && self.prev.as_ref().is_some_and(|p| match band {
+        let as_delta = same_dims && self.since_key < KEY_EVERY;
+        // Skip the single-threaded full-frame `is_dup` pass when `as_delta == true`:
+        // `encode_frame` fuses strip diff + XOR + non-zero detection in parallel and reports
+        // an all-zero frame so we emit `FLAG_DUP` directly. Keep the O(1) empty-band check
+        // always, and keep the equality check on keyframe boundaries (`!as_delta`).
+        let pre_dup = same_dims
+            && match band {
                 Some((top, bottom)) if top >= bottom => true,
-                Some((top, bottom)) => {
+                _ if as_delta => false,
+                Some((top, bottom)) => self.prev.as_ref().is_some_and(|p| {
                     let rows = top as usize * row..bottom as usize * row;
                     p.bgra[rows.clone()] == f.bgra[rows]
-                }
-                None => p.bgra == f.bgra,
-            });
-        let rec = if is_dup {
-            // A duplicate never touches `frames.raw`, so it cannot fail on a full disk.
-            self.reserve_disk(REC_SIZE as u64)?;
-            let p = self.prev.as_ref().unwrap();
-            let rec = FrameRec {
-                qpc: f.qpc,
-                w: f.width,
-                h: f.height,
-                offset: p.offset,
-                len: p.len,
-                flags: FLAG_DUP,
+                }),
+                None => self.prev.as_ref().is_some_and(|p| p.bgra == f.bgra),
             };
-            self.spare = Some(f.bgra);
-            rec
+        let rec = if pre_dup {
+            self.emit_dup(f)?
         } else {
-            let as_delta = same_dims && self.since_key < KEY_EVERY;
             let prev_px = if as_delta {
                 self.prev.as_ref().map(|p| p.bgra.as_slice())
             } else {
                 None
             };
             let dims = (f.width, f.height);
-            let packed = encode_frame(&f.bgra, prev_px, dims, band, &mut self.strips);
-            let (bytes, flags) = if (packed.len() as u64) < raw_len {
-                let delta = if prev_px.is_some() { FLAG_DELTA } else { 0 };
-                (packed, FLAG_COMPRESSED | delta)
+            let out_buf = self.packed_spare.take().or_else(|| self.disk.take_buf());
+            let (mut packed, all_unchanged) =
+                encode_frame(&f.bgra, prev_px, dims, band, &mut self.strips, out_buf);
+            if all_unchanged {
+                if packed.capacity() <= MAX_RECYCLED_PACKED {
+                    self.packed_spare = Some(packed);
+                }
+                self.emit_dup(f)?
             } else {
-                (f.bgra.clone(), 0)
-            };
-            let written = bytes.len();
-            self.reserve_disk(written as u64 + REC_SIZE as u64)?;
-            self.disk.write(bytes)?;
-            let rec = FrameRec {
-                qpc: f.qpc,
-                w: f.width,
-                h: f.height,
-                offset: self.offset,
-                len: written as u32,
-                flags,
-            };
-            self.offset += written as u64;
-            self.stats.stored_bytes += written as u64;
-            self.since_key = if flags & FLAG_DELTA != 0 {
-                self.since_key + 1
-            } else {
-                0
-            };
-            // Remember this frame's pixels (its bytes live at `rec.offset`) so the next one
-            // can deduplicate or delta against it. The frame it replaces is done with.
-            let done = self.prev.replace(PrevFrame {
-                bgra: f.bgra,
-                w: f.width,
-                h: f.height,
-                offset: rec.offset,
-                len: rec.len,
-            });
-            self.spare = done.map(|p| p.bgra);
-            rec
+                let (bytes, flags) = if (packed.len() as u64) < raw_len {
+                    let delta = if prev_px.is_some() { FLAG_DELTA } else { 0 };
+                    (packed, FLAG_COMPRESSED | delta)
+                } else {
+                    packed.clear();
+                    packed.extend_from_slice(&f.bgra);
+                    (packed, 0)
+                };
+                let written = bytes.len();
+                self.reserve_disk(written as u64 + REC_SIZE as u64)?;
+                self.disk.write(bytes)?;
+                let rec = FrameRec {
+                    qpc: f.qpc,
+                    w: f.width,
+                    h: f.height,
+                    offset: self.offset,
+                    len: written as u32,
+                    flags,
+                };
+                self.offset += written as u64;
+                self.stats.stored_bytes += written as u64;
+                self.since_key = if flags & FLAG_DELTA != 0 {
+                    self.since_key + 1
+                } else {
+                    0
+                };
+                // Remember this frame's pixels (its bytes live at `rec.offset`) so the next one
+                // can deduplicate or delta against it. The frame it replaces is done with.
+                let done = self.prev.replace(PrevFrame {
+                    bgra: f.bgra,
+                    w: f.width,
+                    h: f.height,
+                    offset: rec.offset,
+                    len: rec.len,
+                });
+                self.spare = done.map(|p| p.bgra);
+                rec
+            }
         };
         self.idx
             .write_all(&encode_rec(&rec))
@@ -954,7 +1070,6 @@ const CACHE_MAX_FRAMES: usize = 8;
 const CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
 struct ReadState {
-    file: File,
     /// Small LRU cache: recent frames stay hot for backward/random scrubbing, while
     /// sequential playback/export decodes frame `i` as a cheap delta on top of `i - 1`.
     cache: VecDeque<(u64, Arc<Vec<u8>>)>,
@@ -962,6 +1077,10 @@ struct ReadState {
     cache_bytes: usize,
     /// Reusable compressed-payload read buffer so sequential decoding avoids per-frame allocs.
     scratch: Vec<u8>,
+    /// Persistent per-strip LZ4 delta decompression scratch buffers.
+    decode_scratches: Vec<Vec<u8>>,
+    /// Recycled evicted pixel buffer reused when cloning a cached base or decoding an anchor.
+    spare_frame: Option<Vec<u8>>,
 }
 
 impl ReadState {
@@ -980,8 +1099,11 @@ impl ReadState {
         while self.cache.len() > CACHE_MAX_FRAMES
             || (self.cache.len() > 1 && self.cache_bytes > CACHE_MAX_BYTES)
         {
-            let (_, pixels) = self.cache.pop_front().unwrap();
-            self.cache_bytes -= pixels.capacity();
+            let (_, evicted) = self.cache.pop_front().unwrap();
+            self.cache_bytes -= evicted.capacity();
+            if let Ok(buf) = Arc::try_unwrap(evicted) {
+                self.spare_frame = Some(buf);
+            }
         }
     }
 }
@@ -989,6 +1111,8 @@ impl ReadState {
 /// Read side of the store: random access by frame number.
 pub struct FrameStore {
     index: Vec<FrameRec>,
+    /// Immutable file handle used for lock-free positional reads (`seek_read` / `read_exact_at`).
+    file: File,
     read: Mutex<ReadState>,
     /// Tells this store's frames from those of any other opened this run.
     uid: u64,
@@ -1026,11 +1150,13 @@ impl FrameStore {
         }
         Ok(Self {
             index,
+            file,
             read: Mutex::new(ReadState {
-                file,
                 cache: VecDeque::with_capacity(CACHE_MAX_FRAMES),
                 cache_bytes: 0,
                 scratch: Vec::new(),
+                decode_scratches: Vec::new(),
+                spare_frame: None,
             }),
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
         })
@@ -1076,10 +1202,28 @@ impl FrameStore {
     /// sequential access (playback, export) costs exactly one delta per frame, or nothing at
     /// all for a duplicate.
     pub fn frame(&self, i: usize) -> Result<StoredFrame, String> {
+        self.frame_cancellable(i, &|| false)?
+            .ok_or_else(|| "frame decode cancelled".into())
+    }
+
+    /// Load frame `i`, aborting early with `Ok(None)` if `is_stale()` becomes true between
+    /// delta replay steps (e.g., when rapid timeline scrubbing supersedes an older seek).
+    pub fn frame_cancellable(
+        &self,
+        i: usize,
+        is_stale: &dyn Fn() -> bool,
+    ) -> Result<Option<StoredFrame>, String> {
         self.index.get(i).ok_or("no such frame")?;
-        let mut rs = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        if is_stale() {
+            return Ok(None);
+        }
+        let mut rs_guard = self.read.lock().unwrap_or_else(|e| e.into_inner());
+        let rs = &mut *rs_guard;
         if let Some(pixels) = rs.get(self.index[i].offset) {
-            return Ok(self.stored(i, pixels));
+            return Ok(Some(self.stored(i, pixels)));
+        }
+        if is_stale() {
+            return Ok(None);
         }
         // Walk back to the nearest anchor or cached frame (whichever is closer).
         let mut start = i;
@@ -1102,31 +1246,46 @@ impl FrameStore {
             return Err("frame store has no keyframe".into());
         }
         let replay = &self.index[start + 1..=i];
-        // Decode the starting frame into a working buffer, then replay forward to `i`.
+        // Decode the starting frame into a working buffer (reusing `spare_frame`), then replay forward to `i`.
+        let spare = rs.spare_frame.take();
         let mut buf = match cached_pos {
-            Some(pos) => (*rs.cache[pos].1).clone(),
-            None => self.decode_anchor(&mut rs.file, start)?,
+            Some(pos) => {
+                let mut dst = spare.unwrap_or_default();
+                dst.clear();
+                dst.extend_from_slice(&rs.cache[pos].1);
+                dst
+            }
+            None => self.decode_anchor(start, &mut rs.scratch, spare)?,
         };
-        let mut scratch = std::mem::take(&mut rs.scratch);
         for (k, &rec) in replay.iter().enumerate() {
+            if is_stale() {
+                rs.spare_frame = Some(buf);
+                return Ok(None);
+            }
             if rec.flags & FLAG_DUP != 0 {
                 continue;
             }
             if rec.flags & FLAG_DELTA == 0 {
-                buf = self.decode_anchor(&mut rs.file, start + 1 + k)?;
+                buf = self.decode_anchor(start + 1 + k, &mut rs.scratch, Some(buf))?;
                 continue;
             }
             if buf.len() != rec.w as usize * rec.h as usize * 4 {
-                rs.scratch = scratch;
+                rs.spare_frame = Some(buf);
                 return Err("frame delta dimension mismatch".into());
             }
-            read_payload(&mut rs.file, &rec, &mut scratch)?;
-            decode_frame(&scratch, rec.w, rec.h, &mut buf, true)?;
+            read_payload_at(&self.file, &rec, &mut rs.scratch)?;
+            decode_frame_with_scratches(
+                &rs.scratch,
+                rec.w,
+                rec.h,
+                &mut buf,
+                true,
+                &mut rs.decode_scratches,
+            )?;
         }
-        rs.scratch = scratch;
         let frame = self.stored(i, Arc::new(buf));
         rs.insert(self.index[i].offset, Arc::clone(&frame.bgra));
-        Ok(frame)
+        Ok(Some(frame))
     }
 
     /// The index of the nearest anchor (keyframe) at or before `i`, without decoding pixels.
@@ -1136,48 +1295,95 @@ impl FrameStore {
     }
 
     /// The nearest frame at or before `i` that decodes on its own: as good as frame `i` for
-    /// a thumbnail, and a fraction of the work. Leaves the cache alone.
+    /// a thumbnail, and a fraction of the work. Completely lock-free (uses positional file
+    /// reads and leaves the LRU cache untouched) so background thumbnails never contend with
+    /// foreground scrubbing.
     pub fn keyframe_near(&self, i: usize) -> Result<StoredFrame, String> {
         let k = self
             .anchor_index_near(i)
             .ok_or("frame store has no keyframe")?;
-        let mut rs = self.read.lock().unwrap_or_else(|e| e.into_inner());
-        let bgra = self.decode_anchor(&mut rs.file, k)?;
+        let mut payload = Vec::new();
+        let bgra = self.decode_anchor(k, &mut payload, None)?;
         Ok(self.stored(k, Arc::new(bgra)))
     }
 
-    /// Decode an anchor record (raw or compressed keyframe) to BGRA.
-    fn decode_anchor(&self, file: &mut File, k: usize) -> Result<Vec<u8>, String> {
+    /// Decode an anchor record (raw or compressed keyframe) to BGRA using lock-free
+    /// positional I/O, optionally reusing `spare` to avoid a multi-MB allocation.
+    fn decode_anchor(
+        &self,
+        k: usize,
+        payload: &mut Vec<u8>,
+        spare: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, String> {
         let rec = self.index[k];
         let expected = (rec.w as usize)
             .checked_mul(rec.h as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| "frame dimensions overflow".to_string())?;
-        let mut payload = Vec::new();
-        read_payload(file, &rec, &mut payload)?;
         if rec.flags & FLAG_COMPRESSED == 0 {
-            if payload.len() != expected {
+            let mut out = spare.unwrap_or_default();
+            read_payload_at(&self.file, &rec, &mut out)?;
+            if out.len() != expected {
                 return Err(format!(
                     "raw frame length {} does not match {}x{}x4",
-                    payload.len(),
+                    out.len(),
                     rec.w,
                     rec.h
                 ));
             }
-            return Ok(payload);
+            return Ok(out);
         }
-        let mut out = vec![0u8; expected];
-        decode_frame(&payload, rec.w, rec.h, &mut out, false)?;
+        read_payload_at(&self.file, &rec, payload)?;
+        let mut out = spare.unwrap_or_default();
+        out.resize(expected, 0);
+        decode_frame(payload, rec.w, rec.h, &mut out, false)?;
         Ok(out)
     }
 }
 
-/// Read one record's payload bytes into `buf` (resized to fit).
-fn read_payload(file: &mut File, rec: &FrameRec, buf: &mut Vec<u8>) -> Result<(), String> {
+/// Positional exact read that never mutates a shared file cursor (lock-free across threads).
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Positional exact read via `pread` on Unix/macOS (lock-free across threads).
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+/// Fallback positional read for targets without `FileExt`.
+#[cfg(not(any(windows, unix)))]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = file.try_clone()?;
+    f.seek(SeekFrom::Start(offset))?;
+    f.read_exact(buf)
+}
+
+/// Read one record's payload bytes into `buf` (resized to fit) via positional I/O.
+fn read_payload_at(file: &File, rec: &FrameRec, buf: &mut Vec<u8>) -> Result<(), String> {
     buf.resize(rec.len as usize, 0);
-    file.seek(SeekFrom::Start(rec.offset))
-        .map_err(|e| format!("frame seek: {e}"))?;
-    file.read_exact(buf).map_err(|e| format!("frame read: {e}"))
+    read_exact_at(file, buf, rec.offset).map_err(|e| format!("frame read: {e}"))
 }
 
 /// Copy the store in `src` into `dst` (which is created), rewriting every timestamp through
@@ -1802,5 +2008,45 @@ mod tests {
             (d.qpc, d.w, d.h, d.offset, d.len, d.flags),
             (r.qpc, r.w, r.h, r.offset, r.len, r.flags)
         );
+    }
+
+    #[test]
+    fn frame_cancellable_aborts_when_stale_and_recycles_buffer() {
+        let dir = tmp_dir("cancellable");
+        let mut w = FrameWriter::create(dir.clone()).unwrap();
+        for i in 0..12 {
+            w.push(screen(128, 128, i, i64::from(i))).unwrap();
+        }
+        let store = w.finish().unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let cancelled = store
+            .frame_cancellable(10, &|| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                // Cancel midway through delta replay (after pre-lock + cache checks + a few deltas).
+                n >= 5
+            })
+            .unwrap();
+        assert!(cancelled.is_none());
+        // The store's cache and recycled spare buffer remain healthy for subsequent reads.
+        let got = store.frame_cancellable(10, &|| false).unwrap().unwrap();
+        assert!(*got.bgra == screen(128, 128, 10, 10).bgra);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyframe_near_is_lock_free_while_read_mutex_is_held() {
+        let dir = tmp_dir("lockfree-kf");
+        let mut w = FrameWriter::create(dir.clone()).unwrap();
+        for i in 0..8 {
+            w.push(screen(128, 128, i, i64::from(i))).unwrap();
+        }
+        let store = w.finish().unwrap();
+        let _held = store.read.lock().unwrap();
+        let key = store.keyframe_near(5).unwrap();
+        assert_eq!(key.qpc, 0);
+        assert!(*key.bgra == screen(128, 128, 0, 0).bgra);
+        drop(_held);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

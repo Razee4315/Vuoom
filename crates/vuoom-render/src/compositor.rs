@@ -427,7 +427,7 @@ const MAX_TAPS_BLURRED: f64 = 2.0;
 /// Lanczos-2's negative sharpening lobe instead of collapsing into a 2×2 box filter.
 fn area_taps(crop: f64, src: u32, dst: f64, max: f64) -> f32 {
     let footprint = crop * f64::from(src) / dst.max(1e-6);
-    let raw = if footprint <= 1.03 {
+    let raw: f64 = if footprint <= 1.03 {
         1.0
     } else if footprint <= 1.15 {
         2.0

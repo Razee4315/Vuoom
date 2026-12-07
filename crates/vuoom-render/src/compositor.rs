@@ -2804,19 +2804,19 @@ impl<'a> ExportStream<'a> {
 
     /// Drain any in-flight GPU frame and expose its mapped staging rows directly to `emit`
     /// (`(rgba_rows, padded_bpr, width, height)`), avoiding an intermediate RGBA `Vec<u8>` copy.
-    pub fn finish_mapped<E>(
-        mut self,
-        emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
-    ) -> Result<(), E> {
+    pub fn finish_mapped<E, F>(mut self, emit: &mut F) -> Result<(), E>
+    where
+        F: FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+    {
         self.flush_mapped(emit)
     }
 
     /// Wait for the currently in-flight GPU frame (if any) and pass its mapped staging rows
     /// `(rgba_rows, padded_bpr, width, height)` directly to `emit` without copying.
-    pub fn flush_mapped<E>(
-        &mut self,
-        emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
-    ) -> Result<(), E> {
+    pub fn flush_mapped<E, F>(&mut self, emit: &mut F) -> Result<(), E>
+    where
+        F: FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+    {
         if let Some(p) = self.pending.take() {
             consume_pending_mapped(self.compositor, p, emit)?;
         }
@@ -2885,7 +2885,7 @@ impl<'a> ExportStream<'a> {
     /// `(rgba_rows, padded_bpr, width, height)` without copying 33 MB into an intermediate
     /// RGBA `Vec<u8>`.
     #[allow(clippy::too_many_arguments)]
-    pub fn push_mapped<E>(
+    pub fn push_mapped<E, F>(
         &mut self,
         source_bgra: &[u8],
         source_id: Option<u64>,
@@ -2896,8 +2896,11 @@ impl<'a> ExportStream<'a> {
         scene: &Scene,
         bg: BgFill,
         camera: Option<CameraImage<'_>>,
-        emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
-    ) -> Result<(), E> {
+        emit: &mut F,
+    ) -> Result<(), E>
+    where
+        F: FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+    {
         if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
             self.flush_mapped(emit)?;
             let rgba = self.compositor.fast_plain_bgra_to_rgba_with_cursor(
@@ -2998,11 +3001,14 @@ fn consume_pending<E>(
     emit(rgba)
 }
 
-fn consume_pending_mapped<E>(
+fn consume_pending_mapped<E, F>(
     compositor: &Compositor,
     p: PendingReadback,
-    emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
-) -> Result<(), E> {
+    emit: &mut F,
+) -> Result<(), E>
+where
+    F: FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+{
     let ok = wait_for_pending(compositor, &p);
     let res = if ok {
         let slice = p.buf.slice(..);

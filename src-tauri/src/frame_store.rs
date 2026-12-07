@@ -939,7 +939,10 @@ impl FrameWriter {
                 None
             };
             let dims = (f.width, f.height);
-            let out_buf = self.packed_spare.take().or_else(|| self.disk.take_buf());
+            let out_buf = self
+                .packed_spare
+                .take()
+                .unwrap_or_else(|| self.disk.take_buf());
             let (mut packed, all_unchanged) =
                 encode_frame(&f.bgra, prev_px, dims, band, &mut self.strips, out_buf);
             if all_unchanged {

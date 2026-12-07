@@ -28,14 +28,79 @@ const IDLE_FADE_IN: f64 = 0.2;
 /// A logged pointer position: (time, position).
 type Sample = (f64, DVec2);
 
-/// The nearest positioned event at or before index `i` (walking back) and at or after it.
-fn neighbors(events: &[InputEvent], i: usize) -> (Option<Sample>, Option<Sample>) {
+/// The nearest positioned event strictly before index `i` (walking back) and at or after
+/// it, bounding the forward scan by `max_gap` so typing bursts (`KeyType` events with no
+/// position) do not linearly scan the rest of the recording when the pointer is resting.
+fn neighbors_bounded(
+    events: &[InputEvent],
+    i: usize,
+    t: f64,
+    max_gap: f64,
+) -> (Option<Sample>, Option<Sample>) {
+    // Fast exact-timestamp check: if a positioned event sits right at `t`, `t >= tb` wins.
+    for e in &events[i..] {
+        if e.t() > t {
+            break;
+        }
+        if let Some(p) = e.pos() {
+            return (None, Some((e.t(), p)));
+        }
+    }
     let before = events[..i]
         .iter()
         .rev()
         .find_map(|e| e.pos().map(|p| (e.t(), p)));
-    let after = events[i..].iter().find_map(|e| e.pos().map(|p| (e.t(), p)));
+    let after = match before {
+        Some((ta, _)) => {
+            // When `t - ta > max_gap`, any `tb > t` guarantees `tb - ta > max_gap`, so the
+            // pointer is holding at `before` and scanning forward is unnecessary.
+            if t - ta > max_gap {
+                None
+            } else {
+                let limit = ta + max_gap;
+                let mut found = None;
+                for e in &events[i..] {
+                    if e.t() > limit {
+                        break;
+                    }
+                    if let Some(p) = e.pos() {
+                        found = Some((e.t(), p));
+                        break;
+                    }
+                }
+                found
+            }
+        }
+        // No positioned event before `i`: find the first positioned event in the recording.
+        None => events[i..].iter().find_map(|e| e.pos().map(|p| (e.t(), p))),
+    };
     (before, after)
+}
+
+/// Evaluate raw interpolated/held position at `t` from a compact sorted slice of positioned
+/// samples (no `KeyType` events).
+fn sample_positioned(samples: &[Sample], t: f64, max_gap: f64) -> Option<DVec2> {
+    if samples.is_empty() {
+        return None;
+    }
+    let i = samples.partition_point(|&(st, _)| st < t);
+    let before = i.checked_sub(1).map(|j| samples[j]);
+    let after = samples.get(i).copied();
+    match (before, after) {
+        (Some((ta, a)), Some((tb, b))) => {
+            let span = tb - ta;
+            if span <= 1e-9 || t >= tb {
+                Some(b)
+            } else if span > max_gap {
+                Some(a)
+            } else {
+                Some(a.lerp(b, (t - ta) / span))
+            }
+        }
+        (Some((_, a)), None) => Some(a),
+        (None, Some((_, b))) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn is_anchor(e: &InputEvent) -> bool {
@@ -105,7 +170,7 @@ fn surrounding_anchors(
 
 fn raw_pos_with_gap(events: &[InputEvent], t: f64, max_gap: f64) -> Option<DVec2> {
     let i = events.partition_point(|e| e.t() < t);
-    match neighbors(events, i) {
+    match neighbors_bounded(events, i, t, max_gap) {
         (Some((ta, a)), Some((tb, b))) => {
             let span = tb - ta;
             if span <= 1e-9 || t >= tb {
@@ -163,6 +228,49 @@ pub fn smooth_pos(events: &[InputEvent], t: f64, sigma: f64) -> Option<DVec2> {
     }
     let lo_t = prev_anchor.unwrap_or(f64::NEG_INFINITY);
     let hi_t = next_anchor.unwrap_or(f64::INFINITY);
+    // Collect positioned events across the ±2σ smoothing window once so typing bursts
+    // (`KeyType` events with no position) are never scanned 9× per frame.
+    let win_lo = (t - 2.0 * sigma_eff).max(lo_t);
+    let win_hi = (t + 2.0 * sigma_eff).min(hi_t);
+    let i_lo = events.partition_point(|e| e.t() < win_lo);
+    let i_hi = events.partition_point(|e| e.t() <= win_hi);
+    let mut local: Vec<Sample> = Vec::with_capacity(16);
+    if let Some(before) = events[..i_lo]
+        .iter()
+        .rev()
+        .find_map(|e| e.pos().map(|p| (e.t(), p)))
+    {
+        local.push(before);
+    }
+    for e in &events[i_lo..i_hi] {
+        if let Some(p) = e.pos() {
+            local.push((e.t(), p));
+        }
+    }
+    if let Some(&(last_t, last_pos)) = local.last() {
+        // Resting pointer with no positioned events inside `[win_lo, win_hi]` and outside
+        // `MOTION_GAP`: every Gaussian tap returns the held position immediately.
+        if local.len() == 1 && win_lo - last_t > MOTION_GAP {
+            return Some(last_pos);
+        }
+        let limit = last_t + MOTION_GAP;
+        for e in &events[i_hi..] {
+            if e.t() > limit {
+                break;
+            }
+            if let Some(p) = e.pos() {
+                local.push((e.t(), p));
+                break;
+            }
+        }
+    } else {
+        // Before the first positioned event in the log.
+        return events[i_hi..].iter().find_map(|e| e.pos());
+    }
+    if local.len() == 1 {
+        return Some(local[0].1);
+    }
+
     let mut acc = DVec2::ZERO;
     let mut total = 0.0;
     // Nine taps half a sigma apart cover ±2 sigma without crossing any click/drag boundary.
@@ -170,7 +278,7 @@ pub fn smooth_pos(events: &[InputEvent], t: f64, sigma: f64) -> Option<DVec2> {
         let dt = f64::from(k) * sigma_eff * 0.5;
         let sample_t = (t + dt).clamp(lo_t, hi_t);
         let w = (-(dt * dt) / (2.0 * sigma_eff * sigma_eff)).exp();
-        if let Some(p) = raw_pos_with_gap(events, sample_t, MOTION_GAP) {
+        if let Some(p) = sample_positioned(&local, sample_t, MOTION_GAP) {
             acc += p * w;
             total += w;
         }
@@ -211,15 +319,27 @@ fn smoothstep(x: f64) -> f64 {
 #[must_use]
 pub fn idle_opacity(events: &[InputEvent], t: f64) -> f64 {
     let i = events.partition_point(|e| e.t() <= t);
-    let last = events[..i]
-        .iter()
-        .rev()
-        .find(|e| e.pos().is_some())
-        .map_or(0.0, InputEvent::t);
-    let next = events[i..]
-        .iter()
-        .find(|e| e.pos().is_some())
-        .map(InputEvent::t);
+    let rest_window = IDLE_AFTER + IDLE_FADE_OUT;
+    let mut last = 0.0;
+    for e in events[..i].iter().rev() {
+        if t - e.t() > rest_window {
+            break;
+        }
+        if e.pos().is_some() {
+            last = e.t();
+            break;
+        }
+    }
+    let mut next = None;
+    for e in &events[i..] {
+        if e.t() - t > IDLE_FADE_IN {
+            break;
+        }
+        if e.pos().is_some() {
+            next = Some(e.t());
+            break;
+        }
+    }
     let resting = 1.0 - smoothstep((t - last - IDLE_AFTER) / IDLE_FADE_OUT);
     let arriving = next.map_or(0.0, |n| 1.0 - smoothstep((n - t) / IDLE_FADE_IN));
     resting.max(arriving)
@@ -404,6 +524,17 @@ mod tests {
         ];
         assert!((raw_pos(&ev, 0.015).unwrap().x - 0.45).abs() < 1e-9);
         assert!(raw_pos(&[E::KeyType { t: 0.0 }], 0.0).is_none());
+
+        // A long typing burst between two moves stays locked to the resting pointer cleanly.
+        let mut burst = vec![mv(0.0, 0.25, 0.75)];
+        for k in 1..2000 {
+            burst.push(E::KeyType {
+                t: f64::from(k) * 0.01,
+            });
+        }
+        burst.push(mv(25.0, 0.8, 0.2));
+        let p = smooth_pos(&burst, 10.0, 0.04).unwrap();
+        assert!((p.x - 0.25).abs() < 1e-9 && (p.y - 0.75).abs() < 1e-9);
     }
 
     #[test]

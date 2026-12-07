@@ -1,7 +1,8 @@
 // A textured rect over the frame, faded as one: the user's pointer picture (with an
-// optional soft shadow cast from its own shape), or the pointer layer (the drawn pointer
-// rendered opaque into its own texture, so a see-through pointer never shows its outline
-// through its body). Texture colors are premultiplied, and so is the output.
+// optional soft 9-tap Vogel-disk Gaussian shadow cast from its own silhouette), or the
+// bounded 256x256 local pointer layer (vector cursors rendered opaque into a tight local
+// target so multi-part and see-through pointers never show overlap blotches or outline
+// bleed). Texture colors are premultiplied, and so is the output.
 
 struct Sprite {
     out_size: vec2<f32>,     // output pixels
@@ -25,7 +26,7 @@ struct VsOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vid: u32) -> VsOut {
-    // The rect, grown to hold the shadow, as two triangles.
+    // The rect, grown to hold the 9-tap Vogel-disk shadow, as two triangles.
     let grow = vec2<f32>(u.shadow_blur * 2.0);
     let lo = u.rect_min + min(u.shadow_shift, vec2<f32>(0.0)) - grow;
     let hi = u.rect_min + u.rect_size + max(u.shadow_shift, vec2<f32>(0.0)) + grow;
@@ -57,18 +58,28 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let uv = (in.px - u.rect_min) / size;
     let c = texel(uv);
 
-    // The shadow: the picture's coverage, shifted and blurred over five taps.
-    // Skipped completely when shadow_alpha == 0 (e.g. full-screen pointer-layer fade),
-    // saving 5 texture fetches per pixel across the entire frame.
+    // 9-tap Vogel-disk Gaussian shadow (center + 8 golden-angle spiral taps, weights sum = 1).
+    // Skipped completely when shadow_alpha == 0 (single-part cursors with built-in SDF shadow).
     var shade = 0.0;
     if u.shadow_alpha > 0.001 {
         let s_uv = (in.px - u.shadow_shift - u.rect_min) / size;
-        let b = u.shadow_blur / size;
-        let cover = texel(s_uv).a * 0.4
-            + texel(s_uv + vec2<f32>(b.x, b.y)).a * 0.15
-            + texel(s_uv + vec2<f32>(-b.x, b.y)).a * 0.15
-            + texel(s_uv + vec2<f32>(b.x, -b.y)).a * 0.15
-            + texel(s_uv + vec2<f32>(-b.x, -b.y)).a * 0.15;
+        let b = (u.shadow_blur * 1.45) / size;
+        var taps = array<vec3<f32>, 9>(
+            vec3<f32>(0.000000, 0.000000, 0.232123),
+            vec3<f32>(-0.260699, 0.238822, 0.185354),
+            vec3<f32>(0.043713, -0.498086, 0.148008),
+            vec3<f32>(0.372591, 0.485979, 0.118187),
+            vec3<f32>(-0.696298, -0.123165, 0.094374),
+            vec3<f32>(0.667047, -0.424321, 0.075359),
+            vec3<f32>(-0.224824, 0.836334, 0.060176),
+            vec3<f32>(-0.431139, -0.830132, 0.048051),
+            vec3<f32>(0.939321, 0.343039, 0.038370),
+        );
+        var cover = 0.0;
+        for (var i = 0; i < 9; i = i + 1) {
+            let tap = taps[i];
+            cover = cover + texel(s_uv + tap.xy * b).a * tap.z;
+        }
         shade = u.shadow_alpha * cover;
     }
 

@@ -5,7 +5,7 @@
 
 use crate::config::ZoomConfig;
 use crate::event::InputEvent;
-use crate::keyframe::{ZoomKeyframe, ZoomMode};
+use crate::keyframe::{ZoomKeyframe, ZoomMode, ZoomStyle};
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::LN_2;
@@ -40,6 +40,10 @@ pub fn spring_update(x: &mut f64, v: &mut f64, goal: f64, hl: f64, dt: f64) {
     let eydt = (-y * dt).exp();
     *x = eydt * (j0 + j1 * dt) + goal;
     *v = eydt * (*v - j1 * y * dt);
+    if (*x - goal).abs() < 1e-6 && v.abs() < 1e-5 {
+        *x = goal;
+        *v = 0.0;
+    }
 }
 
 fn spring_vec(x: &mut DVec2, v: &mut DVec2, goal: DVec2, hl: f64, dt: f64) {
@@ -146,7 +150,7 @@ impl CameraFilter {
             dt,
         );
 
-        let (target_zoom, focus, active) = match target {
+        let (target_zoom, focus, use_dead_zone) = match target {
             CameraTarget::Idle => (1.0, DVec2::splat(0.5), false),
             CameraTarget::Auto {
                 amount,
@@ -156,12 +160,13 @@ impl CameraFilter {
                 snap_to_edges(self.smoothed, edge_snap_ratio),
                 true,
             ),
-            CameraTarget::Manual { amount, focus } => (amount.max(1.0), focus, true),
+            CameraTarget::Manual { amount, focus } => (amount.max(1.0), focus, false),
         };
 
         // Circular soft-leash dead-zone: eliminates stop-start ratcheting while still
-        // filtering micro-jitter inside `cfg.dead_zone`, and re-centers cleanly when idle.
-        if !active || cfg.dead_zone <= 0.0 {
+        // filtering cursor micro-jitter in Auto mode. Bypassed when Idle (re-center) or
+        // Manual (so user-chosen coordinates land exactly).
+        if !use_dead_zone || cfg.dead_zone <= 0.0 {
             self.pan_target = focus;
         } else {
             let d = focus - self.pan_target;
@@ -173,7 +178,8 @@ impl CameraFilter {
 
         // Perceptual log-zoom spring: zoom-out a touch faster than zoom-in.
         let target_log = target_zoom.ln();
-        let zoom_hl = if target_log < self.log_zoom {
+        let zooming_out = target_log < self.log_zoom;
+        let zoom_hl = if zooming_out {
             cfg.hl_zoom * 0.85
         } else {
             cfg.hl_zoom
@@ -187,16 +193,19 @@ impl CameraFilter {
         );
         let zoom = self.log_zoom.exp().max(1.0);
 
-        // Clamp pan_target inside legal viewport bounds so the pan spring never winds up
-        // velocity pushing into an unreachable edge ("sticky wall").
-        let legal_goal = clamp_camera(self.pan_target, target_zoom.max(zoom));
-        spring_vec(
-            &mut self.center,
-            &mut self.center_v,
-            legal_goal,
-            cfg.hl_pan,
-            dt,
-        );
+        // Harmonize pan and zoom coupling:
+        // - Clamp `legal_goal` to the current `zoom` so zooming into a screen corner glides
+        //   inside the opening viewport instead of slamming into the clamp rail and shedding
+        //   velocity every frame.
+        // - During zoom-out, keep pan half-life at least as responsive as `zoom_hl` so
+        //   re-centering never gets overtaken by the shrinking viewport clamp.
+        let legal_goal = clamp_camera(self.pan_target, zoom);
+        let pan_hl = if zooming_out {
+            cfg.hl_pan.min(zoom_hl)
+        } else {
+            cfg.hl_pan
+        };
+        spring_vec(&mut self.center, &mut self.center_v, legal_goal, pan_hl, dt);
 
         // Clamp camera center and shed outward velocity whenever an edge stops motion.
         let half = 0.5 / zoom;
@@ -303,7 +312,22 @@ pub fn simulate(
     let first_cursor = samples.first().map_or(DVec2::splat(0.5), |s| s.1);
     let mut cam = CameraFilter::new(first_cursor);
 
+    // Advancing O(F + K) keyframe cursor (zero allocation when already sorted by start).
+    let sorted_kfs: Vec<ZoomKeyframe>;
+    let kfs: &[ZoomKeyframe] = if keyframes.windows(2).all(|w| w[0].start <= w[1].start) {
+        keyframes
+    } else {
+        sorted_kfs = {
+            let mut v = keyframes.to_vec();
+            v.sort_by(|a, b| a.start.total_cmp(&b.start));
+            v
+        };
+        &sorted_kfs
+    };
+
     let mut si = 0;
+    let mut ki = 0;
+    let mut active_style = ZoomStyle::Smooth;
     let mut frames = Vec::with_capacity(frame_count);
     for i in 0..frame_count {
         let t = i as f64 * dt;
@@ -330,11 +354,15 @@ pub fn simulate(
             (None, None) => DVec2::splat(0.5),
         };
 
-        // Resolve this frame's target from the active keyframe, then run the shared step.
-        // A per-zoom style scales the spring half-lives for the span that zoom drives;
-        // idle frames (between zooms) keep the base config so zoom-out feel is uniform.
-        let (target, hl_mul) = match keyframes.iter().find(|k| k.contains(t)) {
+        // Advance past finished keyframes in O(F + K) total time. Carry the exiting
+        // keyframe's `ZoomStyle` through zoom-out so Snappy/Slow segments release with
+        // the same feel they entered with.
+        while ki < kfs.len() && kfs[ki].end <= t {
+            ki += 1;
+        }
+        let (target, hl_mul) = match kfs.get(ki).filter(|k| k.contains(t)) {
             Some(k) => {
+                active_style = k.style;
                 let target = match k.mode {
                     ZoomMode::Auto => CameraTarget::Auto {
                         amount: k.amount,
@@ -347,7 +375,7 @@ pub fn simulate(
                 };
                 (target, k.style.half_life_mul())
             }
-            None => (CameraTarget::Idle, 1.0),
+            None => (CameraTarget::Idle, active_style.half_life_mul()),
         };
         // Scale the zoom & pan half-lives for this segment's feel. `Smooth` yields a
         // multiplier of exactly 1.0, so `* 1.0` leaves the values (and output) unchanged.
@@ -437,5 +465,66 @@ mod tests {
             .frames()
             .iter()
             .all(|f| f.zoom.is_finite() && f.center.x.is_finite() && f.center.y.is_finite()));
+    }
+
+    #[test]
+    fn manual_target_bypasses_dead_zone_and_lands_exactly() {
+        let cfg = ZoomConfig {
+            dead_zone: 0.15,
+            ..ZoomConfig::default()
+        };
+        // Focus is inside `dead_zone` from center (0.5, 0.5): Manual must still move to it.
+        let focus = DVec2::new(0.56, 0.54);
+        let kf = ZoomKeyframe {
+            start: 0.0,
+            end: 6.0,
+            amount: 2.0,
+            mode: ZoomMode::Manual { pos: focus },
+            edge_snap_ratio: 0.0,
+            style: ZoomStyle::Snappy,
+        };
+        let track = simulate(&[], &[kf], 6.0, 60.0, &cfg);
+        let settled = track.at(5.5);
+        assert!(
+            (settled.center.x - focus.x).abs() < 1e-5 && (settled.center.y - focus.y).abs() < 1e-5,
+            "manual focus drifted: {:?} vs {:?}",
+            settled.center,
+            focus
+        );
+    }
+
+    #[test]
+    fn spring_snaps_exactly_and_zoom_out_carries_exiting_style() {
+        let (mut x, mut v) = (0.0, 0.0);
+        for _ in 0..600 {
+            spring_update(&mut x, &mut v, 1.0, 0.15, 1.0 / 60.0);
+        }
+        assert_eq!(x, 1.0);
+        assert_eq!(v, 0.0);
+
+        let cfg = ZoomConfig::default();
+        let seg = |style| ZoomKeyframe {
+            start: 0.0,
+            end: 3.0,
+            amount: 2.0,
+            mode: ZoomMode::Manual {
+                pos: DVec2::splat(0.5),
+            },
+            edge_snap_ratio: 0.0,
+            style,
+        };
+        // 0.35s after keyframe end: Snappy releases faster than Smooth, which releases faster than Slow.
+        let out_zoom = |style| simulate(&[], &[seg(style)], 6.0, 60.0, &cfg).at(3.35).zoom;
+        let snappy = out_zoom(ZoomStyle::Snappy);
+        let smooth = out_zoom(ZoomStyle::Smooth);
+        let slow = out_zoom(ZoomStyle::Slow);
+        assert!(
+            snappy < smooth,
+            "snappy zoom-out {snappy} should settle faster than smooth {smooth}"
+        );
+        assert!(
+            smooth < slow,
+            "smooth zoom-out {smooth} should settle faster than slow {slow}"
+        );
     }
 }

@@ -23,13 +23,15 @@ pub enum ZoomMode {
 /// serde default and older bundles (which lack the field) load unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ZoomStyle {
-    /// Default cinematic glide, no change to the configured half-lives.
-    #[default]
-    Smooth,
     /// Faster settle, shorter half-lives, a punchier zoom.
     Snappy,
     /// Gentler, more cinematic, longer half-lives, a slower drift.
     Slow,
+    /// Default cinematic glide, no change to the configured half-lives.
+    /// Declared last so `#[serde(other)]` falls back gracefully on unknown future style names.
+    #[default]
+    #[serde(other)]
+    Smooth,
 }
 
 impl ZoomStyle {

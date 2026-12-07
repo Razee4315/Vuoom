@@ -98,30 +98,137 @@ pub fn fit(w: u32, h: u32) -> (u32, u32) {
     (MAX_WIDTH, ((th as u32) & !1).max(2))
 }
 
-/// Area-average a BGRA image of `w`×`h` down to `tw`×`th`.
-#[must_use]
-pub fn downscale(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+/// Reusable intermediate buffers for [`downscale_into`], eliminating per-frame heap
+/// allocations on the capture thread.
+#[derive(Default)]
+pub(crate) struct DownscaleScratch {
+    x_spans: Vec<(usize, usize, f32, f32, f32)>,
+    horiz: Vec<[f32; 4]>,
+    row_acc: Vec<[f32; 4]>,
+}
+
+/// Separable fractional area-filter downscale of a BGRA image from `w`×`h` to `tw`×`th`,
+/// writing tightly packed BGRA bytes into `out` while reusing `scratch`.
+pub(crate) fn downscale_into(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+    scratch: &mut DownscaleScratch,
+    out: &mut Vec<u8>,
+) {
     let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
-    let mut out = Vec::with_capacity(tw * th * 4);
-    for ty in 0..th {
-        let y0 = ty * h / th;
-        let y1 = ((ty + 1) * h / th).max(y0 + 1);
-        for tx in 0..tw {
-            let x0 = tx * w / tw;
-            let x1 = ((tx + 1) * w / tw).max(x0 + 1);
-            let mut acc = [0u32; 4];
-            for y in y0..y1 {
-                let row = &src[(y * w + x0) * 4..(y * w + x1) * 4];
-                for px in row.as_chunks::<4>().0 {
-                    for (a, v) in acc.iter_mut().zip(px) {
-                        *a += u32::from(*v);
-                    }
+    out.clear();
+    if w == 0 || h == 0 || tw == 0 || th == 0 || src.len() < w * h * 4 {
+        return;
+    }
+    if w == tw && h == th {
+        out.extend_from_slice(&src[..w * h * 4]);
+        return;
+    }
+
+    // Pass 1: horizontal fractional box-area filter (`w × h` u8 BGRA -> `tw × h` f32 BGRA).
+    let scale_x = w as f32 / tw as f32;
+    let wf = w as f32;
+    scratch.x_spans.clear();
+    scratch.x_spans.reserve(tw);
+    for tx in 0..tw {
+        let fx0 = (tx as f32 * scale_x).min(wf);
+        let fx1 = ((tx + 1) as f32 * scale_x).min(wf);
+        let ix0 = (fx0.floor() as usize).min(w - 1);
+        let ix1 = ((fx1.ceil() as usize).max(ix0 + 1)).min(w);
+        let first_w = ((ix0 + 1) as f32).min(fx1) - (ix0 as f32).max(fx0);
+        let last_w = if ix1 > ix0 + 1 {
+            ((ix1 as f32).min(fx1) - ((ix1 - 1) as f32).max(fx0)).max(0.0)
+        } else {
+            0.0
+        };
+        let inv_span = 1.0 / (fx1 - fx0).max(1e-6);
+        scratch.x_spans.push((ix0, ix1, first_w, last_w, inv_span));
+    }
+
+    scratch.horiz.clear();
+    scratch.horiz.reserve(tw * h);
+    for y in 0..h {
+        let row_base = y * w * 4;
+        for &(ix0, ix1, first_w, last_w, inv_span) in &scratch.x_spans {
+            let p0 = row_base + ix0 * 4;
+            let mut acc = [
+                f32::from(src[p0]) * first_w,
+                f32::from(src[p0 + 1]) * first_w,
+                f32::from(src[p0 + 2]) * first_w,
+                f32::from(src[p0 + 3]) * first_w,
+            ];
+            if ix1 > ix0 + 1 {
+                for x in (ix0 + 1)..(ix1 - 1) {
+                    let p = row_base + x * 4;
+                    acc[0] += f32::from(src[p]);
+                    acc[1] += f32::from(src[p + 1]);
+                    acc[2] += f32::from(src[p + 2]);
+                    acc[3] += f32::from(src[p + 3]);
+                }
+                if last_w > 0.0 {
+                    let pl = row_base + (ix1 - 1) * 4;
+                    acc[0] += f32::from(src[pl]) * last_w;
+                    acc[1] += f32::from(src[pl + 1]) * last_w;
+                    acc[2] += f32::from(src[pl + 2]) * last_w;
+                    acc[3] += f32::from(src[pl + 3]) * last_w;
                 }
             }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            out.extend(acc.map(|a| ((a + n / 2) / n) as u8));
+            scratch.horiz.push([
+                acc[0] * inv_span,
+                acc[1] * inv_span,
+                acc[2] * inv_span,
+                acc[3] * inv_span,
+            ]);
         }
     }
+
+    // Pass 2: vertical fractional box-area filter (`tw × h` f32 BGRA -> `tw × th` u8 BGRA).
+    let scale_y = h as f32 / th as f32;
+    let hf = h as f32;
+    out.reserve(tw * th * 4);
+    scratch.row_acc.resize(tw, [0.0; 4]);
+    for ty in 0..th {
+        let fy0 = (ty as f32 * scale_y).min(hf);
+        let fy1 = ((ty + 1) as f32 * scale_y).min(hf);
+        let iy0 = (fy0.floor() as usize).min(h - 1);
+        let iy1 = ((fy1.ceil() as usize).max(iy0 + 1)).min(h);
+        let inv_span = 1.0 / (fy1 - fy0).max(1e-6);
+
+        scratch.row_acc.fill([0.0; 4]);
+        for y in iy0..iy1 {
+            let wy = ((y + 1) as f32).min(fy1) - (y as f32).max(fy0);
+            if wy <= 0.0 {
+                continue;
+            }
+            let hrow = &scratch.horiz[y * tw..(y + 1) * tw];
+            for (dst, src_px) in scratch.row_acc.iter_mut().zip(hrow) {
+                dst[0] += src_px[0] * wy;
+                dst[1] += src_px[1] * wy;
+                dst[2] += src_px[2] * wy;
+                dst[3] += src_px[3] * wy;
+            }
+        }
+        for acc in &scratch.row_acc {
+            out.extend_from_slice(&[
+                (acc[0] * inv_span + 0.5).clamp(0.0, 255.0) as u8,
+                (acc[1] * inv_span + 0.5).clamp(0.0, 255.0) as u8,
+                (acc[2] * inv_span + 0.5).clamp(0.0, 255.0) as u8,
+                (acc[3] * inv_span + 0.5).clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+}
+
+/// Area-average a BGRA image of `w`×`h` down to `tw`×`th` using separable fractional area
+/// filtering (eliminates integer-stepped stair-stepping on non-integer ratios like 1280→960).
+#[must_use]
+pub fn downscale(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    let mut scratch = DownscaleScratch::default();
+    let mut out = Vec::with_capacity(tw as usize * th as usize * 4);
+    downscale_into(src, w, h, tw, th, &mut scratch, &mut out);
     out
 }
 
@@ -312,7 +419,7 @@ pub fn list_cameras() -> Result<Vec<Camera>, String> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{choose_format, downscale, fit, Camera, Format, Shared};
+    use super::{choose_format, downscale_into, fit, Camera, DownscaleScratch, Format, Shared};
     use crate::jpeg;
     use std::ptr::addr_of_mut;
     use std::sync::atomic::Ordering;
@@ -500,26 +607,31 @@ mod imp {
         }
     }
 
-    /// Copy `h` rows of `w` BGRX pixels, `pitch` bytes apart (negative: bottom-up), as
-    /// top-down BGRA with opaque alpha.
+    /// Copy `h` rows of `w` BGRX pixels, `pitch` bytes apart (negative: bottom-up), into
+    /// `out` as top-down BGRA with opaque alpha (reusing `out`'s allocation).
     ///
     /// # Safety
     /// Every row `row0 + y * pitch` for `y < h` must be readable for `w * 4` bytes.
-    unsafe fn copy_rows(row0: *const u8, pitch: isize, w: usize, h: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(w * h * 4);
+    unsafe fn copy_rows_into(row0: *const u8, pitch: isize, w: usize, h: usize, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(w * h * 4);
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
             let row = unsafe { std::slice::from_raw_parts(row0.offset(pitch * y as isize), w * 4) };
             let (pixels, _) = row.as_chunks::<4>();
             out.extend(pixels.iter().flat_map(|p| [p[0], p[1], p[2], 255]));
         }
-        out
     }
 
-    /// A sample's pixels as tightly packed top-down BGRA.
-    fn pixels(sample: &IMFSample, cam: &Opened) -> windows::core::Result<Vec<u8>> {
+    /// Copy a sample's pixels into `out` as tightly packed top-down BGRA.
+    fn pixels_into(
+        sample: &IMFSample,
+        cam: &Opened,
+        out: &mut Vec<u8>,
+    ) -> windows::core::Result<()> {
         let (w, h) = (cam.width as usize, cam.height as usize);
         let row = w * 4;
+        out.clear();
         // SAFETY: each buffer stays locked while its rows are copied, and the copies stay
         // within the locked scanlines (2D) or the reported buffer length.
         unsafe {
@@ -533,33 +645,31 @@ mod imp {
                 let valid = !row0.is_null()
                     && abs_pitch >= row
                     && (contig == 0 || contig >= row.saturating_mul(h));
-                let px = if valid {
-                    copy_rows(row0, pitch as isize, w, h)
-                } else {
-                    Vec::new()
-                };
+                if valid {
+                    copy_rows_into(row0, pitch as isize, w, h, out);
+                }
                 let _ = flat.Unlock2D();
-                if px.is_empty() {
+                if out.is_empty() {
                     return Err(Error::from(E_FAIL));
                 }
-                return Ok(px);
+                return Ok(());
             }
             let mut data: *mut u8 = std::ptr::null_mut();
             let mut len = 0u32;
             buffer.Lock(&mut data, None, Some(addr_of_mut!(len)))?;
             let pitch = (cam.stride.unsigned_abs() as usize).max(row);
-            let px = if (len as usize) < pitch * (h - 1) + row {
-                Vec::new()
-            } else if cam.stride < 0 {
-                copy_rows(data.add(pitch * (h - 1)), -(pitch as isize), w, h)
-            } else {
-                copy_rows(data, pitch as isize, w, h)
-            };
+            if (len as usize) >= pitch * (h - 1) + row {
+                if cam.stride < 0 {
+                    copy_rows_into(data.add(pitch * (h - 1)), -(pitch as isize), w, h, out);
+                } else {
+                    copy_rows_into(data, pitch as isize, w, h, out);
+                }
+            }
             let _ = buffer.Unlock();
-            if px.is_empty() {
+            if out.is_empty() {
                 return Err(Error::from(E_FAIL));
             }
-            Ok(px)
+            Ok(())
         }
     }
 
@@ -568,6 +678,9 @@ mod imp {
         let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
         let ended = (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32;
         let changed = MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32;
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut scaled_buf: Vec<u8> = Vec::new();
+        let mut scratch = DownscaleScratch::default();
         while !shared.stop.load(Ordering::Relaxed) {
             let mut flags = 0u32;
             let mut stamp = 0i64;
@@ -611,15 +724,24 @@ mod imp {
                 continue;
             };
             let arrived = qpc_now();
-            let Ok(px) = pixels(&sample, cam) else {
+            if pixels_into(&sample, cam, &mut raw_buf).is_err() {
                 continue;
-            };
-            let px = if size == (cam.width, cam.height) {
-                px
+            }
+            let bgra: &[u8] = if size == (cam.width, cam.height) {
+                &raw_buf
             } else {
-                downscale(&px, cam.width, cam.height, size.0, size.1)
+                downscale_into(
+                    &raw_buf,
+                    cam.width,
+                    cam.height,
+                    size.0,
+                    size.1,
+                    &mut scratch,
+                    &mut scaled_buf,
+                );
+                &scaled_buf
             };
-            let encoded = match jpeg::encode_bgra(&px, size.0, size.1) {
+            let encoded = match jpeg::encode_bgra(bgra, size.0, size.1) {
                 Ok(j) => j,
                 Err(e) => {
                     tracing::warn!("camera frame skipped: {e}");
@@ -730,6 +852,15 @@ mod tests {
         assert_eq!(
             downscale(&row, 4, 1, 2, 1),
             vec![20, 20, 20, 255, 150, 0, 0, 255]
+        );
+        // Fractional 4×1 -> 3×1 (mirrors 1280→960 4:3 ratio): exact area-weighted means
+        // [0.75*0 + 0.25*100 = 25, 0.5*100 + 0.5*200 = 150, 0.25*200 + 0.75*240 = 230].
+        let frac = [
+            0, 0, 0, 255, 100, 100, 100, 255, 200, 200, 200, 255, 240, 240, 240, 255,
+        ];
+        assert_eq!(
+            downscale(&frac, 4, 1, 3, 1),
+            vec![25, 25, 25, 255, 150, 150, 150, 255, 230, 230, 230, 255]
         );
     }
 

@@ -7,11 +7,13 @@
 //! GPU), so tests skip gracefully rather than fail.
 
 use crate::cursor::{offset_polygon, pointer_parts, ARROW};
+use crate::layout::NormRect;
 use crate::scene::{ResolvedCaption, ResolvedCursor, ResolvedHighlight, Scene, MAX_MOSAICS};
 use crate::shapes::{
-    cursor_scale, fill_pointer_vertices, fill_shape_vertices, ShapeVertex, CURSOR_BODY,
-    CURSOR_HALO, CURSOR_HALO_RADIUS, CURSOR_LIGHT_OUTLINE, CURSOR_OUTLINE, CURSOR_OUTLINE_GROW,
-    CURSOR_SHADOW, CURSOR_SHADOW_GROW, CURSOR_SHADOW_SHIFT, DOT_RADIUS,
+    cursor_scale, fill_pointer_vertices, fill_pointer_vertices_ex, fill_shape_vertices,
+    ShapeVertex, CURSOR_BODY, CURSOR_HALO, CURSOR_HALO_RADIUS, CURSOR_LIGHT_OUTLINE,
+    CURSOR_OUTLINE, CURSOR_OUTLINE_GROW, CURSOR_SHADOW, CURSOR_SHADOW_GROW, CURSOR_SHADOW_SHIFT,
+    DOT_RADIUS,
 };
 use glyphon::{
     fontdb, Attrs, Buffer as TextBuffer, Cache as GlyphCache, Color as GlyphColor, Family,
@@ -96,6 +98,26 @@ impl CaptionKey {
 }
 
 const MAX_LABEL_CACHE: usize = 64;
+/// Throttle `glyphon::TextAtlas::trim()` to every 60 text frames (always invalidating
+/// `last_text_key` when trimmed so active glyphs are re-marked on the next prepare).
+const ATLAS_TRIM_INTERVAL: u32 = 60;
+
+#[derive(Clone, PartialEq, Eq)]
+struct TextAreaSig {
+    label_idx: usize,
+    left_bits: u32,
+    top_bits: u32,
+    rgba: [u8; 4],
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreparedTextKey {
+    out_w: u32,
+    out_h: u32,
+    label_cache_gen: u64,
+    areas: Vec<TextAreaSig>,
+    caption_gen: Option<u64>,
+}
 
 struct TextState {
     font_system: FontSystem,
@@ -104,7 +126,11 @@ struct TextState {
     viewport: Viewport,
     renderer: TextRenderer,
     label_cache: Vec<(LabelKey, TextBuffer)>,
+    label_cache_gen: u64,
     caption_cache: Option<(CaptionKey, CaptionText)>,
+    caption_gen: u64,
+    last_text_key: Option<PreparedTextKey>,
+    frames_since_trim: u32,
 }
 
 /// Rendering quality preset: interactive [`RenderQuality::Preview`] skips expensive motion
@@ -114,40 +140,49 @@ struct TextState {
 pub enum RenderQuality {
     /// Low-latency interactive preview (no motion blur, 4-tap area filter + mipmaps).
     Preview,
-    /// Full cinematic export quality (default): 12-tap motion blur, Catmull-Rom upscale,
-    /// linear-light Lanczos-2 + mipmaps.
+    /// Full cinematic export quality (default): IGN-jittered adaptive motion blur,
+    /// anti-ringed Catmull-Rom upscale, precomputed linear-light Lanczos-2 + mipmaps.
     #[default]
     Export,
 }
 
-/// The backdrop fill for the area behind/around the framed recording: a linear 2-stop
-/// gradient. A solid fill is the degenerate case (`color2 == color`).
+/// The backdrop fill for the area behind/around the framed recording.
 ///
-/// `dir` is the gradient axis as a unit vector in output UV space (0..1, y down); the
-/// compositor projects each pixel onto it and normalizes across the frame, so the two stops
-/// land on opposite corners for a diagonal `dir`. Colors are straight RGBA, interpolated in
-/// the same (non-linearized) space the target texture is written in, matching the existing
-/// solid-fill and source `mix` handling.
+/// Colors are straight sRGB RGBA; the compositor converts stops to linear light before
+/// interpolating gradients and blending shadows/rounded corners.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BgFill {
-    pub color: [f32; 4],
-    pub color2: [f32; 4],
-    pub dir: [f32; 2],
-    /// Draw the backdrop picture (see [`Compositor::set_backdrop_image`]) instead of the
-    /// color stops.
-    pub image: bool,
+pub enum BgFill {
+    /// Flat solid color (straight sRGB RGBA).
+    Solid([f32; 4]),
+    /// Linear 2-stop gradient along unit vector `dir` in output UV space (0..1, y down).
+    Gradient {
+        color: [f32; 4],
+        color2: [f32; 4],
+        dir: [f32; 2],
+    },
+    /// Backdrop picture uploaded via [`Compositor::set_backdrop_image`].
+    Image,
+    /// Blurred copy of the recording itself sampled from high mip levels of `src_tex`.
+    Blur { radius: f32 },
 }
 
 impl BgFill {
-    /// A flat solid fill (both stops equal, direction irrelevant).
+    /// A flat solid fill.
     #[must_use]
     pub fn solid(color: [f32; 4]) -> Self {
-        Self {
-            color,
-            color2: color,
-            dir: [0.0, 1.0],
-            image: false,
-        }
+        Self::Solid(color)
+    }
+
+    /// A linear 2-stop gradient along unit vector `dir`.
+    #[must_use]
+    pub fn gradient(color: [f32; 4], color2: [f32; 4], dir: [f32; 2]) -> Self {
+        Self::Gradient { color, color2, dir }
+    }
+
+    /// A blurred copy of the recording itself as its backdrop.
+    #[must_use]
+    pub fn blur(radius: f32) -> Self {
+        Self::Blur { radius }
     }
 }
 
@@ -162,34 +197,45 @@ struct Uniforms {
     corner_px: f32,
     /// 0.0 = Export (full), 1.0 = Preview (fast), 2.0 = Software (single-tap).
     quality: f32,
+    /// Backdrop stop 0 (linear RGB, straight A).
     bg: [f32; 4],
+    /// Backdrop stop 1 (linear RGB, straight A); == `bg` for a solid fill.
     bg2: [f32; 4],
     bg_dir: [f32; 2],
-    /// 1.0 when `src_tex` mip levels are generated and valid for this frame.
+    /// Highest valid mip index in `src_tex` (0.0 = only mip 0 valid).
     use_mips: f32,
     /// 1.0 when `bg_tex` has a valid mipmap chain.
     bg_use_mips: f32,
-    /// Motion blur: the source crop one exposure ago (equal to `src_*` when still).
+    /// Motion blur shutter-open crop (`t - dt/2`; equal to `src_*` when still).
     prev_min: [f32; 2],
     prev_size: [f32; 2],
     /// 1.0 = smear from `prev_*` to `src_*`; 0.0 = one sample.
     blur: f32,
-    /// 1.0 = the backdrop is the picture; 0.0 = the color stops.
-    bg_image: f32,
+    /// 0.0 = Solid/Gradient, 1.0 = Image (`bg_tex`), 2.0 = Blur (`src_tex` mips).
+    bg_mode: f32,
     /// The picture's visible UV extent, so it covers the frame (centered).
     bg_scale: [f32; 2],
     /// The recording's shadow on the backdrop: offset x, y and blur (pixels), strength.
     shadow: [f32; 4],
+    /// Linear RGB shadow tint in `.xyz`; `framed` flag (1.0 when padded or rounded) in `.w`.
+    shadow_color: [f32; 4],
     /// Samples across and down per output pixel (see [`area_taps`]).
     taps: [f32; 2],
     /// Source texture dimensions (pixels).
     src_dims: [f32; 2],
+    /// CPU-precomputed normalized Lanczos-2 weights along X and Y.
+    lanczos_wx: [f32; 4],
+    lanczos_wy: [f32; 4],
     /// Rects (x, y, w, h in output pixels) where the picture shows as blocks.
     mosaic: [[f32; 4]; MAX_MOSAICS],
     mosaic_count: f32,
     mosaic_px: f32,
-    _pad4: [f32; 2],
+    /// Target mip LOD (4..5) for `BgFill::Blur`.
+    bg_blur_lod: f32,
+    _pad4: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<Uniforms>() == 352);
 
 /// Lightweight GPU linear-light mipmap downsample shader (`Bgra8UnormSrgb` -> `Bgra8UnormSrgb`).
 /// Hardware TMU decodes sRGB -> linear before bilinear 2x2 filtering and ROP encodes linear -> sRGB.
@@ -376,14 +422,94 @@ const MAX_TAPS: f64 = 4.0;
 const MAX_TAPS_BLURRED: f64 = 2.0;
 
 /// How many samples, across and down, cover the source pixels behind one output pixel when
-/// `crop` (a normalized part) of a `src`-pixel-wide axis is drawn `dst` pixels wide. One at
-/// 1:1 or magnified; more as the picture is drawn smaller, so no source pixel is skipped.
-/// Each sample is bilinear (it blends two source pixels), so `n` of them span a pixel that
-/// covers up to about `2n` of them.
+/// `crop` (a normalized part) of a `src`-pixel-wide axis is drawn `dst` pixels wide.
+/// Engages 3 taps above 1.15× so 1.25×–2.25× downscales (1440p/4K → 1080p) evaluate
+/// Lanczos-2's negative sharpening lobe instead of collapsing into a 2×2 box filter.
 fn area_taps(crop: f64, src: u32, dst: f64, max: f64) -> f32 {
     let footprint = crop * f64::from(src) / dst.max(1e-6);
-    // A hair over 1:1 (an odd pixel of rounding) is still one sample: two would only blur.
-    (footprint - 0.25).ceil().clamp(1.0, max) as f32
+    let raw = if footprint <= 1.03 {
+        1.0
+    } else if footprint <= 1.15 {
+        2.0
+    } else if footprint <= 2.5 {
+        3.0
+    } else {
+        4.0
+    };
+    raw.min(max) as f32
+}
+
+/// 1D Lanczos-2 kernel weight for normalized distance `x` in `[0, 2)`.
+fn lanczos2_cpu(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1e-4 {
+        return 1.0;
+    }
+    if ax >= 2.0 {
+        return 0.0;
+    }
+    let pix = std::f32::consts::PI * ax;
+    (pix.sin() / pix) * ((pix * 0.5).sin() / (pix * 0.5))
+}
+
+/// Precompute normalized 1D Lanczos-2 weights for `taps` (`1..=4`) once per frame on CPU,
+/// eliminating per-pixel `sin()` calls in `composite.wgsl`.
+/// Extents must match `composite.wgsl`: `1 -> 0.0`, `2 -> 1.0`, `3 -> 3.24`, `4 -> 2.9`.
+fn lanczos_weights(taps: u32) -> [f32; 4] {
+    let t = taps.clamp(1, 4) as usize;
+    if t == 1 {
+        return [1.0, 0.0, 0.0, 0.0];
+    }
+    let extent = match t {
+        2 => 1.0_f32,
+        3 => 3.24_f32,
+        _ => 2.9_f32,
+    };
+    let mut w = [0.0_f32; 4];
+    let mut sum = 0.0_f32;
+    for (i, slot) in w.iter_mut().take(t).enumerate() {
+        let u = ((i as f32 + 0.5) / t as f32 - 0.5) * extent;
+        let v = lanczos2_cpu(u);
+        *slot = v;
+        sum += v;
+    }
+    let inv = 1.0 / sum.max(1e-5);
+    for slot in w.iter_mut().take(t) {
+        *slot *= inv;
+    }
+    w
+}
+
+/// Map a `BgFill::Blur { radius }` parameter (either normalized `0..=1` or pixel radius)
+/// into the high mip level range (`4..=5.5`) of `src_tex`.
+fn blur_lod_for_radius(radius: f32) -> f32 {
+    if !radius.is_finite() || radius <= 0.0 {
+        4.5
+    } else if radius <= 1.0 {
+        4.0 + radius
+    } else {
+        radius.log2().clamp(4.0, 5.5)
+    }
+}
+
+#[inline]
+fn srgb_f32_to_linear(v: f32) -> f32 {
+    let x = v.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn srgb_rgba_to_linear(c: [f32; 4]) -> [f32; 4] {
+    [
+        srgb_f32_to_linear(c[0]),
+        srgb_f32_to_linear(c[1]),
+        srgb_f32_to_linear(c[2]),
+        c[3].clamp(0.0, 1.0),
+    ]
 }
 
 /// A webcam frame for the scene's bubble.
@@ -393,6 +519,10 @@ pub struct CameraImage<'a> {
     pub bgra: &'a [u8],
     pub width: u32,
     pub height: u32,
+    /// Optional caller-assigned frame identity (e.g. camera track index). When equal to
+    /// the previously uploaded frame of the same dimensions, GPU texture upload and mipmap
+    /// regeneration are skipped.
+    pub frame_id: Option<u64>,
 }
 
 #[repr(C)]
@@ -405,13 +535,22 @@ struct CameraUniforms {
     uv_size: [f32; 2],
     radius: f32,
     shadow: f32,
+    cam_dims: [f32; 2],
+    use_mips: f32,
+    _pad: f32,
 }
 
-/// The webcam texture and its bind group, rebuilt when the camera's frame size changes.
+const _: () = assert!(std::mem::size_of::<CameraUniforms>() == 64);
+
+/// The webcam texture, mip chain, and bind group, rebuilt when the camera's frame size changes.
 struct CameraCache {
     width: u32,
     height: u32,
     tex: wgpu::Texture,
+    mip_levels: u32,
+    mip_passes: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    frame_id: Option<u64>,
+    mips_valid: bool,
     ubuf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -438,6 +577,8 @@ struct ShapeUniforms {
     _pad: [f32; 2],
 }
 
+const _: () = assert!(std::mem::size_of::<ShapeUniforms>() == 16);
+
 /// `shaders/sprite.wgsl`'s uniforms: a textured rect faded as one, with an optional shadow.
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -451,6 +592,21 @@ struct SpriteUniforms {
     opacity: f32,
     _pad: f32,
 }
+
+const _: () = assert!(std::mem::size_of::<SpriteUniforms>() == 48);
+
+/// 9-tap Vogel-disk Gaussian shadow offsets and normalized weights (must match `sprite.wgsl`).
+const VOGEL_9: [[f32; 3]; 9] = [
+    [0.000_000, 0.000_000, 0.232_123],
+    [-0.260_699, 0.238_822, 0.185_354],
+    [0.043_713, -0.498_086, 0.148_008],
+    [0.372_591, 0.485_979, 0.118_187],
+    [-0.696_298, -0.123_165, 0.094_374],
+    [0.667_047, -0.424_321, 0.075_359],
+    [-0.224_824, 0.836_334, 0.060_176],
+    [-0.431_139, -0.830_132, 0.048_051],
+    [0.939_321, 0.343_039, 0.038_370],
+];
 
 /// The longest side the pointer picture is kept at: sharp on a zoomed-in 4K export, and
 /// mipmapped below that, since it is mostly drawn far smaller.
@@ -607,34 +763,129 @@ fn picture_uniforms(c: &ResolvedCursor, pic: (u32, u32), out: (u32, u32)) -> Spr
     }
 }
 
-/// Lazily-allocated full-screen offscreen layer for fading a see-through vector cursor as one.
+/// Bounded `256×256` local cursor render target (256 KB vs 33 MB full-4K layer — 128× less
+/// VRAM and fillrate) used for multi-part vector cursors and translucent vector cursors.
+const POINTER_LAYER_SIZE: u32 = 256;
+
+/// Compute the tight local `256×256` cursor transform and `SpriteUniforms` for rendering a
+/// vector cursor into the bounded local [`PointerLayer`].
+///
+/// When `use_sprite_shadow` is true (multi-part vector cursors), per-part shadow polygons
+/// are omitted and `sprite.wgsl` casts one unified 9-tap Vogel-disk Gaussian shadow from
+/// the composited silhouette, eliminating shadow overlap blotches.
+fn local_pointer_mapping(
+    c: ResolvedCursor,
+    out: (u32, u32),
+    use_sprite_shadow: bool,
+) -> (ResolvedCursor, SpriteUniforms) {
+    let scale = cursor_scale(&c).max(1.0);
+    let shadow_feather = (0.045 * scale).max(1.5);
+    let (min_dx, min_dy, max_dx, max_dy) = match c.look {
+        PointerLook::Dot => {
+            let shift_max = CURSOR_SHADOW_SHIFT[0]
+                .abs()
+                .max(CURSOR_SHADOW_SHIFT[1].abs());
+            let r = (DOT_RADIUS + CURSOR_SHADOW_GROW + shift_max) * scale + shadow_feather + 4.0;
+            (-r, -r, r, r)
+        }
+        PointerLook::Classic | PointerLook::Image => {
+            if pointer_parts(c.shape).is_some() {
+                let ext = 1.15 * scale + 4.0;
+                (-ext, -ext, ext, ext)
+            } else {
+                let pad = shadow_feather + 4.0;
+                (
+                    -0.25 * scale - pad,
+                    -0.25 * scale - pad,
+                    0.85 * scale + pad,
+                    1.15 * scale + pad,
+                )
+            }
+        }
+    };
+    // Snap box origin to whole output pixels so `k == 1.0` lands 1:1 on output pixel centers.
+    let box_min_x = (c.x + min_dx).floor();
+    let box_min_y = (c.y + min_dy).floor();
+    let span_x = (c.x + max_dx).ceil() - box_min_x;
+    let span_y = (c.y + max_dy).ceil() - box_min_y;
+    let max_span = span_x.max(span_y).max(1.0);
+    let layer_dim = f64::from(POINTER_LAYER_SIZE);
+    let k = (layer_dim / max_span).min(1.0);
+    let local_c = ResolvedCursor {
+        x: (c.x - box_min_x) * k,
+        y: (c.y - box_min_y) * k,
+        size: c.size * k,
+        ..c
+    };
+    let rect_side = (layer_dim / k) as f32;
+    let (shadow_shift, shadow_blur, shadow_alpha) = if use_sprite_shadow && c.shadow {
+        (
+            [
+                (CURSOR_SHADOW_SHIFT[0] * scale) as f32,
+                (CURSOR_SHADOW_SHIFT[1] * scale) as f32,
+            ],
+            shadow_feather as f32,
+            0.28_f32,
+        )
+    } else {
+        ([0.0, 0.0], 0.0, 0.0)
+    };
+    let uniforms = SpriteUniforms {
+        out_size: [out.0 as f32, out.1 as f32],
+        rect_min: [box_min_x as f32, box_min_y as f32],
+        rect_size: [rect_side, rect_side],
+        shadow_shift,
+        shadow_blur,
+        shadow_alpha,
+        opacity: c.group_opacity() as f32,
+        _pad: 0.0,
+    };
+    (local_c, uniforms)
+}
+
+/// Lazily-allocated bounded `256×256` local cursor layer for fading translucent vector
+/// cursors as one and giving multi-part cursors a clean unified shadow.
 struct PointerLayer {
     _tex: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Constant `[256.0, 256.0]` shape uniform buffer for drawing into this local layer.
+    _shape_ubuf: wgpu::Buffer,
+    shape_bind_group: wgpu::BindGroup,
     ubuf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
 
-/// Size-keyed GPU resources reused across same-dimension `composite_scene` calls. Everything
-/// here depends only on the input/output dimensions, so during an export (constant dims) it is
-/// built once and every frame streams its per-frame data in via `queue.write_*`. Recreated when
-/// the dimensions change.
-struct CompositeCache {
+/// Source-size-keyed GPU texture and linear-light mip chain, decoupled from output target
+/// dimensions so switching between scrub/HiDPI/export output widths never reallocates
+/// `src_tex`, re-uploads 33 MB, or rebuilds mipmaps.
+struct SourceCache {
     src_w: u32,
     src_h: u32,
-    out_w: u32,
-    out_h: u32,
+    generation: u64,
     src_tex: wgpu::Texture,
     src_view: wgpu::TextureView,
     src_mip_levels: u32,
     src_mip_passes: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
-    /// True once mip levels `1..src_mip_levels` match the current mip 0 frame in `src_tex`.
-    src_mips_valid: bool,
+    /// Number of mip levels currently valid for the uploaded mip 0 frame (`1..=src_mip_levels`).
+    valid_mips: u32,
+    /// The pixels now in `src_tex`, when the caller named them.
+    source_id: Option<u64>,
+}
+
+/// Output-size-keyed GPU render target, readback staging pair, and vertex buffers.
+/// Held in a 2-slot LRU array inside [`CacheState`] so preview scrub vs settled HiDPI or
+/// estimate sizes stay warm concurrently.
+struct TargetCache {
+    out_w: u32,
+    out_h: u32,
+    last_used: u64,
     ubuf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// The backdrop picture `bind_group` was made with.
+    /// Source & backdrop generations that `bind_group` was built with.
+    source_generation: u64,
     backdrop_generation: u64,
-    shape_ubuf: wgpu::Buffer,
+    /// Constant `[out_w, out_h]` shape uniforms uploaded once when this target is created.
+    _shape_ubuf: wgpu::Buffer,
     shape_bind_group: wgpu::BindGroup,
     /// Reusable CPU scratch vertex buffers to eliminate per-frame heap allocations.
     shape_verts: Vec<ShapeVertex>,
@@ -644,22 +895,22 @@ struct CompositeCache {
     layer_vbuf: Option<(wgpu::Buffer, u64)>,
     target: wgpu::Texture,
     target_view: wgpu::TextureView,
-    /// Allocated only when a see-through vector cursor (`group_opacity < 0.999`) is rendered,
-    /// saving ~33 MB VRAM at 4K on ordinary opaque-cursor frames.
-    pointer_layer: Option<PointerLayer>,
     /// Double-buffered readback staging buffers so `ExportStream` can overlap GPU render +
     /// readback of frame N+1 with CPU encode of frame N.
     readback: [Arc<wgpu::Buffer>; 2],
     /// `bytes_per_row` of `readback`, rounded up to `COPY_BYTES_PER_ROW_ALIGNMENT` (256).
     padded_bpr: u32,
-    /// The pixels now in `src_tex`, when the caller named them.
-    source_id: Option<u64>,
 }
 
-impl CompositeCache {
-    fn matches(&self, src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> bool {
-        self.src_w == src_w && self.src_h == src_h && self.out_w == out_w && self.out_h == out_h
-    }
+/// Decoupled GPU cache state: one source texture cache + a 2-slot LRU output target cache
+/// + one shared bounded `256×256` local cursor layer.
+#[derive(Default)]
+struct CacheState {
+    source: Option<SourceCache>,
+    source_gen_counter: u64,
+    targets: [Option<TargetCache>; 2],
+    lru_tick: u64,
+    pointer_layer: Option<PointerLayer>,
 }
 
 /// A headless GPU compositor.
@@ -673,18 +924,17 @@ pub struct Compositor {
     shape_bind_group_layout: wgpu::BindGroupLayout,
     camera_pipeline: wgpu::RenderPipeline,
     camera_bind_group_layout: wgpu::BindGroupLayout,
-    /// Textured rects faded as one: the pointer picture and the pointer layer.
+    /// Textured rects faded as one: the pointer picture and the bounded pointer layer.
     sprite_pipeline: wgpu::RenderPipeline,
     sprite_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    /// Trilinear, for the mipmapped source, backdrop, and pointer textures.
+    /// Trilinear, for the mipmapped source, backdrop, camera, and pointer textures.
     mip_sampler: wgpu::Sampler,
     /// The user's pointer picture, when one is set.
     pointer: Mutex<Option<PointerSprite>>,
     text: Mutex<TextState>,
-    /// Reused size-keyed resources for the hot `composite_scene` path. `None` until the first
-    /// composite; rebuilt whenever the frame dimensions change.
-    cache: Mutex<Option<CompositeCache>>,
+    /// Decoupled source + 2-slot LRU target caches for the hot `composite_scene` path.
+    cache: Mutex<CacheState>,
     /// The webcam bubble's texture, sized to the camera frames.
     camera_cache: Mutex<Option<CameraCache>>,
     /// The picture behind the framed recording, for picture backdrops.
@@ -980,7 +1230,8 @@ impl Compositor {
                 entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    // Opaque fullscreen composite: disable ROP read-modify-write blending.
+                    blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -1313,7 +1564,11 @@ impl Compositor {
             viewport,
             renderer: text_renderer,
             label_cache: Vec::new(),
+            label_cache_gen: 0,
             caption_cache: None,
+            caption_gen: 0,
+            last_text_key: None,
+            frames_since_trim: 0,
         });
 
         let backdrop = make_backdrop(
@@ -1343,7 +1598,7 @@ impl Compositor {
             mip_sampler,
             pointer: Mutex::new(None),
             text,
-            cache: Mutex::new(None),
+            cache: Mutex::new(CacheState::default()),
             spare_frames: Mutex::new(Vec::new()),
             readback_slots: ReadbackSlotPool::new(),
             camera_cache: Mutex::new(None),
@@ -1352,7 +1607,7 @@ impl Compositor {
     }
 
     /// Set the picture drawn behind the framed recording, for frames whose
-    /// [`BgFill::image`] is on: `(pixels, width, height)`, BGRA, top row first. `None` (or a
+    /// [`BgFill::Image`] is selected: `(pixels, width, height)`, BGRA, top row first. `None` (or a
     /// picture of the wrong size) drops it.
     pub fn set_backdrop_image(&self, image: Option<(&[u8], u32, u32)>) {
         let max = self.device.limits().max_texture_dimension_2d;
@@ -1668,12 +1923,41 @@ impl Compositor {
         out
     }
 
-    fn build_pointer_layer(&self, out_w: u32, out_h: u32) -> PointerLayer {
+    fn make_shape_uniforms(
+        &self,
+        label: &str,
+        out_w: u32,
+        out_h: u32,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of::<ShapeUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniforms = ShapeUniforms {
+            out_size: [out_w as f32, out_h as f32],
+            _pad: [0.0, 0.0],
+        };
+        self.queue
+            .write_buffer(&ubuf, 0, bytemuck::bytes_of(&uniforms));
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vuoom-shape-bg"),
+            layout: &self.shape_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ubuf.as_entire_binding(),
+            }],
+        });
+        (ubuf, bind_group)
+    }
+
+    fn build_pointer_layer(&self) -> PointerLayer {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("vuoom-pointer-layer"),
+            label: Some("vuoom-pointer-layer-local"),
             size: wgpu::Extent3d {
-                width: out_w,
-                height: out_h,
+                width: POINTER_LAYER_SIZE,
+                height: POINTER_LAYER_SIZE,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -1684,26 +1968,25 @@ impl Compositor {
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let (shape_ubuf, shape_bind_group) = self.make_shape_uniforms(
+            "vuoom-pointer-layer-shape-uniforms",
+            POINTER_LAYER_SIZE,
+            POINTER_LAYER_SIZE,
+        );
         let ubuf = self.sprite_uniforms("vuoom-layer-uniforms");
         let bind_group = self.bind_sprite(&ubuf, &view, &self.sampler);
         PointerLayer {
             _tex: tex,
             view,
+            _shape_ubuf: shape_ubuf,
+            shape_bind_group,
             ubuf,
             bind_group,
         }
     }
 
-    /// Build the size-keyed resources for `composite_scene` at the given dimensions. Per-frame
-    /// data (source pixels, uniforms) is streamed into these afterwards via `queue.write_*`.
-    fn build_cache(
-        &self,
-        src_w: u32,
-        src_h: u32,
-        out_w: u32,
-        out_h: u32,
-        backdrop: &Backdrop,
-    ) -> CompositeCache {
+    /// Build the source-size-keyed GPU texture and mipmap passes (decoupled from output size).
+    fn build_source_cache(&self, src_w: u32, src_h: u32, generation: u64) -> SourceCache {
         let src_mip_levels = mip_count_for(src_w, src_h, self.mip_blit.is_some());
         let mut src_usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         if src_mip_levels > 1 {
@@ -1730,29 +2013,38 @@ impl Compositor {
             }
             _ => Vec::new(),
         };
+        SourceCache {
+            src_w,
+            src_h,
+            generation,
+            src_tex,
+            src_view,
+            src_mip_levels,
+            src_mip_passes,
+            valid_mips: 1,
+            source_id: None,
+        }
+    }
 
+    /// Build an output-size-keyed render target, readback staging pair, and vertex/uniform
+    /// buffers. Constant `shape_ubuf` is uploaded once here instead of every frame.
+    fn build_target_cache(
+        &self,
+        out_w: u32,
+        out_h: u32,
+        last_used: u64,
+        source: &SourceCache,
+        backdrop: &Backdrop,
+    ) -> TargetCache {
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vuoom-uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = self.bind_composite(&ubuf, &src_view, &backdrop.view);
-
-        let shape_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vuoom-shape-uniforms"),
-            size: std::mem::size_of::<ShapeUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shape_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vuoom-shape-bg"),
-            layout: &self.shape_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: shape_ubuf.as_entire_binding(),
-            }],
-        });
+        let bind_group = self.bind_composite(&ubuf, &source.src_view, &backdrop.view);
+        let (shape_ubuf, shape_bind_group) =
+            self.make_shape_uniforms("vuoom-shape-uniforms", out_w, out_h);
 
         let target = self.offscreen(out_w, out_h);
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1771,20 +2063,15 @@ impl Compositor {
             make_readback("vuoom-readback-1"),
         ];
 
-        CompositeCache {
-            src_w,
-            src_h,
+        TargetCache {
             out_w,
             out_h,
-            src_tex,
-            src_view,
-            src_mip_levels,
-            src_mip_passes,
-            src_mips_valid: false,
+            last_used,
             ubuf,
             bind_group,
+            source_generation: source.generation,
             backdrop_generation: backdrop.generation,
-            shape_ubuf,
+            _shape_ubuf: shape_ubuf,
             shape_bind_group,
             shape_verts: Vec::new(),
             layer_verts: Vec::new(),
@@ -1792,15 +2079,19 @@ impl Compositor {
             layer_vbuf: None,
             target,
             target_view,
-            pointer_layer: None,
             readback,
             padded_bpr,
-            source_id: None,
         }
     }
 
-    /// Build the webcam bubble's texture and bind group for `width`×`height` frames.
+    /// Build the webcam bubble's linear-light mipmapped texture and bind group for
+    /// `width`×`height` frames.
     fn build_camera_cache(&self, width: u32, height: u32) -> CameraCache {
+        let mip_levels = mip_count_for(width, height, self.mip_blit.is_some());
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if mip_levels > 1 {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("vuoom-camera-frame"),
             size: wgpu::Extent3d {
@@ -1808,13 +2099,19 @@ impl Compositor {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: mip_levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage,
             view_formats: &[],
         });
+        let mip_passes = match self.mip_blit.as_ref() {
+            Some(blit) if mip_levels > 1 => {
+                build_mip_passes(&self.device, blit, &self.sampler, &tex, mip_levels)
+            }
+            _ => Vec::new(),
+        };
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vuoom-camera-uniforms"),
@@ -1844,26 +2141,30 @@ impl Compositor {
             width,
             height,
             tex,
+            mip_levels,
+            mip_passes,
+            frame_id: None,
+            mips_valid: false,
             ubuf,
             bind_group,
         }
     }
 
-    /// Upload a webcam frame and the bubble's placement. Returns whether there is a bubble
-    /// to draw (the scene has one and a frame was given).
+    /// Upload a webcam frame (skipping upload & mip regen when `frame_id` matches the cached
+    /// frame) and the bubble's placement. Returns `(draw_bubble, regen_cam_mips)`.
     fn prepare_camera(
         &self,
         guard: &mut Option<CameraCache>,
         scene: &Scene,
         image: Option<CameraImage<'_>>,
         out: (u32, u32),
-    ) -> bool {
+    ) -> (bool, bool) {
         let (Some(bubble), Some(img)) = (scene.camera, image) else {
-            return false;
+            return (false, false);
         };
         let expected = img.width as usize * img.height as usize * 4;
         if img.width == 0 || img.height == 0 || img.bgra.len() < expected {
-            return false;
+            return (false, false);
         }
         if !guard
             .as_ref()
@@ -1871,28 +2172,39 @@ impl Compositor {
         {
             *guard = Some(self.build_camera_cache(img.width, img.height));
         }
-        let Some(cache) = guard.as_ref() else {
-            return false;
+        let Some(cache) = guard.as_mut() else {
+            return (false, false);
         };
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &cache.tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &img.bgra[..expected],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(img.width * 4),
-                rows_per_image: Some(img.height),
-            },
-            wgpu::Extent3d {
-                width: img.width,
-                height: img.height,
-                depth_or_array_layers: 1,
-            },
-        );
+        let same_frame = img.frame_id.is_some() && cache.frame_id == img.frame_id;
+        cache.frame_id = img.frame_id;
+        if !same_frame {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &cache.tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &img.bgra[..expected],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(img.width * 4),
+                    rows_per_image: Some(img.height),
+                },
+                wgpu::Extent3d {
+                    width: img.width,
+                    height: img.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            cache.mips_valid = false;
+        }
+        let regen_mips = if self.mip_blit.is_some() && cache.mip_levels > 1 && !cache.mips_valid {
+            cache.mips_valid = true;
+            true
+        } else {
+            false
+        };
         let aspect = bubble.w / bubble.h.max(1e-9);
         let (uv_min, uv_size) = camera_crop(img.width, img.height, aspect, bubble.mirror);
         let uniforms = CameraUniforms {
@@ -1903,10 +2215,17 @@ impl Compositor {
             uv_size,
             radius: bubble.radius as f32,
             shadow: (bubble.h * 0.06).max(2.0) as f32,
+            cam_dims: [img.width as f32, img.height as f32],
+            use_mips: if cache.mips_valid && cache.mip_levels > 1 {
+                (cache.mip_levels - 1) as f32
+            } else {
+                0.0
+            },
+            _pad: 0.0,
         };
         self.queue
             .write_buffer(&cache.ubuf, 0, bytemuck::bytes_of(&uniforms));
-        true
+        (true, regen_mips)
     }
 
     /// Render an offscreen RGBA texture cleared to `color` and read it back (a smoke test
@@ -1969,6 +2288,7 @@ fn is_plain_1to1_base(
         && (l.dst_rect.w - f64::from(out_w)).abs() < eps
         && (l.dst_rect.h - f64::from(out_h)).abs() < eps
         && scene.blur_from.is_none()
+        && scene.blur_to.is_none()
         && (scene.camera.is_none() || camera.is_none())
         && scene.caption.is_none()
         && scene.texts.is_empty()
@@ -2403,8 +2723,8 @@ fn cpu_blend_picture_cursor(
         ]
     };
 
-    let bx = u.shadow_blur / size_x;
-    let by = u.shadow_blur / size_y;
+    let bx = (u.shadow_blur * 1.45) / size_x;
+    let by = (u.shadow_blur * 1.45) / size_y;
     let wu = out_w as usize;
     for y in y0..y1 {
         let py = y as f32 + 0.5;
@@ -2418,11 +2738,10 @@ fn cpu_blend_picture_cursor(
             let mut shade = 0.0f32;
             if u.shadow_alpha > 0.001 {
                 let suv_x = (px - u.shadow_shift[0] - u.rect_min[0]) / size_x;
-                let cover = sample(suv_x, suv_y)[3] * 0.4
-                    + sample(suv_x + bx, suv_y + by)[3] * 0.15
-                    + sample(suv_x - bx, suv_y + by)[3] * 0.15
-                    + sample(suv_x + bx, suv_y - by)[3] * 0.15
-                    + sample(suv_x - bx, suv_y - by)[3] * 0.15;
+                let mut cover = 0.0f32;
+                for &[ox, oy, w] in &VOGEL_9 {
+                    cover += sample(suv_x + ox * bx, suv_y + oy * by)[3] * w;
+                }
                 shade = u.shadow_alpha * cover;
             }
             let alpha = (col[3] + shade * (1.0 - col[3])) * u.opacity;
@@ -2483,6 +2802,27 @@ impl<'a> ExportStream<'a> {
         Ok(())
     }
 
+    /// Drain any in-flight GPU frame and expose its mapped staging rows directly to `emit`
+    /// (`(rgba_rows, padded_bpr, width, height)`), avoiding an intermediate RGBA `Vec<u8>` copy.
+    pub fn finish_mapped<E>(
+        mut self,
+        emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.flush_mapped(emit)
+    }
+
+    /// Wait for the currently in-flight GPU frame (if any) and pass its mapped staging rows
+    /// `(rgba_rows, padded_bpr, width, height)` directly to `emit` without copying.
+    pub fn flush_mapped<E>(
+        &mut self,
+        emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(p) = self.pending.take() {
+            consume_pending_mapped(self.compositor, p, emit)?;
+        }
+        Ok(())
+    }
+
     /// Push one frame through either the CPU fast path (when plain 1:1 or plain 1:1 with
     /// cursor/ripples) or double-buffered GPU compositing. Whenever a previously submitted
     /// frame finishes reading back, `emit` receives its RGBA8 bytes in strict submission order.
@@ -2539,15 +2879,104 @@ impl<'a> ExportStream<'a> {
         }
         Ok(())
     }
+
+    /// Zero-copy readback variant of [`Self::push`]: whenever a previously submitted frame
+    /// completes, `emit` reads directly from the mapped GPU staging buffer rows
+    /// `(rgba_rows, padded_bpr, width, height)` without copying 33 MB into an intermediate
+    /// RGBA `Vec<u8>`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_mapped<E>(
+        &mut self,
+        source_bgra: &[u8],
+        source_id: Option<u64>,
+        src_w: u32,
+        src_h: u32,
+        out_w: u32,
+        out_h: u32,
+        scene: &Scene,
+        bg: BgFill,
+        camera: Option<CameraImage<'_>>,
+        emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
+            self.flush_mapped(emit)?;
+            let rgba = self.compositor.fast_plain_bgra_to_rgba_with_cursor(
+                source_bgra,
+                out_w,
+                out_h,
+                scene,
+            );
+            let res = emit(&rgba, out_w * 4, out_w, out_h);
+            self.compositor.recycle(rgba);
+            return res;
+        }
+        if self
+            .last_dims
+            .is_some_and(|d| d != (src_w, src_h, out_w, out_h))
+        {
+            self.flush_mapped(emit)?;
+        }
+        self.last_dims = Some((src_w, src_h, out_w, out_h));
+
+        let prev = self.pending.take();
+        let next = self.compositor.submit_render_and_copy(
+            self.slot,
+            source_bgra,
+            source_id,
+            src_w,
+            src_h,
+            out_w,
+            out_h,
+            scene,
+            bg,
+            camera,
+            self.quality,
+        );
+        self.pending = Some(next);
+        self.slot ^= 1;
+        if let Some(prev) = prev {
+            consume_pending_mapped(self.compositor, prev, emit)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ExportStream<'_> {
     fn drop(&mut self) {
         if let Some(p) = self.pending.take() {
-            let _ = self.compositor.device.poll(wgpu::PollType::Wait);
+            let _ = wait_for_pending(self.compositor, &p);
             p.buf.unmap();
         }
     }
+}
+
+/// Wait specifically for `p.sub_idx` and drive its `map_async` callback without issuing a
+/// global `PollType::Wait` stall while frame `N + 1` is still running on the GPU.
+fn wait_for_pending(compositor: &Compositor, p: &PendingReadback) -> bool {
+    let _ = compositor
+        .device
+        .poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx.clone()));
+    if p.status.load(Ordering::Acquire) == 0 {
+        for attempt in 0..64 {
+            let _ = compositor.device.poll(wgpu::PollType::Poll);
+            if p.status.load(Ordering::Acquire) != 0 {
+                break;
+            }
+            if attempt >= 4 {
+                std::thread::yield_now();
+            }
+        }
+    }
+    if p.status.load(Ordering::Acquire) == 0 {
+        let _ = compositor
+            .device
+            .poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx.clone()));
+        let _ = compositor.device.poll(wgpu::PollType::Poll);
+    }
+    if p.status.load(Ordering::Acquire) == 0 {
+        let _ = compositor.device.poll(wgpu::PollType::Wait);
+    }
+    p.status.load(Ordering::Acquire) == 1
 }
 
 fn consume_pending<E>(
@@ -2555,21 +2984,7 @@ fn consume_pending<E>(
     p: PendingReadback,
     emit: &mut dyn FnMut(Vec<u8>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let _ = compositor
-        .device
-        .poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx));
-    // Spin briefly on non-blocking Poll before falling back to Wait so we don't stall on
-    // frame N+1 already submitted to the other staging buffer.
-    for _ in 0..8 {
-        if p.status.load(Ordering::Acquire) != 0 {
-            break;
-        }
-        let _ = compositor.device.poll(wgpu::PollType::Poll);
-    }
-    if p.status.load(Ordering::Acquire) == 0 {
-        let _ = compositor.device.poll(wgpu::PollType::Wait);
-    }
-    let ok = p.status.load(Ordering::Acquire) == 1;
+    let ok = wait_for_pending(compositor, &p);
     let rgba = if ok {
         compositor.extract_mapped_rgba(&p.buf, p.padded_bpr, p.width, p.height)
     } else {
@@ -2581,6 +2996,31 @@ fn consume_pending<E>(
     p.buf.unmap();
     drop(p._lease);
     emit(rgba)
+}
+
+fn consume_pending_mapped<E>(
+    compositor: &Compositor,
+    p: PendingReadback,
+    emit: &mut dyn FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
+) -> Result<(), E> {
+    let ok = wait_for_pending(compositor, &p);
+    let res = if ok {
+        let slice = p.buf.slice(..);
+        let data = slice.get_mapped_range();
+        let r = emit(&data, p.padded_bpr, p.width, p.height);
+        drop(data);
+        r
+    } else {
+        let len = (p.width as usize) * (p.height as usize) * 4;
+        let mut fallback = compositor.take_spare_buffer(len);
+        fallback.resize(len, 0);
+        let r = emit(&fallback, p.width * 4, p.width, p.height);
+        compositor.recycle(fallback);
+        r
+    };
+    p.buf.unmap();
+    drop(p._lease);
+    res
 }
 
 impl Compositor {
@@ -2761,13 +3201,7 @@ impl Compositor {
     }
 
     fn finish_single_readback(&self, pending: PendingReadback, out_w: u32, out_h: u32) -> Vec<u8> {
-        let _ = self
-            .device
-            .poll(wgpu::PollType::WaitForSubmissionIndex(pending.sub_idx));
-        if pending.status.load(Ordering::Acquire) == 0 {
-            let _ = self.device.poll(wgpu::PollType::Wait);
-        }
-        let ok = pending.status.load(Ordering::Acquire) == 1;
+        let ok = wait_for_pending(self, &pending);
         let out = if ok {
             self.extract_mapped_rgba(
                 &pending.buf,
@@ -2807,24 +3241,68 @@ impl Compositor {
 
         let mut cache_guard = self.cache.lock().expect("composite cache poisoned");
         let backdrop = self.backdrop.lock().expect("backdrop poisoned");
-        if !cache_guard
+        let CacheState {
+            source: source_slot,
+            source_gen_counter,
+            targets,
+            lru_tick,
+            pointer_layer,
+        } = &mut *cache_guard;
+
+        if !source_slot
             .as_ref()
-            .is_some_and(|c| c.matches(src_w, src_h, out_w, out_h))
+            .is_some_and(|s| s.src_w == src_w && s.src_h == src_h)
         {
-            *cache_guard = Some(self.build_cache(src_w, src_h, out_w, out_h, &backdrop));
+            *source_gen_counter += 1;
+            *source_slot = Some(self.build_source_cache(src_w, src_h, *source_gen_counter));
         }
-        let cache = cache_guard.as_mut().expect("cache just populated");
-        if cache.backdrop_generation != backdrop.generation {
-            cache.bind_group = self.bind_composite(&cache.ubuf, &cache.src_view, &backdrop.view);
-            cache.backdrop_generation = backdrop.generation;
+        let source = source_slot.as_mut().expect("source cache just populated");
+
+        *lru_tick += 1;
+        let tick = *lru_tick;
+        let target_idx = if targets[0]
+            .as_ref()
+            .is_some_and(|t| t.out_w == out_w && t.out_h == out_h)
+        {
+            0
+        } else if targets[1]
+            .as_ref()
+            .is_some_and(|t| t.out_w == out_w && t.out_h == out_h)
+        {
+            1
+        } else {
+            let idx = if targets[0].is_none() {
+                0
+            } else if targets[1].is_none() {
+                1
+            } else {
+                let t0 = targets[0].as_ref().map_or(0, |t| t.last_used);
+                let t1 = targets[1].as_ref().map_or(0, |t| t.last_used);
+                usize::from(t1 < t0)
+            };
+            targets[idx] = Some(self.build_target_cache(out_w, out_h, tick, source, &backdrop));
+            idx
+        };
+        let target = targets[target_idx]
+            .as_mut()
+            .expect("target cache just populated");
+        target.last_used = tick;
+
+        if target.source_generation != source.generation
+            || target.backdrop_generation != backdrop.generation
+        {
+            target.bind_group = self.bind_composite(&target.ubuf, &source.src_view, &backdrop.view);
+            target.source_generation = source.generation;
+            target.backdrop_generation = backdrop.generation;
         }
-        let uploaded = source_id.is_some() && cache.source_id == source_id;
-        cache.source_id = source_id;
+
+        let uploaded = source_id.is_some() && source.source_id == source_id;
+        source.source_id = source_id;
 
         if !uploaded {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &cache.src_tex,
+                    texture: &source.src_tex,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -2841,28 +3319,49 @@ impl Compositor {
                     depth_or_array_layers: 1,
                 },
             );
-            cache.src_mips_valid = false;
+            source.valid_mips = 1;
         }
 
         let (src, dst, shadow) = (layout.src_rect, layout.dst_rect, layout.shadow);
-        let max_span = ((src.w * f64::from(src_w)) / dst.w.max(1e-6))
-            .max((src.h * f64::from(src_h)) / dst.h.max(1e-6));
-        let generate_mips = self.mip_blit.is_some()
-            && cache.src_mip_levels > 1
-            && !cache.src_mips_valid
-            && max_span > 2.0;
-        if generate_mips {
-            cache.src_mips_valid = true;
-        }
-
-        let prev = scene.blur_from.unwrap_or(layout.src_rect);
         let is_preview = quality == RenderQuality::Preview;
-        let blur = if scene.blur_from.is_some() && !self.is_software && !is_preview {
-            1.0
+        let blur_active = scene.blur_from.is_some() && !self.is_software && !is_preview;
+        let (prev_rect, cur_rect) = if blur_active {
+            (scene.blur_from.unwrap_or(src), scene.blur_to.unwrap_or(src))
         } else {
-            0.0
+            (src, src)
         };
-        let max_taps = if blur > 0.5 || is_preview {
+
+        let span_of = |r: NormRect| -> f64 {
+            ((r.w * f64::from(src_w)) / dst.w.max(1e-6))
+                .max((r.h * f64::from(src_h)) / dst.h.max(1e-6))
+        };
+        let mut max_span = span_of(src);
+        if blur_active {
+            max_span = max_span.max(span_of(prev_rect)).max(span_of(cur_rect));
+        }
+        // Cap mip generation to the levels actually needed by `max_span` (across both
+        // current crop and motion-blur endpoints), or full mips when `BgFill::Blur` is on.
+        let needed_mips = if self.mip_blit.is_none() || source.src_mip_levels <= 1 {
+            1
+        } else if matches!(bg, BgFill::Blur { .. }) {
+            source.src_mip_levels
+        } else if max_span > 2.0 {
+            let highest = (max_span.log2().ceil() as u32).max(1);
+            (highest + 1).min(source.src_mip_levels)
+        } else {
+            1
+        };
+        let mip_pass_range = if self.mip_blit.is_some() && needed_mips > source.valid_mips {
+            let start = source.valid_mips.saturating_sub(1) as usize;
+            let end = needed_mips.saturating_sub(1) as usize;
+            source.valid_mips = needed_mips;
+            Some(start..end)
+        } else {
+            None
+        };
+
+        let blur = if blur_active { 1.0 } else { 0.0 };
+        let max_taps = if blur_active || is_preview {
             MAX_TAPS_BLURRED
         } else {
             MAX_TAPS
@@ -2875,6 +3374,8 @@ impl Compositor {
                 area_taps(src.h, src_h, dst.h, max_taps),
             ]
         };
+        let lanczos_wx = lanczos_weights(taps[0] as u32);
+        let lanczos_wy = lanczos_weights(taps[1] as u32);
         let quality_mode = if self.is_software {
             2.0
         } else if is_preview {
@@ -2882,23 +3383,50 @@ impl Compositor {
         } else {
             0.0
         };
+        let (bg_c0, bg_c1, bg_dir, bg_mode, bg_blur_lod) = match bg {
+            BgFill::Solid(c) => {
+                let lin = srgb_rgba_to_linear(c);
+                (lin, lin, [0.0, 1.0], 0.0, 4.5)
+            }
+            BgFill::Gradient { color, color2, dir } => (
+                srgb_rgba_to_linear(color),
+                srgb_rgba_to_linear(color2),
+                dir,
+                0.0,
+                4.5,
+            ),
+            BgFill::Image => ([0.0; 4], [0.0; 4], [0.0, 1.0], 1.0, 4.5),
+            BgFill::Blur { radius } => (
+                [0.0; 4],
+                [0.0; 4],
+                [0.0, 1.0],
+                2.0,
+                blur_lod_for_radius(radius),
+            ),
+        };
+        let has_pad = dst.x > 0.5
+            || dst.y > 0.5
+            || (dst.x + dst.w) < f64::from(out_w) - 0.5
+            || (dst.y + dst.h) < f64::from(out_h) - 0.5;
+        let framed = has_pad || layout.corner_radius_px > 0.0;
+
         let uniforms = Uniforms {
             out_size: [out_w as f32, out_h as f32],
-            src_min: [layout.src_rect.x as f32, layout.src_rect.y as f32],
-            src_size: [layout.src_rect.w as f32, layout.src_rect.h as f32],
-            dst_min: [layout.dst_rect.x as f32, layout.dst_rect.y as f32],
-            dst_size: [layout.dst_rect.w as f32, layout.dst_rect.h as f32],
+            src_min: [cur_rect.x as f32, cur_rect.y as f32],
+            src_size: [cur_rect.w as f32, cur_rect.h as f32],
+            dst_min: [dst.x as f32, dst.y as f32],
+            dst_size: [dst.w as f32, dst.h as f32],
             corner_px: layout.corner_radius_px as f32,
             quality: quality_mode,
-            bg: bg.color,
-            bg2: bg.color2,
-            bg_dir: bg.dir,
-            use_mips: if cache.src_mips_valid { 1.0 } else { 0.0 },
+            bg: bg_c0,
+            bg2: bg_c1,
+            bg_dir,
+            use_mips: source.valid_mips.saturating_sub(1) as f32,
             bg_use_mips: if backdrop.has_mips { 1.0 } else { 0.0 },
-            prev_min: [prev.x as f32, prev.y as f32],
-            prev_size: [prev.w as f32, prev.h as f32],
+            prev_min: [prev_rect.x as f32, prev_rect.y as f32],
+            prev_size: [prev_rect.w as f32, prev_rect.h as f32],
             blur,
-            bg_image: if bg.image { 1.0 } else { 0.0 },
+            bg_mode,
             bg_scale: cover_scale((out_w, out_h), (backdrop.width, backdrop.height)),
             shadow: [
                 shadow.dx as f32,
@@ -2906,8 +3434,16 @@ impl Compositor {
                 shadow.blur as f32,
                 shadow.strength as f32,
             ],
+            shadow_color: [
+                srgb_f32_to_linear(shadow.color[0]),
+                srgb_f32_to_linear(shadow.color[1]),
+                srgb_f32_to_linear(shadow.color[2]),
+                if framed { 1.0 } else { 0.0 },
+            ],
             taps,
             src_dims: [src_w as f32, src_h as f32],
+            lanczos_wx,
+            lanczos_wy,
             mosaic: {
                 let mut rects = [[0.0; 4]; MAX_MOSAICS];
                 for (m_slot, rect) in rects.iter_mut().zip(&scene.mosaics) {
@@ -2917,13 +3453,15 @@ impl Compositor {
             },
             mosaic_count: scene.mosaics.len().min(MAX_MOSAICS) as f32,
             mosaic_px: (out_h as f32 * MOSAIC_CELL).max(4.0),
-            _pad4: [0.0, 0.0],
+            bg_blur_lod,
+            _pad4: 0.0,
         };
         self.queue
-            .write_buffer(&cache.ubuf, 0, bytemuck::bytes_of(&uniforms));
+            .write_buffer(&target.ubuf, 0, bytemuck::bytes_of(&uniforms));
 
         let mut camera_guard = self.camera_cache.lock().expect("camera cache poisoned");
-        let bubble = self.prepare_camera(&mut camera_guard, scene, camera, (out_w, out_h));
+        let (bubble, regen_cam_mips) =
+            self.prepare_camera(&mut camera_guard, scene, camera, (out_w, out_h));
 
         let has_text =
             !scene.texts.is_empty() || !scene.key_texts.is_empty() || scene.caption.is_some();
@@ -2934,22 +3472,18 @@ impl Compositor {
         };
         let mut caption_plate = None;
         let mut label_indices: Vec<usize> = Vec::new();
+        let mut prepared_key: Option<PreparedTextKey> = None;
         if let Some(text_guard) = text_guard.as_deref_mut() {
             let TextState {
                 font_system,
-                viewport,
                 label_cache,
+                label_cache_gen,
                 caption_cache,
+                caption_gen,
                 ..
             } = text_guard;
-            viewport.update(
-                &self.queue,
-                Resolution {
-                    width: out_w,
-                    height: out_h,
-                },
-            );
             let label_count = scene.texts.len() + scene.key_texts.len();
+            let mut areas = Vec::with_capacity(label_count);
             if label_count > 0 {
                 label_indices.reserve(label_count);
                 let any_miss = scene
@@ -2959,6 +3493,7 @@ impl Compositor {
                     .any(|label| !label_cache.iter().any(|(k, _)| k.matches(label)));
                 if label_cache.len() > MAX_LABEL_CACHE && any_miss {
                     label_cache.clear();
+                    *label_cache_gen += 1;
                 }
                 for label in scene.texts.iter().chain(&scene.key_texts) {
                     let idx =
@@ -2985,9 +3520,20 @@ impl Compositor {
                             label_cache.len() - 1
                         };
                     label_indices.push(idx);
+                    areas.push(TextAreaSig {
+                        label_idx: idx,
+                        left_bits: (label.x as f32).to_bits(),
+                        top_bits: (label.y as f32).to_bits(),
+                        rgba: [
+                            (label.color.r * 255.0) as u8,
+                            (label.color.g * 255.0) as u8,
+                            (label.color.b * 255.0) as u8,
+                            (label.color.a * 255.0) as u8,
+                        ],
+                    });
                 }
             }
-            if let Some(c) = scene.caption.as_ref() {
+            let cap_gen_opt = if let Some(c) = scene.caption.as_ref() {
                 if caption_cache.as_ref().is_none_or(|(k, _)| !k.matches(c)) {
                     let cap_key = CaptionKey {
                         text: c.text.clone(),
@@ -2998,20 +3544,30 @@ impl Compositor {
                         from_top: c.from_top,
                     };
                     *caption_cache = Some((cap_key, shape_caption(font_system, c)));
+                    *caption_gen += 1;
                 }
                 caption_plate = caption_cache.as_ref().map(|(_, ct)| ct.plate);
-            }
+                Some(*caption_gen)
+            } else {
+                None
+            };
+            prepared_key = Some(PreparedTextKey {
+                out_w,
+                out_h,
+                label_cache_gen: *label_cache_gen,
+                areas,
+                caption_gen: cap_gen_opt,
+            });
         }
 
-        cache.shape_verts.clear();
-        cache.layer_verts.clear();
-        fill_shape_vertices(&mut cache.shape_verts, scene, caption_plate.as_ref());
-        let shape_uniforms = ShapeUniforms {
-            out_size: [out_w as f32, out_h as f32],
-            _pad: [0.0, 0.0],
-        };
-        self.queue
-            .write_buffer(&cache.shape_ubuf, 0, bytemuck::bytes_of(&shape_uniforms));
+        target.shape_verts.clear();
+        target.layer_verts.clear();
+        fill_shape_vertices(
+            &mut target.shape_verts,
+            scene,
+            caption_plate.as_ref(),
+            (out_w, out_h),
+        );
 
         let pointer_guard = self.pointer.lock().expect("pointer poisoned");
         let mut picture = None;
@@ -3028,116 +3584,132 @@ impl Compositor {
                     if wants_picture {
                         c.look = PointerLook::Classic;
                     }
+                    let is_multipart =
+                        c.look == PointerLook::Classic && pointer_parts(c.shape).is_some();
                     let opacity = c.group_opacity();
-                    if opacity < 0.999 {
-                        let layer = cache
-                            .pointer_layer
-                            .get_or_insert_with(|| self.build_pointer_layer(out_w, out_h));
-                        let full = [out_w as f32, out_h as f32];
-                        let uniforms = SpriteUniforms {
-                            out_size: full,
-                            rect_size: full,
-                            opacity: opacity as f32,
-                            ..SpriteUniforms::default()
-                        };
+                    if is_multipart || opacity < 0.999 {
+                        let layer = pointer_layer.get_or_insert_with(|| self.build_pointer_layer());
+                        let (local_c, uniforms) =
+                            local_pointer_mapping(c, (out_w, out_h), is_multipart);
                         self.queue
                             .write_buffer(&layer.ubuf, 0, bytemuck::bytes_of(&uniforms));
-                        fill_pointer_vertices(&mut cache.layer_verts, &c);
+                        fill_pointer_vertices_ex(&mut target.layer_verts, &local_c, !is_multipart);
                     } else {
-                        fill_pointer_vertices(&mut cache.shape_verts, &c);
+                        fill_pointer_vertices(&mut target.shape_verts, &c);
                     }
                 }
             }
         }
 
         let shape_bytes = self.upload_vertices(
-            &mut cache.shape_vbuf,
+            &mut target.shape_vbuf,
             "vuoom-shape-verts",
-            &cache.shape_verts,
+            &target.shape_verts,
         );
         let layer_bytes = self.upload_vertices(
-            &mut cache.layer_vbuf,
+            &mut target.layer_vbuf,
             "vuoom-layer-verts",
-            &cache.layer_verts,
+            &target.layer_verts,
         );
 
-        if let Some(text_guard) = text_guard.as_deref_mut() {
-            let TextState {
-                font_system,
-                swash_cache,
-                atlas,
-                viewport,
-                renderer,
-                label_cache,
-                caption_cache,
-            } = text_guard;
-            let mut text_areas: Vec<TextArea> = label_indices
-                .iter()
-                .zip(scene.texts.iter().chain(&scene.key_texts))
-                .filter_map(|(&idx, label)| {
-                    label_cache.get(idx).map(|(_, buf)| TextArea {
-                        buffer: buf,
-                        left: label.x as f32,
-                        top: label.y as f32,
-                        scale: 1.0,
-                        bounds: TextBounds {
-                            left: 0,
-                            top: 0,
-                            right: out_w as i32,
-                            bottom: out_h as i32,
-                        },
-                        default_color: GlyphColor::rgba(
-                            (label.color.r * 255.0) as u8,
-                            (label.color.g * 255.0) as u8,
-                            (label.color.b * 255.0) as u8,
-                            (label.color.a * 255.0) as u8,
-                        ),
-                        custom_glyphs: &[],
+        if let (Some(text_guard), Some(key)) = (text_guard.as_deref_mut(), prepared_key) {
+            if text_guard.last_text_key.as_ref() != Some(&key) {
+                let TextState {
+                    font_system,
+                    swash_cache,
+                    atlas,
+                    viewport,
+                    renderer,
+                    label_cache,
+                    caption_cache,
+                    last_text_key,
+                    ..
+                } = text_guard;
+                viewport.update(
+                    &self.queue,
+                    Resolution {
+                        width: out_w,
+                        height: out_h,
+                    },
+                );
+                let mut text_areas: Vec<TextArea> = label_indices
+                    .iter()
+                    .zip(scene.texts.iter().chain(&scene.key_texts))
+                    .filter_map(|(&idx, label)| {
+                        label_cache.get(idx).map(|(_, buf)| TextArea {
+                            buffer: buf,
+                            left: label.x as f32,
+                            top: label.y as f32,
+                            scale: 1.0,
+                            bounds: TextBounds {
+                                left: 0,
+                                top: 0,
+                                right: out_w as i32,
+                                bottom: out_h as i32,
+                            },
+                            default_color: GlyphColor::rgba(
+                                (label.color.r * 255.0) as u8,
+                                (label.color.g * 255.0) as u8,
+                                (label.color.b * 255.0) as u8,
+                                (label.color.a * 255.0) as u8,
+                            ),
+                            custom_glyphs: &[],
+                        })
                     })
-                })
-                .collect();
-            if scene.caption.is_some() {
-                if let Some((_, c)) = caption_cache.as_ref() {
-                    text_areas.push(TextArea {
-                        buffer: &c.buffer,
-                        left: c.left,
-                        top: c.top,
-                        scale: 1.0,
-                        bounds: TextBounds {
-                            left: 0,
-                            top: 0,
-                            right: out_w as i32,
-                            bottom: out_h as i32,
-                        },
-                        default_color: GlyphColor::rgb(255, 255, 255),
-                        custom_glyphs: &[],
-                    });
+                    .collect();
+                if scene.caption.is_some() {
+                    if let Some((_, c)) = caption_cache.as_ref() {
+                        text_areas.push(TextArea {
+                            buffer: &c.buffer,
+                            left: c.left,
+                            top: c.top,
+                            scale: 1.0,
+                            bounds: TextBounds {
+                                left: 0,
+                                top: 0,
+                                right: out_w as i32,
+                                bottom: out_h as i32,
+                            },
+                            default_color: GlyphColor::rgb(255, 255, 255),
+                            custom_glyphs: &[],
+                        });
+                    }
+                }
+                if renderer
+                    .prepare(
+                        &self.device,
+                        &self.queue,
+                        font_system,
+                        atlas,
+                        viewport,
+                        text_areas,
+                        swash_cache,
+                    )
+                    .is_ok()
+                {
+                    *last_text_key = Some(key);
                 }
             }
-            let _ = renderer.prepare(
-                &self.device,
-                &self.queue,
-                font_system,
-                atlas,
-                viewport,
-                text_areas,
-                swash_cache,
-            );
         }
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        if generate_mips {
+        if let Some(range) = mip_pass_range {
             if let Some(blit) = self.mip_blit.as_ref() {
-                encode_mip_passes(&mut encoder, blit, &cache.src_mip_passes);
+                encode_mip_passes(&mut encoder, blit, &source.src_mip_passes[range]);
+            }
+        }
+        if regen_cam_mips {
+            if let (Some(blit), Some(cam)) = (self.mip_blit.as_ref(), camera_guard.as_ref()) {
+                encode_mip_passes(&mut encoder, blit, &cam.mip_passes);
             }
         }
         if let (Some(bytes), Some((vbuf, _)), Some(layer)) =
-            (layer_bytes, &cache.layer_vbuf, &cache.pointer_layer)
+            (layer_bytes, &target.layer_vbuf, pointer_layer.as_ref())
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vuoom-pointer-layer"),
+                label: Some("vuoom-pointer-layer-local"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &layer.view,
                     resolve_target: None,
@@ -3151,15 +3723,15 @@ impl Compositor {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.shape_pipeline);
-            pass.set_bind_group(0, &cache.shape_bind_group, &[]);
+            pass.set_bind_group(0, &layer.shape_bind_group, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(0..bytes));
-            pass.draw(0..cache.layer_verts.len() as u32, 0..1);
+            pass.draw(0..target.layer_verts.len() as u32, 0..1);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vuoom-composite-scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &cache.target_view,
+                    view: &target.target_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -3171,24 +3743,22 @@ impl Compositor {
                 occlusion_query_set: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &cache.bind_group, &[]);
+            pass.set_bind_group(0, &target.bind_group, &[]);
             pass.draw(0..3, 0..1);
             if let Some(cam) = camera_guard.as_ref().filter(|_| bubble) {
                 pass.set_pipeline(&self.camera_pipeline);
                 pass.set_bind_group(0, &cam.bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
-            if let (Some(bytes), Some((vbuf, _))) = (shape_bytes, &cache.shape_vbuf) {
+            if let (Some(bytes), Some((vbuf, _))) = (shape_bytes, &target.shape_vbuf) {
                 pass.set_pipeline(&self.shape_pipeline);
-                pass.set_bind_group(0, &cache.shape_bind_group, &[]);
+                pass.set_bind_group(0, &target.shape_bind_group, &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(0..bytes));
-                pass.draw(0..cache.shape_verts.len() as u32, 0..1);
+                pass.draw(0..target.shape_verts.len() as u32, 0..1);
             }
             let sprite = match picture {
                 Some(pic) => Some(&pic.bind_group),
-                None => {
-                    layer_bytes.and_then(|_| cache.pointer_layer.as_ref().map(|l| &l.bind_group))
-                }
+                None => layer_bytes.and_then(|_| pointer_layer.as_ref().map(|l| &l.bind_group)),
             };
             if let Some(bind_group) = sprite {
                 pass.set_pipeline(&self.sprite_pipeline);
@@ -3203,10 +3773,10 @@ impl Compositor {
             }
         }
 
-        let buf = Arc::clone(&cache.readback[slot & 1]);
+        let buf = Arc::clone(&target.readback[slot & 1]);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &cache.target,
+                texture: &target.target,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -3215,7 +3785,7 @@ impl Compositor {
                 buffer: &buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(cache.padded_bpr),
+                    bytes_per_row: Some(target.padded_bpr),
                     rows_per_image: Some(out_h),
                 },
             },
@@ -3227,7 +3797,12 @@ impl Compositor {
         );
         let sub_idx = self.queue.submit(Some(encoder.finish()));
         if let Some(text_guard) = text_guard.as_deref_mut() {
-            text_guard.atlas.trim();
+            text_guard.frames_since_trim += 1;
+            if text_guard.frames_since_trim >= ATLAS_TRIM_INTERVAL {
+                text_guard.atlas.trim();
+                text_guard.frames_since_trim = 0;
+                text_guard.last_text_key = None;
+            }
         }
 
         let status = Arc::new(std::sync::atomic::AtomicU8::new(0));
@@ -3240,7 +3815,7 @@ impl Compositor {
             buf,
             sub_idx,
             status,
-            padded_bpr: cache.padded_bpr,
+            padded_bpr: target.padded_bpr,
             width: out_w,
             height: out_h,
         }
@@ -3283,14 +3858,18 @@ fn shape_caption(fs: &mut FontSystem, c: &ResolvedCaption) -> CaptionText {
         c.edge_y - pad_y - text_h
     };
     let plate_w = widest + 2.0 * pad_x;
+    let plate_h = text_h + 2.0 * pad_y;
     let plate = ResolvedHighlight {
         x: c.center_x - plate_w / 2.0,
         y: top - pad_y,
         w: plate_w,
-        h: text_h + 2.0 * pad_y,
+        h: plate_h,
         thickness_px: 0.0,
         filled: true,
         ellipse: false,
+        corner_radius_px: (c.font_px * 0.30).min(plate_h * 0.45),
+        rim: true,
+        inverted: false,
         color: Color::rgb(0.04, 0.04, 0.05).with_alpha(0.75),
     };
     CaptionText {
@@ -3311,11 +3890,24 @@ mod tests {
         assert_eq!(area_taps(1.0, 1920, 1920.0, MAX_TAPS), 1.0);
         assert_eq!(area_taps(0.5, 1920, 1920.0, MAX_TAPS), 1.0);
         assert_eq!(area_taps(1.0, 1921, 1920.0, MAX_TAPS), 1.0);
-        // Half size: two source pixels per output pixel, two samples.
-        assert_eq!(area_taps(1.0, 1920, 960.0, MAX_TAPS), 2.0);
+        // Tiny shrink (1.03x..=1.15x): gentle 2-tap area filter.
+        assert_eq!(area_taps(1.0, 1920, 1750.0, MAX_TAPS), 2.0);
+        // 1.15x..=2.5x (e.g. 1440p/4K -> 1080p): engages 3-tap Lanczos-2 sharpening.
+        assert_eq!(area_taps(1.0, 1920, 960.0, MAX_TAPS), 3.0);
+        assert_eq!(area_taps(1.0, 2560, 1920.0, MAX_TAPS), 3.0);
         // 4K down to 1000 px: capped.
         assert_eq!(area_taps(1.0, 3840, 1000.0, MAX_TAPS), 4.0);
         assert_eq!(area_taps(1.0, 3840, 1000.0, MAX_TAPS_BLURRED), 2.0);
+        // Precomputed Lanczos-2 weights normalize to 1.0 for every tap count and carry
+        // negative outer sharpening lobes for 3 and 4 taps.
+        for t in 1..=4 {
+            let w = lanczos_weights(t);
+            let sum: f32 = w.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "t={t} sum={sum}");
+            if t >= 3 {
+                assert!(w[0] < 0.0 && w[t as usize - 1] < 0.0, "t={t} w={w:?}");
+            }
+        }
     }
 
     #[test]
@@ -3348,8 +3940,7 @@ mod tests {
         assert!((size[1] - 0.75).abs() < 1e-6);
         assert!((min[1] - 0.125).abs() < 1e-6);
     }
-    use crate::layout::{CompositeLayout, NormRect, PxRect};
-    use crate::scene::Scene;
+    use crate::layout::{CompositeLayout, PxRect};
 
     #[test]
     fn clear_renders_and_reads_back() {
@@ -3402,6 +3993,7 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
         let px = compositor.composite_scene(
             &source,
@@ -3530,6 +4122,7 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
         let bg = BgFill::solid([0.0, 0.0, 0.0, 1.0]);
         let px = compositor.composite_scene(&source, None, 64, 64, 64, 64, &scene, bg, None);
@@ -3615,6 +4208,7 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
         let styled_scene = Scene {
             layout: CompositeLayout {
@@ -3680,6 +4274,65 @@ mod tests {
             })
             .unwrap();
         assert_eq!(actual, expected);
+
+        // Zero-copy mapped readback variant (`push_mapped`) produces identical tightly-packed rows.
+        let mut mapped_actual: Vec<Vec<u8>> = Vec::new();
+        let mut collect_mapped = |rows: &[u8], padded_bpr: u32, w: u32, h: u32| -> Result<(), ()> {
+            let unpadded = (w * 4) as usize;
+            let stride = padded_bpr as usize;
+            let mut tight = Vec::with_capacity(unpadded * h as usize);
+            for y in 0..h as usize {
+                let start = y * stride;
+                tight.extend_from_slice(&rows[start..start + unpadded]);
+            }
+            mapped_actual.push(tight);
+            Ok(())
+        };
+        let mut mapped_stream = compositor.begin_export_stream();
+        mapped_stream
+            .push_mapped(
+                &src_a,
+                None,
+                8,
+                8,
+                8,
+                8,
+                &plain_scene,
+                bg,
+                None,
+                &mut collect_mapped,
+            )
+            .unwrap();
+        mapped_stream
+            .push_mapped(
+                &src_a,
+                None,
+                8,
+                8,
+                8,
+                8,
+                &styled_scene,
+                bg,
+                None,
+                &mut collect_mapped,
+            )
+            .unwrap();
+        mapped_stream
+            .push_mapped(
+                &src_b,
+                None,
+                8,
+                8,
+                8,
+                8,
+                &styled_scene,
+                bg,
+                None,
+                &mut collect_mapped,
+            )
+            .unwrap();
+        mapped_stream.finish_mapped(&mut collect_mapped).unwrap();
+        assert_eq!(mapped_actual, expected);
 
         // Early drop while a GPU frame is still in flight leaves staging buffers unmapped.
         let mut aborted = compositor.begin_export_stream();
@@ -3747,6 +4400,7 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
         let bg = BgFill::solid([0.0, 0.0, 0.0, 1.0]);
         for quality in [RenderQuality::Export, RenderQuality::Preview] {
@@ -3822,11 +4476,9 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
-        let bg = BgFill {
-            image: true,
-            ..BgFill::solid([0.0, 0.0, 0.0, 1.0])
-        };
+        let bg = BgFill::Image;
         let out = compositor.composite_scene(&src, None, 4, 4, 16, 16, &scene, bg, None);
         let px = &out[(2 * 16 + 2) * 4..(2 * 16 + 2) * 4 + 4];
         assert!(
@@ -3834,6 +4486,59 @@ mod tests {
             "expected ~188 linear-light mipmapped wallpaper, got {px:?}"
         );
         compositor.set_backdrop_image(None);
+
+        // `BgFill::Blur` renders a blurred backdrop from `src_tex` mips with zero extra textures,
+        // and switching output sizes keeps `SourceCache` (generation + source_id) warm.
+        let bright = [200u8, 200, 200, 255].repeat(64 * 64);
+        let blurred_out = compositor.composite_scene(
+            &bright,
+            Some(42),
+            64,
+            64,
+            16,
+            16,
+            &scene,
+            BgFill::Blur { radius: 0.5 },
+            None,
+        );
+        let bpx = &blurred_out[(2 * 16 + 2) * 4..(2 * 16 + 2) * 4 + 4];
+        assert!(bpx[0] > 80 && bpx[3] == 255, "blur backdrop got {bpx:?}");
+        let gen_before = compositor
+            .cache
+            .lock()
+            .unwrap()
+            .source
+            .as_ref()
+            .unwrap()
+            .generation;
+        let mut larger_scene = scene.clone();
+        larger_scene.layout.dst_rect = PxRect {
+            x: 8.0,
+            y: 8.0,
+            w: 16.0,
+            h: 16.0,
+        };
+        let _ = compositor.composite_scene(
+            &bright,
+            Some(42),
+            64,
+            64,
+            32,
+            32,
+            &larger_scene,
+            BgFill::Blur { radius: 0.5 },
+            None,
+        );
+        let guard = compositor.cache.lock().unwrap();
+        assert_eq!(
+            guard.source.as_ref().unwrap().generation,
+            gen_before,
+            "switching output size must not reallocate SourceCache"
+        );
+        assert!(
+            guard.targets[0].is_some() && guard.targets[1].is_some(),
+            "2-slot TargetCache keeps both output dimensions warm"
+        );
     }
 
     #[test]
@@ -3875,6 +4580,9 @@ mod tests {
                     thickness_px: 3.0,
                     filled: false,
                     ellipse: true,
+                    corner_radius_px: 0.0,
+                    rim: false,
+                    inverted: false,
                     color: Color::rgba(1.0, 0.9, 0.2, 0.7),
                 }]
             } else {
@@ -3888,6 +4596,7 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
 
         // Helper: force the exact same scene through the GPU pipeline for pixel comparison.

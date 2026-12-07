@@ -64,6 +64,13 @@ pub struct ResolvedHighlight {
     pub filled: bool,
     /// Draw an ellipse inscribed in the rect instead of the rect itself.
     pub ellipse: bool,
+    /// Rounded-box corner radius in output pixels (0 = sharp rectangle).
+    pub corner_radius_px: f64,
+    /// Draw a subtle top-weighted translucent inner glass rim (used by pills/plates).
+    pub rim: bool,
+    /// When true, `(x, y, w, h)` is the clear rounded-box cutout of a fullscreen feathered
+    /// inverted-SDF spotlight (`thickness_px` carries the edge feather radius in pixels).
+    pub inverted: bool,
     pub color: Color,
 }
 
@@ -223,57 +230,28 @@ fn place_camera(o: CameraOverlay, dst: PxRect, oh: f64, t: f64) -> ResolvedCamer
     }
 }
 
-/// The four dark bands around a spotlight's clear rect `r` (normalized) on an `ow`×`oh`
-/// frame: above, below, left and right of it.
-fn spotlight_bands(r: Rect, ow: f64, oh: f64, color: Color) -> [ResolvedHighlight; 4] {
+/// Single seamless feathered inverted-SDF spotlight dimming everything outside `r`.
+fn spotlight_mask(r: Rect, radius: f64, ow: f64, oh: f64, color: Color) -> ResolvedHighlight {
     let x0 = r.x.clamp(0.0, 1.0) * ow;
     let y0 = r.y.clamp(0.0, 1.0) * oh;
     let x1 = (r.x + r.w).clamp(0.0, 1.0) * ow;
     let y1 = (r.y + r.h).clamp(0.0, 1.0) * oh;
-    let band = |x: f64, y: f64, w: f64, h: f64| ResolvedHighlight {
-        x,
-        y,
-        w: w.max(0.0),
-        h: h.max(0.0),
-        thickness_px: 0.0,
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    let rad = (radius * oh).clamp(0.0, (w / 2.0).min(h / 2.0));
+    ResolvedHighlight {
+        x: x0,
+        y: y0,
+        w,
+        h,
+        thickness_px: (0.003 * oh).clamp(1.5, 4.0),
         filled: true,
         ellipse: false,
+        corner_radius_px: rad,
+        rim: false,
+        inverted: true,
         color,
-    };
-    [
-        band(0.0, 0.0, ow, y0),
-        band(0.0, y1, ow, oh - y1),
-        band(0.0, y0, x0, y1 - y0),
-        band(x1, y0, ow - x1, y1 - y0),
-    ]
-}
-
-/// The four rounded corners of a spotlight's clear rect `r` (normalized) on an `ow`×`oh`
-/// frame, for a corner `radius` given as a fraction of the height. None when the radius
-/// is too small to see; never more than half the clear rect's shorter side.
-fn corners_of(r: Rect, radius: f64, ow: f64, oh: f64, color: Color) -> Vec<ResolvedCorner> {
-    let x0 = r.x.clamp(0.0, 1.0) * ow;
-    let y0 = r.y.clamp(0.0, 1.0) * oh;
-    let x1 = (r.x + r.w).clamp(0.0, 1.0) * ow;
-    let y1 = (r.y + r.h).clamp(0.0, 1.0) * oh;
-    let rad = (radius * oh).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
-    if rad < 0.5 {
-        return Vec::new();
     }
-    let corner = |x: f64, y: f64, dx: f64, dy: f64| ResolvedCorner {
-        x,
-        y,
-        dx,
-        dy,
-        r: rad,
-        color,
-    };
-    vec![
-        corner(x0, y0, 1.0, 1.0),
-        corner(x1, y0, -1.0, 1.0),
-        corner(x0, y1, 1.0, -1.0),
-        corner(x1, y1, -1.0, -1.0),
-    ]
 }
 
 /// Height of a size-1.0 pointer as a fraction of the recorded screen's height (about a
@@ -307,6 +285,9 @@ fn circle(c: [f64; 2], r: f64, thickness: Option<f64>, color: Color) -> Resolved
         thickness_px: thickness.unwrap_or(0.0),
         filled: thickness.is_none(),
         ellipse: true,
+        corner_radius_px: 0.0,
+        rim: false,
+        inverted: false,
         color,
     }
 }
@@ -314,9 +295,20 @@ fn circle(c: [f64; 2], r: f64, thickness: Option<f64>, color: Color) -> Resolved
 /// Dots in a click's burst.
 const BURST_DOTS: u32 = 8;
 
-/// What one click shows `p` of the way (0 to 1) through its animation, centered on `c`
+/// Attack ramp duration (seconds) for the default click ripple so it blooms cleanly on impact.
+const RIPPLE_ATTACK_SECS: f64 = 0.020;
+
+/// What one click shows at `age` seconds into a `duration`-second animation, centered on `c`
 /// (output pixels) in a frame `oh` pixels tall.
-fn click_marks(out: &mut Vec<ResolvedHighlight>, style: ClickStyle, c: [f64; 2], p: f64, oh: f64) {
+fn click_marks(
+    out: &mut Vec<ResolvedHighlight>,
+    style: ClickStyle,
+    c: [f64; 2],
+    age: f64,
+    duration: f64,
+    oh: f64,
+) {
+    let p = (age / duration.max(1e-6)).clamp(0.0, 1.0);
     let [r, g, b] = style.color.unwrap_or([1.0, 1.0, 1.0]);
     let base = Color::rgb(r, g, b);
     let opacity = f64::from(style.opacity);
@@ -325,10 +317,17 @@ fn click_marks(out: &mut Vec<ResolvedHighlight>, style: ClickStyle, c: [f64; 2],
     let k = f64::from(style.size) * oh;
     let ring_w = (0.0035 * k).max(1.5);
     match style.effect {
-        // The classic: one ring growing steadily as it fades.
+        // Eased expansion with a 20 ms attack ramp, tapering ring width, and a subtle dark
+        // contrast underlay so white ripples stay legible over bright/white UIs.
         ClickEffect::Ripple => {
-            let radius = (0.008 + 0.030 * p) * k;
-            out.push(circle(c, radius, Some(ring_w), color(1.0 - p)));
+            let attack = (age / RIPPLE_ATTACK_SECS).clamp(0.0, 1.0);
+            let fade = attack * (1.0 - p);
+            let radius = (0.008 + 0.032 * ease_out(p)) * k;
+            let main_w = (ring_w * (1.0 - 0.55 * p)).max(1.1);
+            let pad = (0.0012 * k).max(1.0);
+            let underlay = Color::rgb(0.03, 0.03, 0.04).with_alpha((fade * opacity * 0.38) as f32);
+            out.push(circle(c, radius + pad, Some(main_w + 2.0 * pad), underlay));
+            out.push(circle(c, radius, Some(main_w), color(fade)));
         }
         // A second ring follows the first, a third of the way behind.
         ClickEffect::Rings => {
@@ -432,9 +431,12 @@ pub struct Scene {
     /// The caption on screen, if any. Kept apart from `texts`, which the live preview
     /// clears (the editor overlay draws those).
     pub caption: Option<ResolvedCaption>,
-    /// Motion blur: the source crop one exposure ago, while the camera is moving visibly.
-    /// The compositor smears the picture from there to `layout.src_rect`.
+    /// Motion blur: the source crop at centered shutter open (`t - dt/2`), while the camera
+    /// is moving visibly. The compositor smears from `blur_from` to `blur_to` (or `src_rect`).
     pub blur_from: Option<NormRect>,
+    /// Motion blur: the source crop at centered shutter close (`t + dt/2`), paired with
+    /// [`Self::blur_from`] so blurred video aligns optically with crisp cursor/ripples/audio.
+    pub blur_to: Option<NormRect>,
 }
 
 impl Scene {
@@ -470,6 +472,7 @@ impl Scene {
             && self.cursor == other.cursor
             && self.caption == other.caption
             && self.blur_from == other.blur_from
+            && self.blur_to == other.blur_to
     }
 }
 
@@ -525,8 +528,11 @@ fn fade(color: Color, opacity: f64) -> Color {
     color.with_alpha(color.a * opacity as f32)
 }
 
-/// Where the camera's crop was one adaptive shutter duration before `t`, if motion blur is
-/// on and the move since then shows (some corner moved at least [`BLUR_MIN_PX`] in the output).
+/// Centered 180° shutter motion-blur endpoints `[t - dt/2, t + dt/2]`, when motion blur is
+/// on and the camera moved at least [`BLUR_MIN_PX`] across the shutter interval.
+///
+/// Centering the exposure on `t` aligns the smeared picture optically with crisp overlays
+/// (cursor, click ripples, audio) instead of trailing half a shutter behind.
 fn blur_origin(
     project: &Project,
     camera: &CameraTrack,
@@ -535,26 +541,44 @@ fn blur_origin(
     out_h: u32,
     t: f64,
     output_fps: f64,
-) -> Option<NormRect> {
+) -> Option<(NormRect, NormRect)> {
     if !project.motion_blur {
         return None;
     }
-    let dt = shutter_dt(output_fps, speed_factor_at(project, t));
-    let cam = camera.at((t - dt).max(0.0));
+    let half_dt = shutter_dt(output_fps, speed_factor_at(project, t)) * 0.5;
+    let cam_before = camera.at((t - half_dt).max(0.0));
+    let cam_after = camera.at(t + half_dt);
     let content = project.effective_source_dims();
-    let before = compute_layout(out_w, out_h, &project.frame, &cam, project.crop, content);
-    let (prev, cur, dst) = (before.src_rect, layout.src_rect, layout.dst_rect);
+    let before = compute_layout(
+        out_w,
+        out_h,
+        &project.frame,
+        &cam_before,
+        project.crop,
+        content,
+    )
+    .src_rect;
+    let after = compute_layout(
+        out_w,
+        out_h,
+        &project.frame,
+        &cam_after,
+        project.crop,
+        content,
+    )
+    .src_rect;
+    let (cur, dst) = (layout.src_rect, layout.dst_rect);
     // Output pixels per unit of normalized source, across and down.
     let kx = dst.w / cur.w.max(1e-9);
     let ky = dst.h / cur.h.max(1e-9);
     let moved = [
-        (prev.x - cur.x) * kx,
-        (prev.y - cur.y) * ky,
-        (prev.x + prev.w - cur.x - cur.w) * kx,
-        (prev.y + prev.h - cur.y - cur.h) * ky,
+        (after.x - before.x) * kx,
+        (after.y - before.y) * ky,
+        (after.x + after.w - before.x - before.w) * kx,
+        (after.y + after.h - before.y - before.h) * ky,
     ];
     let most = moved.iter().fold(0.0f64, |m, d| m.max(d.abs()));
-    (most >= BLUR_MIN_PX).then_some(prev)
+    (most >= BLUR_MIN_PX).then_some((before, after))
 }
 
 /// Build the draw list for `project` at source time `t` (seconds), at the given output size,
@@ -589,7 +613,11 @@ pub fn build_scene_with_fps(
     let cam = camera.at(t);
     let content = project.effective_source_dims();
     let layout = compute_layout(out_w, out_h, &project.frame, &cam, project.crop, content);
-    let blur_from = blur_origin(project, camera, &layout, out_w, out_h, t, output_fps);
+    let (blur_from, blur_to) =
+        match blur_origin(project, camera, &layout, out_w, out_h, t, output_fps) {
+            Some((from, to)) => (Some(from), Some(to)),
+            None => (None, None),
+        };
     let ow = f64::from(out_w);
     let oh = f64::from(out_h);
 
@@ -613,6 +641,9 @@ pub fn build_scene_with_fps(
                 thickness_px: 0.0,
                 filled: true,
                 ellipse: true,
+                corner_radius_px: 0.0,
+                rim: false,
+                inverted: false,
                 color: fade(ta.color, o),
             });
             let light = ta.color.r * 0.3 + ta.color.g * 0.6 + ta.color.b * 0.1 > 0.6;
@@ -642,15 +673,19 @@ pub fn build_scene_with_fps(
             let tw = widest * font_px;
             let pad_x = font_px * 0.3;
             let pad_y = font_px * 0.16;
+            let plate_h = font_px * 1.25 * lines + pad_y * 2.0;
             highlights.push(ResolvedHighlight {
                 x: ta.pos.x * ow - pad_x,
                 y: ta.pos.y * oh - pad_y,
                 w: tw + pad_x * 2.0,
-                h: font_px * 1.25 * lines + pad_y * 2.0,
+                h: plate_h,
                 thickness_px: 0.0,
                 filled: true,
                 ellipse: false,
-                color: fade(Color::rgb(0.05, 0.05, 0.06).with_alpha(0.7), o),
+                corner_radius_px: (font_px * 0.25).min(plate_h * 0.45),
+                rim: true,
+                inverted: false,
+                color: fade(Color::rgb(0.05, 0.05, 0.06).with_alpha(0.75), o),
             });
         }
         texts.push(ResolvedText {
@@ -702,9 +737,10 @@ pub fn build_scene_with_fps(
         });
     }
 
-    // A spotlight's dark bands go first, so everything else stays bright over them.
+    // Spotlights go first as single seamless feathered inverted-SDF quads, so everything
+    // else stays bright over them without 4-band corner seams.
     let mut dim = Vec::new();
-    let mut spot_corners = Vec::new();
+    let spot_corners = Vec::new();
     for h in &project.highlights {
         let o = h.range.opacity_at(t);
         if o <= 0.0 {
@@ -712,22 +748,31 @@ pub fn build_scene_with_fps(
         }
         if h.shape == HighlightShape::Spotlight {
             let color = fade(h.color, o);
-            dim.extend(spotlight_bands(h.rect, ow, oh, color));
-            spot_corners.extend(corners_of(h.rect, f64::from(h.radius), ow, oh, color));
+            dim.push(spotlight_mask(h.rect, f64::from(h.radius), ow, oh, color));
             continue;
         }
         // Masks are drawn on their own below.
         if h.shape == HighlightShape::Mask {
             continue;
         }
+        let rect_w = h.rect.w * ow;
+        let rect_h = h.rect.h * oh;
+        let corner_radius_px = if h.filled && h.shape == HighlightShape::Rect && h.radius > 0.0 {
+            (f64::from(h.radius) * oh).clamp(0.0, (rect_w / 2.0).min(rect_h / 2.0))
+        } else {
+            0.0
+        };
         highlights.push(ResolvedHighlight {
             x: h.rect.x * ow,
             y: h.rect.y * oh,
-            w: h.rect.w * ow,
-            h: h.rect.h * oh,
+            w: rect_w,
+            h: rect_h,
             thickness_px: f64::from(h.thickness) * oh,
             filled: h.filled,
             ellipse: h.shape == HighlightShape::Ellipse,
+            corner_radius_px,
+            rim: false,
+            inverted: false,
             color: fade(h.color, o),
         });
     }
@@ -769,6 +814,9 @@ pub fn build_scene_with_fps(
             thickness_px: 0.0,
             filled: true,
             ellipse: false,
+            corner_radius_px: 0.0,
+            rim: false,
+            inverted: false,
             color: Color::rgb(0.04, 0.04, 0.05),
         });
     }
@@ -798,7 +846,7 @@ pub fn build_scene_with_fps(
             // drawn content rect so ripples stay glued to the content while zoomed.
             let cx = dst.x + (pos.x - src.x) / src.w.max(1e-9) * dst.w;
             let cy = dst.y + (pos.y - src.y) / src.h.max(1e-9) * dst.h;
-            click_marks(&mut ripples, style, [cx, cy], age / len, oh);
+            click_marks(&mut ripples, style, [cx, cy], age, len, oh);
         }
     }
 
@@ -875,6 +923,9 @@ pub fn build_scene_with_fps(
                 thickness_px: 0.0,
                 filled: true,
                 ellipse: false,
+                corner_radius_px: (chip_h * 0.28).min(14.0),
+                rim: true,
+                inverted: false,
                 color: fade(Color::rgb(0.04, 0.04, 0.05).with_alpha(0.82), o),
             });
             key_texts.push(ResolvedText {
@@ -912,6 +963,7 @@ pub fn build_scene_with_fps(
         camera: webcam,
         caption,
         blur_from,
+        blur_to,
     }
 }
 
@@ -1096,27 +1148,27 @@ mod tests {
         });
         let track = vuoom_zoom::simulate(&[], &[], 5.0, 60.0, &p.zoom_config);
         let scene = build_scene(&p, &track, 1000, 1000, 2.0);
-        // Four bands, then the label's plate.
-        assert_eq!(scene.highlights.len(), 5);
-        let bands = &scene.highlights[..4];
-        let area: f64 = bands.iter().map(|b| b.w * b.h).sum();
-        assert!((area - (1_000_000.0 - 400.0 * 500.0)).abs() < 1e-6);
-        assert!(bands.iter().all(|b| b.filled && b.color.a > 0.5));
-        // Square corners by default.
+        // Single seamless inverted-SDF spotlight first, then the rounded label plate.
+        assert_eq!(scene.highlights.len(), 2);
+        let spot = scene.highlights[0];
+        assert!(spot.inverted && spot.filled && spot.color.a > 0.5);
+        assert!((spot.x - 200.0).abs() < 1e-6 && (spot.y - 300.0).abs() < 1e-6);
+        assert!((spot.w - 400.0).abs() < 1e-6 && (spot.h - 500.0).abs() < 1e-6);
+        assert!(spot.corner_radius_px.abs() < 1e-6);
         assert!(scene.spot_corners.is_empty());
+        // Label plate renders as a rounded pill with subtle inner rim.
+        let plate = scene.highlights[1];
+        assert!(!plate.inverted && plate.corner_radius_px > 0.0 && plate.rim);
 
-        // Rounded: one sliver per corner, each pointing into the clear rect.
+        // Rounded spotlight carries its corner radius directly on the single inverted quad.
         p.highlights[0].radius = 0.05;
         let scene = build_scene(&p, &track, 1000, 1000, 2.0);
-        assert_eq!(scene.spot_corners.len(), 4);
-        let first = scene.spot_corners[0];
-        assert!((first.x - 200.0).abs() < 1e-6 && (first.y - 300.0).abs() < 1e-6);
-        assert!((first.r - 50.0).abs() < 1e-3);
-        assert!(first.dx > 0.0 && first.dy > 0.0);
+        assert!(scene.spot_corners.is_empty());
+        assert!((scene.highlights[0].corner_radius_px - 50.0).abs() < 1e-3);
         // Never past half the shorter side (400 px wide: at most 200).
         p.highlights[0].radius = 0.25;
         let scene = build_scene(&p, &track, 1000, 1000, 2.0);
-        assert!((scene.spot_corners[0].r - 200.0).abs() < 1e-3);
+        assert!((scene.highlights[0].corner_radius_px - 200.0).abs() < 1e-3);
     }
 
     #[test]
@@ -1242,11 +1294,16 @@ mod tests {
         let track = vuoom_zoom::simulate(&[], &[], 5.0, 60.0, &p.zoom_config);
         let marks = |p: &Project, t: f64| build_scene(p, &track, 1000, 1000, t).ripples;
 
-        // The classic ripple: one white ring, gone after its 0.45 s.
+        // The default ripple: dark contrast underlay ring + white eased main ring, gone after 0.45 s.
         let ripple = marks(&p, 1.1);
-        assert_eq!(ripple.len(), 1);
-        assert!(!ripple[0].filled);
-        assert_eq!([ripple[0].color.r, ripple[0].color.b], [1.0, 1.0]);
+        assert_eq!(ripple.len(), 2);
+        assert!(!ripple[0].filled && !ripple[1].filled);
+        assert!(ripple[0].color.r < 0.1, "dark contrast underlay goes first");
+        assert_eq!([ripple[1].color.r, ripple[1].color.b], [1.0, 1.0]);
+        assert!(ripple[0].thickness_px > ripple[1].thickness_px);
+        // 20 ms attack ramp starts soft at t = 1.005 s before reaching full strength.
+        let onset = marks(&p, 1.005);
+        assert!(onset[1].color.a < ripple[1].color.a);
         assert!(marks(&p, 0.9).is_empty());
         assert!(marks(&p, 1.5).is_empty());
 
@@ -1317,9 +1374,10 @@ mod tests {
             .find(|s| s.blur_from.is_some())
             .expect("the camera moves during the zoom");
         let from = moving.blur_from.unwrap();
+        let to = moving.blur_to.unwrap();
         assert!(
-            from.w > moving.layout.src_rect.w,
-            "zooming in: the crop was wider"
+            from.w > moving.layout.src_rect.w && to.w < moving.layout.src_rect.w,
+            "centered 180-deg shutter while zooming in: wider before, tighter after"
         );
         // Off: never.
         p.motion_blur = false;

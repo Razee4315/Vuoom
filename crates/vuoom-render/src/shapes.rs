@@ -15,15 +15,20 @@ use vuoom_project::{Color, PointerLook};
 pub struct ShapeVertex {
     pub pos: [f32; 2],
     pub color: [f32; 4],
-    /// Local pixel offset from SDF center (for ellipses/corners) or edge coverage in `[0, 1]`
-    /// in `aa[0]` (for flat/AA-skirted polygons and strokes).
+    /// Local pixel offset from SDF center (for ellipses/rounded boxes/corners) or edge
+    /// coverage in `[0, 1]` in `aa[0]` (for flat/AA-skirted polygons and strokes).
     pub aa: [f32; 2],
     /// Shape parameters:
+    /// - `[half_w, half_h, -(5.0 + feather), radius]`: inverted rounded-box SDF (spotlight).
+    /// - `[half_w, half_h, -4.0, radius]`: rounded-box SDF pill with subtle inner rim.
+    /// - `[half_w, half_h, -3.0, radius]`: rounded-box SDF without rim.
     /// - `[0, 0, -2, feather]`: flat / AA-skirted coverage mode (`aa[0]` in `[0, 1]`).
     /// - `[radius, 0, -1, 0.5]`: concave spotlight rounded corner SDF mode.
     /// - `[rx, ry, thickness_or_0, feather]`: analytic SDF ellipse / circle / ring mode.
     pub params: [f32; 4],
 }
+
+const _: () = assert!(std::mem::size_of::<ShapeVertex>() == 48);
 
 /// Flat or crisp 1px AA-skirted polygon/stroke mode.
 const PARAMS_FLAT: [f32; 4] = [0.0, 0.0, -2.0, 0.5];
@@ -113,16 +118,101 @@ fn push_ellipse_sdf(
     out.extend_from_slice(&[tl, tr, br, tl, br, bl]);
 }
 
-fn highlight(out: &mut Vec<ShapeVertex>, h: &ResolvedHighlight) {
+/// Push a single 6-vertex analytic SDF quad for a rounded box (with optional subtle inner rim).
+fn push_rounded_box_sdf(
+    out: &mut Vec<ShapeVertex>,
+    rect: [f32; 4],
+    radius: f32,
+    rim: bool,
+    color: [f32; 4],
+) {
+    let [x, y, w, h] = rect;
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let cx = x + hw;
+    let cy = y + hh;
+    let r = radius.clamp(0.0, hw.min(hh));
+    let pad = 1.5;
+    let ex = hw + pad;
+    let ey = hh + pad;
+    let mode = if rim { -4.0 } else { -3.0 };
+    let params = [hw, hh, mode, r];
+    let mk = |dx: f32, dy: f32| ShapeVertex {
+        pos: [cx + dx, cy + dy],
+        color,
+        aa: [dx, dy],
+        params,
+    };
+    let tl = mk(-ex, -ey);
+    let tr = mk(ex, -ey);
+    let br = mk(ex, ey);
+    let bl = mk(-ex, ey);
+    out.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+}
+
+/// Push a single seamless fullscreen 6-vertex inverted rounded-box SDF quad (for feathered spotlights).
+fn push_inverted_rounded_box_sdf(
+    out: &mut Vec<ShapeVertex>,
+    out_size: (u32, u32),
+    cutout: [f32; 4],
+    radius: f32,
+    feather: f32,
+    color: [f32; 4],
+) {
+    let [x, y, w, h] = cutout;
+    let ow = out_size.0 as f32;
+    let oh = out_size.1 as f32;
+    if ow <= 0.0 || oh <= 0.0 {
+        return;
+    }
+    let hw = (w * 0.5).max(0.0);
+    let hh = (h * 0.5).max(0.0);
+    let cx = x + hw;
+    let cy = y + hh;
+    let r = radius.clamp(0.0, hw.min(hh));
+    let f = feather.max(0.5);
+    let params = [hw, hh, -(5.0 + f), r];
+    let mk = |px: f32, py: f32| ShapeVertex {
+        pos: [px, py],
+        color,
+        aa: [px - cx, py - cy],
+        params,
+    };
+    let tl = mk(0.0, 0.0);
+    let tr = mk(ow, 0.0);
+    let br = mk(ow, oh);
+    let bl = mk(0.0, oh);
+    out.extend_from_slice(&[tl, tr, br, tl, br, bl]);
+}
+
+fn highlight(out: &mut Vec<ShapeVertex>, h: &ResolvedHighlight, out_size: (u32, u32)) {
     let color = col(h.color);
     let (x, y, w, hh) = (h.x as f32, h.y as f32, h.w as f32, h.h as f32);
-    let t = (h.thickness_px as f32).max(1.0);
-    if h.filled {
-        push_quad(
+    if h.inverted {
+        push_inverted_rounded_box_sdf(
             out,
-            [[x, y], [x + w, y], [x + w, y + hh], [x, y + hh]],
+            out_size,
+            [x, y, w, hh],
+            h.corner_radius_px as f32,
+            h.thickness_px as f32,
             color,
         );
+        return;
+    }
+    let t = (h.thickness_px as f32).max(1.0);
+    if h.filled {
+        if h.corner_radius_px > 0.0 || h.rim {
+            push_rounded_box_sdf(out, [x, y, w, hh], h.corner_radius_px as f32, h.rim, color);
+        } else {
+            push_quad(
+                out,
+                [[x, y], [x + w, y], [x + w, y + hh], [x, y + hh]],
+                color,
+            );
+        }
     } else {
         push_quad(out, [[x, y], [x + w, y], [x + w, y + t], [x, y + t]], color);
         push_quad(
@@ -551,6 +641,18 @@ fn cursor_halo(out: &mut Vec<ShapeVertex>, c: &ResolvedCursor) {
 
 /// Append the pointer's anti-aliased vertices into `out` (reusing the caller's allocation).
 pub fn fill_pointer_vertices(out: &mut Vec<ShapeVertex>, c: &ResolvedCursor) {
+    fill_pointer_vertices_ex(out, c, true);
+}
+
+/// Append the pointer's anti-aliased vertices into `out`, optionally omitting per-part vector
+/// shadow geometry when the compositor casts a unified 9-tap sprite shadow from the local
+/// `PointerLayer` silhouette instead (eliminating multi-part shadow overlap blotches).
+pub fn fill_pointer_vertices_ex(
+    out: &mut Vec<ShapeVertex>,
+    c: &ResolvedCursor,
+    include_shadow: bool,
+) {
+    let draw_shadow = include_shadow && c.shadow;
     let scale = cursor_scale(c);
     let body = c.color.map_or(CURSOR_BODY, |[r, g, b]| [r, g, b, 1.0]);
     let luma = 0.2126 * body[0] + 0.7152 * body[1] + 0.0722 * body[2];
@@ -575,7 +677,7 @@ pub fn fill_pointer_vertices(out: &mut Vec<ShapeVertex>, c: &ResolvedCursor) {
                 let r = ((DOT_RADIUS + grow) * scale) as f32;
                 push_ellipse_sdf(out, at, r, r, 0.0, feather, color);
             };
-            if c.shadow {
+            if draw_shadow {
                 disc(
                     out,
                     CURSOR_SHADOW_GROW,
@@ -596,7 +698,7 @@ pub fn fill_pointer_vertices(out: &mut Vec<ShapeVertex>, c: &ResolvedCursor) {
     let shadow_outset = f64::from(shadow_feather) / scale_safe;
 
     let Some(parts) = pointer_parts(c.shape) else {
-        if c.shadow {
+        if draw_shadow {
             let shadow = offset_poly_f64(&ARROW, CURSOR_SHADOW_GROW);
             fill_arrow_aa(
                 out,
@@ -639,7 +741,7 @@ pub fn fill_pointer_vertices(out: &mut Vec<ShapeVertex>, c: &ResolvedCursor) {
     // Multi-part cursors (e.g. Hand fingers + palm) abut along shared edges, so keep the
     // interior at full polygon size (`inset = 0`) and feather outward for seamless AA.
     let part_outset = 0.75 / scale_safe;
-    if c.shadow {
+    if draw_shadow {
         for part in &parts {
             let shadow = offset_polygon(part, CURSOR_SHADOW_GROW);
             let outer = offset_polygon(&shadow, shadow_outset);
@@ -776,6 +878,7 @@ pub fn fill_shape_vertices(
     out: &mut Vec<ShapeVertex>,
     scene: &Scene,
     plate: Option<&ResolvedHighlight>,
+    out_size: (u32, u32),
 ) {
     // Spotlight corners go with the dark bands they round off: under everything else.
     for c in &scene.spot_corners {
@@ -790,7 +893,7 @@ pub fn fill_shape_vertices(
         if h.ellipse {
             ellipse(out, h);
         } else {
-            highlight(out, h);
+            highlight(out, h, out_size);
         }
     }
     for s in &scene.strokes {
@@ -800,10 +903,10 @@ pub fn fill_shape_vertices(
         arrow(out, a);
     }
     for m in &scene.masks {
-        highlight(out, m);
+        highlight(out, m, out_size);
     }
     if let Some(p) = plate {
-        highlight(out, p);
+        highlight(out, p, out_size);
     }
     // Last, under only the pointer, which sits above everything it points at (the
     // compositor draws it next: see [`fill_pointer_vertices`]).
@@ -816,9 +919,13 @@ pub fn fill_shape_vertices(
 /// caption's `plate` (sized by the compositor, which measures the caption's text).
 #[cfg(test)]
 #[must_use]
-pub fn build_shape_vertices(scene: &Scene, plate: Option<&ResolvedHighlight>) -> Vec<ShapeVertex> {
+pub fn build_shape_vertices(
+    scene: &Scene,
+    plate: Option<&ResolvedHighlight>,
+    out_size: (u32, u32),
+) -> Vec<ShapeVertex> {
     let mut out = Vec::new();
-    fill_shape_vertices(&mut out, scene, plate);
+    fill_shape_vertices(&mut out, scene, plate, out_size);
     out
 }
 
@@ -1012,6 +1119,9 @@ mod tests {
                 thickness_px: 3.0,
                 filled: false,
                 ellipse: true,
+                corner_radius_px: 0.0,
+                rim: false,
+                inverted: false,
                 color: Color::WHITE,
             }],
             key_chips: Vec::new(),
@@ -1025,11 +1135,51 @@ mod tests {
             camera: None,
             caption: None,
             blur_from: None,
+            blur_to: None,
         };
-        let verts = build_shape_vertices(&scene, None);
+        let verts = build_shape_vertices(&scene, None, (200, 200));
         // 1 ripple SDF quad + 1 cursor halo SDF quad = 12 vertices.
         assert_eq!(verts.len(), 2 * SDF_QUAD);
         assert_eq!(verts[0].params[2], 3.0); // ring thickness
         assert_eq!(verts[SDF_QUAD].params[2], 0.0); // filled halo disc
+    }
+
+    #[test]
+    fn rounded_pills_and_inverted_spotlights_emit_single_sdf_quads() {
+        let mut pill_verts = Vec::new();
+        let pill = ResolvedHighlight {
+            x: 20.0,
+            y: 30.0,
+            w: 100.0,
+            h: 40.0,
+            thickness_px: 0.0,
+            filled: true,
+            ellipse: false,
+            corner_radius_px: 10.0,
+            rim: true,
+            inverted: false,
+            color: Color::BLACK,
+        };
+        highlight(&mut pill_verts, &pill, (200, 200));
+        assert_eq!(pill_verts.len(), SDF_QUAD);
+        assert_eq!(pill_verts[0].params, [50.0, 20.0, -4.0, 10.0]);
+
+        let mut spot_verts = Vec::new();
+        let spot = ResolvedHighlight {
+            x: 40.0,
+            y: 50.0,
+            w: 80.0,
+            h: 60.0,
+            thickness_px: 2.5,
+            filled: true,
+            ellipse: false,
+            corner_radius_px: 12.0,
+            rim: false,
+            inverted: true,
+            color: Color::rgba(0.0, 0.0, 0.0, 0.6),
+        };
+        highlight(&mut spot_verts, &spot, (200, 200));
+        assert_eq!(spot_verts.len(), SDF_QUAD);
+        assert_eq!(spot_verts[0].params, [40.0, 30.0, -7.5, 12.0]);
     }
 }

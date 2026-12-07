@@ -5,22 +5,29 @@
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
-    use windows::core::{Error, Result};
+    use windows::core::{Error, Result, PWSTR};
     use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
         GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapEncoderNoCache,
         WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
     };
-    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
         STREAM_SEEK_END, STREAM_SEEK_SET,
     };
+    use windows::Win32::System::Variant::VARIANT;
+
+    /// Target WIC JPEG quality (0.0..=1.0). Matches macOS `jpeg-encoder` (88) for crisp
+    /// webcam frames without visible 8x8 DCT blocking.
+    const JPEG_QUALITY: f32 = 0.88;
 
     thread_local! {
         /// One imaging factory per thread (COM objects here aren't shared across threads).
         static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
+        /// Reusable packed-BGR conversion buffer so 30 fps capture avoids per-frame allocs.
+        static BGR_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
     fn with_factory<T>(f: impl FnOnce(&IWICImagingFactory) -> Result<T>) -> Result<T> {
@@ -49,47 +56,73 @@ mod imp {
     }
 
     fn encode_com(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-        let bgr: Vec<u8> = bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(w as usize * h as usize)
-            .flat_map(|p| [p[0], p[1], p[2]])
-            .collect();
-        with_factory(|f| {
-            // SAFETY: WIC calls on live interfaces; `bgr` holds exactly `h` rows of `w * 3`
-            // bytes, and the stream is read back only up to its own length.
-            unsafe {
-                let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
-                let container = &GUID_ContainerFormatJpeg;
-                let encoder = f.CreateEncoder(container, std::ptr::null())?;
-                encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-                let mut frame = None;
-                let mut options = None;
-                encoder.CreateNewFrame(&mut frame, &mut options)?;
-                let frame = frame.ok_or_else(|| Error::from(E_FAIL))?;
-                frame.Initialize(options.as_ref())?;
-                frame.SetSize(w, h)?;
-                let mut format = GUID_WICPixelFormat24bppBGR;
-                frame.SetPixelFormat(&mut format)?;
-                if format != GUID_WICPixelFormat24bppBGR {
-                    return Err(Error::from(E_FAIL));
-                }
-                frame.WritePixels(h, w * 3, &bgr)?;
-                frame.Commit()?;
-                encoder.Commit()?;
-                let mut size = 0u64;
-                stream.Seek(0, STREAM_SEEK_END, Some(std::ptr::addr_of_mut!(size)))?;
-                stream.Seek(0, STREAM_SEEK_SET, None)?;
-                let len = u32::try_from(size).map_err(|_| Error::from(E_FAIL))?;
-                let mut out = vec![0u8; len as usize];
-                let mut read = 0u32;
-                let dst = out.as_mut_ptr().cast();
-                let read_ptr = std::ptr::addr_of_mut!(read);
-                stream.Read(dst, len, Some(read_ptr)).ok()?;
-                out.truncate(read as usize);
-                Ok(out)
+        BGR_SCRATCH.with(|cell| {
+            let mut bgr = cell.borrow_mut();
+            let px_count = w as usize * h as usize;
+            bgr.clear();
+            bgr.reserve(px_count * 3);
+            for p in bgra.as_chunks::<4>().0.iter().take(px_count) {
+                bgr.extend_from_slice(&[p[0], p[1], p[2]]);
             }
+            with_factory(|f| {
+                // SAFETY: WIC calls on live interfaces; `bgr` holds exactly `h` rows of `w * 3`
+                // bytes, `name` outlives `bag.Write`, and the stream is read back only up to
+                // its own length.
+                unsafe {
+                    let stream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+                    let container = &GUID_ContainerFormatJpeg;
+                    let encoder = f.CreateEncoder(container, std::ptr::null())?;
+                    encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+                    let mut frame = None;
+                    let mut options = None;
+                    encoder.CreateNewFrame(&mut frame, &mut options)?;
+                    let frame = frame.ok_or_else(|| Error::from(E_FAIL))?;
+                    if let Some(bag) = options.as_ref() {
+                        let mut name: [u16; 13] = [
+                            u16::from(b'I'),
+                            u16::from(b'm'),
+                            u16::from(b'a'),
+                            u16::from(b'g'),
+                            u16::from(b'e'),
+                            u16::from(b'Q'),
+                            u16::from(b'u'),
+                            u16::from(b'a'),
+                            u16::from(b'l'),
+                            u16::from(b'i'),
+                            u16::from(b't'),
+                            u16::from(b'y'),
+                            0,
+                        ];
+                        let prop = PROPBAG2 {
+                            pstrName: PWSTR(name.as_mut_ptr()),
+                            ..Default::default()
+                        };
+                        let val = VARIANT::from(JPEG_QUALITY);
+                        let _ = bag.Write(1, &prop, &val);
+                    }
+                    frame.Initialize(options.as_ref())?;
+                    frame.SetSize(w, h)?;
+                    let mut format = GUID_WICPixelFormat24bppBGR;
+                    frame.SetPixelFormat(&mut format)?;
+                    if format != GUID_WICPixelFormat24bppBGR {
+                        return Err(Error::from(E_FAIL));
+                    }
+                    frame.WritePixels(h, w * 3, &bgr)?;
+                    frame.Commit()?;
+                    encoder.Commit()?;
+                    let mut size = 0u64;
+                    stream.Seek(0, STREAM_SEEK_END, Some(std::ptr::addr_of_mut!(size)))?;
+                    stream.Seek(0, STREAM_SEEK_SET, None)?;
+                    let len = u32::try_from(size).map_err(|_| Error::from(E_FAIL))?;
+                    let mut out = vec![0u8; len as usize];
+                    let mut read = 0u32;
+                    let dst = out.as_mut_ptr().cast();
+                    let read_ptr = std::ptr::addr_of_mut!(read);
+                    stream.Read(dst, len, Some(read_ptr)).ok()?;
+                    out.truncate(read as usize);
+                    Ok(out)
+                }
+            })
         })
     }
 
@@ -125,7 +158,7 @@ mod imp {
             return Err("camera frame too large for JPEG".into());
         };
         let mut out = Vec::with_capacity(bgra.len() / 10);
-        let encoder = jpeg_encoder::Encoder::new(&mut out, 85);
+        let encoder = jpeg_encoder::Encoder::new(&mut out, 88);
         encoder
             .encode(
                 &bgra[..w as usize * h as usize * 4],

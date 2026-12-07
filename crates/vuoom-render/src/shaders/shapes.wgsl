@@ -1,7 +1,7 @@
-// Anti-aliased 2D shapes (click ripples, vector cursors, highlights, strokes, arrows),
-// drawn over the composited frame. Vertices are in output pixels; the vertex shader maps
-// them to clip space while the fragment shader evaluates analytic SDFs (circles, rings,
-// ellipses, rounded corners) or smooth edge-skirt coverage.
+// Anti-aliased 2D shapes (click ripples, vector cursors, highlights, rounded pills,
+// feathered inverted-SDF spotlights, strokes, arrows), drawn over the composited frame.
+// Vertices are in output pixels; the vertex shader maps them to clip space while the
+// fragment shader evaluates analytic SDFs or smooth edge-skirt coverage.
 
 struct ShapeUniforms {
     out_size: vec2<f32>,
@@ -46,14 +46,39 @@ fn sd_ellipse(p: vec2<f32>, r: vec2<f32>) -> f32 {
     return k0 * (k0 - 1.0) / max(k1, 1e-6);
 }
 
+// Signed distance to a rounded box of half-extents `b` and corner radius `r` (pixels).
+fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
+}
+
 @fragment
 fn fs(in: VsOut) -> @location(0) vec4<f32> {
     let mode = in.params.z;
-    let feather = max(in.params.w, 0.5);
+    var rgb = in.color.rgb;
     var cov: f32;
 
-    if mode < -1.5 {
+    if mode < -4.5 {
+        // Inverted rounded-box SDF (seamless feathered spotlight): dimmed outside cutout.
+        let half = max(in.params.xy, vec2<f32>(0.0));
+        let r = clamp(in.params.w, 0.0, min(half.x, half.y));
+        let feather = max(-mode - 5.0, 0.5);
+        let d = sd_rounded_box(in.aa, half, r);
+        cov = select(smoothstep(-feather, feather, d), clamp(0.5 + d, 0.0, 1.0), feather <= 0.501);
+    } else if mode < -2.5 {
+        // Rounded-box SDF pill (`mode < -3.5` adds a subtle top-weighted inner glass rim).
+        let half = max(in.params.xy, vec2<f32>(1e-4));
+        let r = clamp(in.params.w, 0.0, min(half.x, half.y));
+        let d = sd_rounded_box(in.aa, half, r);
+        cov = clamp(0.5 - d, 0.0, 1.0);
+        if mode < -3.5 && cov > 0.0 {
+            let rim_band = smoothstep(-1.5, -0.5, d) * (1.0 - smoothstep(-0.25, 0.5, d));
+            let top_w = clamp(0.5 - in.aa.y / max(half.y * 2.0, 1.0), 0.0, 1.0);
+            rgb = mix(rgb, vec3<f32>(1.0), mix(0.08, 0.18, top_w) * rim_band);
+        }
+    } else if mode < -1.5 {
         // Flat or AA-skirted polygon/stroke/arrow: `aa.x` is linear edge coverage in [0, 1].
+        let feather = max(in.params.w, 0.5);
         let c = clamp(in.aa.x, 0.0, 1.0);
         cov = select(smoothstep(0.0, 1.0, c), c, feather <= 0.501);
     } else if mode < -0.5 {
@@ -62,6 +87,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         cov = clamp(0.5 - d, 0.0, 1.0);
     } else {
         // Analytic SDF circle / ellipse / ring (`mode == 0` -> filled, `mode > 0` -> ring thickness).
+        let feather = max(in.params.w, 0.5);
         let r = max(in.params.xy, vec2<f32>(1e-4));
         var d = sd_ellipse(in.aa, r);
         if mode > 0.0 {
@@ -73,5 +99,5 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
         cov = select(smoothstep(feather, -feather, d), clamp(0.5 - d, 0.0, 1.0), feather <= 0.501);
     }
 
-    return vec4<f32>(in.color.rgb, in.color.a * cov);
+    return vec4<f32>(rgb, in.color.a * cov);
 }

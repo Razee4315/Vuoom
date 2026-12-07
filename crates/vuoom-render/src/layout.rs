@@ -35,6 +35,8 @@ pub struct PxShadow {
     pub blur: f64,
     /// Darkness at its deepest, 0 (none) to 1 (black).
     pub strength: f64,
+    /// Shadow tint (sRGB `[r, g, b]` in `0.0..=1.0`, defaults to black).
+    pub color: [f32; 3],
 }
 
 /// Everything the compositor needs to draw one framed, zoomed frame.
@@ -150,6 +152,11 @@ pub fn compute_layout(
             dy: frame.shadow.offset.y * oh,
             blur: (frame.shadow.blur * oh).max(1.0),
             strength: frame.shadow.strength.clamp(0.0, 1.0),
+            color: [
+                frame.shadow.color.r,
+                frame.shadow.color.g,
+                frame.shadow.color.b,
+            ],
         }
     } else {
         PxShadow::default()
@@ -252,10 +259,12 @@ mod tests {
             ..FrameStyle::default()
         };
         f.shadow.strength = 0.3;
+        f.shadow.color = vuoom_project::Color::rgb(0.05, 0.08, 0.14);
         let l = compute_layout(2086, 1174, &f, &cam(0.5, 0.5, 1.0), None, (1920, 1080));
         assert!(close(l.shadow.strength, 0.3));
         assert!(close(l.shadow.blur, 0.03 * 1174.0));
         assert!(l.shadow.dy > 0.0 && l.shadow.dx.abs() < 1e-9);
+        assert_eq!(l.shadow.color, [0.05, 0.08, 0.14]);
         // Without a mat there is nowhere for it to fall.
         f.padding = 0.0;
         let l = compute_layout(1920, 1080, &f, &cam(0.5, 0.5, 1.0), None, (1920, 1080));

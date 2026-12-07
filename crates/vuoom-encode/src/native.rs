@@ -1521,7 +1521,8 @@ mod tests {
         let (win, key) = estimate_gif_native_window_and_key(&[a.clone(), b], &settings).unwrap();
         assert!(key > 0 && key < win, "key={key} win={win}");
         // Single-frame and all-identical clips have win == key.
-        let (s_win, s_key) = estimate_gif_native_window_and_key(&[a.clone()], &settings).unwrap();
+        let (s_win, s_key) =
+            estimate_gif_native_window_and_key(std::slice::from_ref(&a), &settings).unwrap();
         assert_eq!(s_win, s_key);
         let (dup_win, dup_key) =
             estimate_gif_native_window_and_key(&[a.clone(), a], &settings).unwrap();

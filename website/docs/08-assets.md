@@ -37,11 +37,7 @@ Both product demos combine a Vuoom recording with demo-mode UI captures. The exp
 | `graphic-export` | Export estimator studio graphic | `true` | 640×537 | 44,906 | `gpt-6.2-astra` `image_gen` -> `process.py` WebP | Layered glossy cut-paper video clip cards and crisp download arrow |
 | `closing-bg-dark` | Closing download CTA plate (dark) | `false` | 1914×822 | 35,378 | `gpt-6.2-astra` `image_gen` -> `process.py` WebP | Minimalist dark matte cut-paper stage waves for closing download band |
 | `closing-bg-light` | Closing download CTA plate (light) | `false` | 1914×822 | 27,580 | Edit chain from `closing-bg-dark` (`-i`) | Minimalist warm paper stage waves for closing download band |
-| `orbit-dark` | Hero camera demo (dark) | `false` | 1774×887 | 124,832 | [Image Gen](hero-artwork.md) | Spacewalk over Earth at sunrise |
-| `orbit-light` | Hero camera demo (light) | `false` | 1774×887 | 145,634 | [Image Gen edit](hero-artwork.md) | Daylight version with matching framing |
-| `computer-dark` | Hero camera demo (dark) | `false` | 1402×1122 | 137,096 | [Image Gen](hero-artwork.md) | Orange recording computer and wired mouse |
-| `computer-light` | Hero camera demo (light) | `false` | 1402×1122 | 143,814 | [Image Gen edit](hero-artwork.md) | Daylight version with matching framing |
-| `keys-light` | Minimal home, Daylight | `false` | 1983×793 | 74,582 | [Image Gen](hero-artwork.md) | White keyboard with the Vuoom recording shortcut |
-| `keys-dark` | Minimal home, Darkroom | `false` | 1983×793 | 80,522 | [Image Gen edit](hero-artwork.md) | Matching graphite keyboard |
+| `keys-light` | Keyboard hero, Daylight | `false` | 1983×793 | 74,582 | [Image Gen](hero-artwork.md) | White keyboard with the Vuoom recording shortcut |
+| `keys-dark` | Keyboard hero, Darkroom | `false` | 1983×793 | 80,522 | [Image Gen edit](hero-artwork.md) | Matching graphite keyboard |
 
 Icons: one hand-drawn set in `src/components/Icon.astro`, 20px grid, 1.5px stroke, round caps. No emoji.

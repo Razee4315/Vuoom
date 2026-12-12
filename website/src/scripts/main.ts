@@ -18,11 +18,6 @@ initDownload();
 document.querySelectorAll<HTMLElement>('[data-ba]').forEach(initBeforeAfter);
 const keys = initKeycaps();
 
-const heroStage = document.querySelector<HTMLElement>('[data-camera-playground]');
-if (heroStage) {
-  import('./camera-playground').then((m) => m.initCameraPlayground(heroStage));
-}
-
 const screenRoom = document.querySelector<HTMLElement>('[data-screening-room]');
 if (screenRoom) {
   import('./screening-room').then((m) => m.initScreeningRoom(screenRoom));

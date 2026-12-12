@@ -431,22 +431,20 @@ const links = [
   }
   .nav--home:not(.is-scrolled) .nav__pill {
     max-width: none;
-    margin-inline: calc(var(--orbit-margin) - var(--gutter));
+    margin-inline: calc(var(--keys-margin) - var(--gutter));
     padding-inline: 0;
     background: transparent;
     box-shadow: none;
     border: none;
   }
   :global(html:not(.menu-open)) .nav--home:not(.is-scrolled) {
-    --ink: var(--orbit-title);
-    --ink-2: var(--orbit-body);
-    --ground: var(--orbit-sky);
+    --ink: var(--keys-ink);
+    --ink-2: var(--keys-body);
+    --ground: var(--keys-paper);
   }
   .nav--home:not(.is-scrolled) .nav__dl {
-    background: var(--orbit-title);
-    color: var(--orbit-sky);
+    display: none;
   }
-  .nav--home:not(.is-scrolled) .nav__dl:hover { background: var(--orbit-body); }
   .nav--home .nav__stars {
     border: none;
     font-size: var(--step--1);
@@ -454,19 +452,6 @@ const links = [
   }
   .nav--home .nav__stars :global(svg) { width: 22px; height: 22px; }
   .nav--home .nav__link { font-size: 0.9rem; font-weight: 500; }
-  :global(html[data-artwork="minimal"]) .nav--home:not(.is-scrolled) {
-    --orbit-title: var(--keys-ink);
-    --orbit-body: var(--keys-body);
-    --orbit-sky: var(--keys-paper);
-  }
-  :global(html[data-artwork="minimal"]) .nav--home:not(.is-scrolled) .nav__dl {
-    display: none;
-  }
-  :global(html[data-artwork="minimal"]) .nav--home.is-scrolled {
-    --ground-well: var(--keys-paper);
-    --ink: var(--keys-ink);
-    --ink-2: var(--keys-body);
-  }
   @media (min-width: 821px) {
     .nav--home:not(.is-scrolled) .nav__word { font-size: 1.625rem; }
     .nav--home:not(.is-scrolled) .nav__links {

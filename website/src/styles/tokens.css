@@ -33,32 +33,19 @@
   --focus-ring: #ffc680;
   --grain: 0.032;
 
-  /* Orbit camera stage */
-  --orbit-night: #010101;
-  --orbit-sky: var(--orbit-night);
-  --orbit-title: #faf9f6;
-  --orbit-body: #c5c4c1;
-  --orbit-muted: #afadaa;
-  --orbit-control: #141413;
-  --orbit-edge: #747371;
-  --orbit-cue: #ffb466;
-  --orbit-track: var(--orbit-cue);
-  --orbit-mask: rgb(0 0 0 / 0.78);
-  --orbit-margin: 6vw;
-  --orbit-type: min(5.78vw, 7.375rem);
-  --orbit-tracking: -0.047em;
-  --orbit-leading: 1;
-  --orbit-corner: clamp(18px, 1.75vw, 32px);
+  /* Demo player */
+  --film-ground: #010101;
+  --film-edge: #747371;
+  --film-mask: rgb(0 0 0 / 0.78);
   --shadow-island: inset 0 1px 0 var(--rim);
 
-  /* Minimal homepage, matched to the two keyboard photographs */
+  /* Keyboard hero, matched to the two keyboard photographs */
   --keys-paper: #070708;
   --keys-ink: #f8f7f5;
   --keys-body: #c0bfbc;
+  --keys-margin: 6vw;
   --keys-display: clamp(4rem, 7.65vw, 8.25rem);
   --keys-tracking: -0.056em;
-  --keys-heading: clamp(2rem, 3.6vw, 3.65rem);
-  --keys-measure: 1160px;
 
   /* Nav & Elevation */
   --nav-glass: rgb(20 17 15 / 0.78);
@@ -172,13 +159,7 @@
   --emerald-soft: rgb(31 122 77 / 0.12);
   --focus-ring: #78420f;
   --grain: 0.025;
-  --orbit-sky: #f9f5ed;
-  --orbit-title: var(--ink);
-  --orbit-body: var(--ink-2);
-  --orbit-muted: var(--ink-2);
-  --orbit-control: var(--ground-raised);
-  --orbit-edge: #897e71;
-  --orbit-track: var(--tungsten);
+  --film-edge: #897e71;
   --keys-paper: #faf9f8;
   --keys-ink: #181716;
   --keys-body: #555350;

@@ -2,17 +2,11 @@
 // Studio footer: compact 4-column sitemap, platform links, and the signature VUOOM● display mark.
 import { FOOTER, MORE_BY, SITE, url } from '../lib/site';
 import type { Release } from '../lib/github';
-import Icon from './Icon.astro';
 
 interface Props {
   release: Release;
 }
 const { release } = Astro.props;
-const designs = [
-  { id: 'minimal', label: 'Minimal', icon: 'keyboard' },
-  { id: 'computer', label: 'Computer', icon: 'computer' },
-  { id: 'orbit', label: 'Astronaut', icon: 'orbit' },
-] as const;
 const year = new Date().getFullYear();
 const cols = FOOTER.filter((c) => c.title !== 'Legal');
 const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
@@ -35,16 +29,6 @@ const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
           </ul>
         </div>
       ))}
-    </nav>
-    <nav class="foot__art" data-art-picker aria-label="Homepage design" hidden>
-      <span>Homepage design</span>
-      <div class="seg-group">
-        {designs.map(({ id, label, icon }) => (
-          <a class="seg-btn" href={url(`/?design=${id}`)} data-art={id}>
-            <Icon name={icon} size={18} /> {label}
-          </a>
-        ))}
-      </div>
     </nav>
   </div>
 
@@ -87,26 +71,6 @@ const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
     background: linear-gradient(90deg, transparent, var(--tungsten), transparent);
     opacity: 0.45;
   }
-  :global(html[data-artwork="minimal"] body:has(#minimal-home)) .foot {
-    --ink: var(--keys-ink);
-    --ink-2: var(--keys-body);
-    --ink-3: var(--keys-body);
-    --ground: var(--keys-paper);
-    --ground-well: var(--keys-paper);
-    background: var(--keys-paper);
-    padding-block: var(--s-8) var(--s-7);
-  }
-  :global(body:has(#minimal-home)) .foot__rule,
-  :global(body:has(#minimal-home)) .foot__mark { display: none; }
-  :global(body:has(#minimal-home)) .foot .wrap {
-    max-width: calc(var(--keys-measure) + var(--gutter) * 2);
-  }
-  :global(body:has(#minimal-home)) .foot .foot__title {
-    font: 550 var(--step--1) var(--font-text);
-    letter-spacing: var(--track-sub);
-    text-transform: none;
-    color: var(--ink);
-  }
   .foot__cols {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -131,21 +95,6 @@ const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
   .foot__link:hover {
     color: var(--ink);
   }
-  .foot__art:not([hidden]) {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--s-3) var(--s-5);
-    margin-top: var(--s-7);
-    padding-top: var(--s-5);
-    border-top: var(--hair) solid var(--rule);
-    font-size: var(--step--1);
-  }
-  .foot__art .seg-btn[aria-current='true'] {
-    background: var(--ink);
-    color: var(--ground);
-  }
-  .foot__art .seg-group { border-color: var(--ink-3); }
   .foot__more {
     display: flex;
     flex-wrap: wrap;
@@ -197,20 +146,5 @@ const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
     .foot__cols {
       grid-template-columns: 1fr 1fr;
     }
-    .foot__art .seg-group { width: 100%; }
-    .foot__art .seg-btn { flex: 1; justify-content: center; padding-inline: var(--s-1); }
-  }
-  @media (max-width: 420px) {
-    .foot__art :global(svg) { display: none; }
   }
 </style>
-
-<script>
-  const picker = document.querySelector<HTMLElement>('[data-art-picker]')!;
-  for (const link of picker.querySelectorAll<HTMLAnchorElement>('[data-art]')) {
-    if (link.dataset.art === document.documentElement.dataset.artwork) {
-      link.setAttribute('aria-current', 'true');
-    }
-  }
-  picker.hidden = false;
-</script>

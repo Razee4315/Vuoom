@@ -1,0 +1,109 @@
+---
+import Button from './Button.astro';
+import { url } from '../lib/site';
+import light from '../assets/studio/keys-light.webp';
+import dark from '../assets/studio/keys-dark.webp';
+---
+<section class="intro" aria-labelledby="keys-title">
+  <div class="statement">
+    <h1 id="keys-title">Just press record.</h1>
+    <p>Vuoom is a free screen recorder for Windows and Mac. It smooths your pointer and zooms in on every click.</p>
+    <div class="actions">
+      <Button variant="solid" icon="download" href="/download/" size="lg">Download free</Button>
+      <Button variant="ghost" icon="play" href="/media/Vuoom-Landscape.mp4" size="lg" data-open-film aria-haspopup="dialog">Watch demo</Button>
+    </div>
+  </div>
+  <div class="keyboard" style={{
+    '--keys-light': `url("${light.src}")`,
+    '--keys-dark': `url("${dark.src}")`,
+  }}>
+    <a class="record-key" href={url('/media/Vuoom-Landscape.mp4')} data-open-film aria-haspopup="dialog"
+      aria-label="Play the Vuoom demo" title="Play the Vuoom demo"></a>
+  </div>
+</section>
+
+<style>
+  .intro {
+    --ink: var(--keys-ink);
+    --ink-2: var(--keys-body);
+    --ground: var(--keys-paper);
+    color: var(--ink);
+    background: var(--ground);
+    letter-spacing: var(--track-sub);
+    position: relative;
+    overflow: clip;
+    text-align: center;
+    isolation: isolate;
+    display: grid;
+    grid-template-rows: 1fr min(27vw, 48svh);
+    min-height: min(100svh, 74vw);
+  }
+  .statement {
+    padding: calc(var(--nav-h) + var(--s-8)) var(--gutter) var(--s-7);
+    align-self: center;
+  }
+  h1 {
+    font-family: var(--font-text);
+    font-weight: 560;
+    letter-spacing: var(--keys-tracking);
+    line-height: 1.04;
+    font-size: var(--keys-display);
+    word-spacing: 0.025em;
+  }
+  .statement p {
+    color: var(--ink-2);
+    margin: var(--s-5) auto 0;
+    max-width: 50ch;
+    font-size: clamp(1.0625rem, 1.45vw, 1.375rem);
+    line-height: 1.48;
+    letter-spacing: var(--track-heading);
+    text-wrap: balance;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s-4);
+    align-items: center;
+    justify-content: center;
+    margin-top: var(--s-6);
+  }
+  .statement :global(.btn--ghost) { color: var(--ink); }
+  .statement :global(.btn--ghost svg) { fill: currentColor; }
+  .keyboard {
+    position: absolute;
+    z-index: -1;
+    width: 100%;
+    aspect-ratio: 1983 / 793;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: min(0px, calc(48svh - 27vw));
+    background: var(--keys-dark) center / cover no-repeat;
+    mask-image: linear-gradient(to bottom, transparent 6%, black 38%);
+    pointer-events: none;
+  }
+  :global([data-theme="light"]) .keyboard { background-image: var(--keys-light); }
+  .record-key {
+    pointer-events: auto;
+    position: absolute;
+    inset: 45% 19% 13% 61%;
+    border-radius: var(--r-panel);
+  }
+  .record-key:focus-visible { outline-color: var(--ink); }
+  @media (max-width: 850px) {
+    .intro { min-height: min(100svh, 920px); grid-template-rows: 1fr 38vw; }
+    h1 { font-size: 9vw; }
+    .keyboard { width: 140%; bottom: 0; }
+    .statement { padding-block: calc(var(--nav-h) + var(--s-6)) var(--s-6); }
+  }
+  @media (max-width: 650px) {
+    h1 { font-size: clamp(3.45rem, 17.6vw, 5.75rem); max-width: 9ch; margin-inline: auto; }
+    .statement p { max-width: 35ch; font-size: clamp(1rem, 4.7vw, 1.25rem); }
+    .actions { gap: var(--s-2); }
+    .actions :global(.btn) { padding-inline: var(--s-4); gap: var(--s-2); font-size: 0.875rem; }
+    .keyboard { width: 151%; }
+    .intro { grid-template-rows: 1fr 42vw; min-height: 100svh; }
+  }
+  @media (max-width: 370px) {
+    .actions :global(.btn) { padding-inline: var(--s-3); gap: var(--s-1); }
+  }
+</style>

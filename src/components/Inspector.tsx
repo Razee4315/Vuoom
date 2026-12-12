@@ -22,6 +22,7 @@ import { TOOLS } from "../shortcuts";
 import type { BoxAnn, CameraCorner, ClickEffect, CropRect, Kind, PointerLook, TextAnn, Tool } from "../types";
 import {
   createRovingTabindex,
+  DependentControls,
   Field,
   IconButton,
   Rich,
@@ -1549,6 +1550,7 @@ function ClipPanel(props: {
   onClear: () => void;
 }) {
   const ed = useEditor();
+  const pointer = ed.pointerSettings;
   const cropMatches = (c: CropRect | null, ratio: number | null) => {
     if (!ratio) return !c;
     if (!c) return false;
@@ -1757,47 +1759,47 @@ function ClipPanel(props: {
               )}
             </For>
           </div>
-          <Show when={ed.frameInfo()}>
-            {(fi) => (
-              <>
-                <Field label={t("Padding")}>
-                  <Slider
-                    value={fi().padding}
-                    min={0}
-                    max={0.2}
-                    step={0.005}
-                    label={t("Padding")}
-                    format={(v) => `${Math.round(v * 100)}%`}
-                    onInput={(v) => ed.applyFrameStyle({ padding: v })}
-                  />
-                </Field>
-                <Field label={t("Corners")}>
-                  <Slider
-                    value={fi().corner_radius}
-                    min={0}
-                    max={0.08}
-                    step={0.002}
-                    label={t("Corner radius")}
-                    format={(v) => `${(v * 100).toFixed(1)}%`}
-                    onInput={(v) => ed.applyFrameStyle({ radius: v })}
-                  />
-                </Field>
-                <Field label={t("Shadow")}>
-                  <Slider
-                    value={fi().shadow}
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    label={t("Shadow strength")}
-                    disabled={fi().padding <= 0}
-                    format={(v) => `${Math.round(v * 100)}%`}
-                    onInput={(v) => ed.applyFrameStyle({ shadow: v })}
-                  />
-                </Field>
-              </>
-            )}
-          </Show>
-          <Show when={ed.framePreset() !== "none"}>
+          <DependentControls enabled={framePresetExact() !== "none"} label={t("Frame")}>
+            <Show when={ed.frameInfo()}>
+              {(fi) => (
+                <>
+                  <Field label={t("Padding")}>
+                    <Slider
+                      value={fi().padding}
+                      min={0}
+                      max={0.2}
+                      step={0.005}
+                      label={t("Padding")}
+                      format={(v) => `${Math.round(v * 100)}%`}
+                      onInput={(v) => ed.applyFrameStyle({ padding: v })}
+                    />
+                  </Field>
+                  <Field label={t("Corners")}>
+                    <Slider
+                      value={fi().corner_radius}
+                      min={0}
+                      max={0.08}
+                      step={0.002}
+                      label={t("Corner radius")}
+                      format={(v) => `${(v * 100).toFixed(1)}%`}
+                      onInput={(v) => ed.applyFrameStyle({ radius: v })}
+                    />
+                  </Field>
+                  <Field label={t("Shadow")}>
+                    <Slider
+                      value={fi().shadow}
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      label={t("Shadow strength")}
+                      disabled={fi().padding <= 0}
+                      format={(v) => `${Math.round(v * 100)}%`}
+                      onInput={(v) => ed.applyFrameStyle({ shadow: v })}
+                    />
+                  </Field>
+                </>
+              )}
+            </Show>
             <Field label={t("Backdrop")} stack>
               <SwatchGroup
                 label={t("Backdrop")}
@@ -1901,7 +1903,7 @@ function ClipPanel(props: {
                 </div>
               )}
             </Show>
-          </Show>
+          </DependentControls>
         </ClipSection>
 
         <ClipSection
@@ -2109,190 +2111,185 @@ function ClipPanel(props: {
             <span class="badge">{ed.cursorStyle() ? t("Smooth") : ed.pointerCaptured() ? t("Recorded") : t("Hidden")}</span>
           }
         >
-          <Field label={t("Smooth pointer")} description={t("A clean pointer that glides, drawn from your movements")}>
+          <Field
+            label={t("Smooth pointer")}
+            description={
+              ed.pointerCaptured()
+                ? t("The recorded pointer is part of the video. Turning this on adds a second pointer.")
+                : t("A clean pointer that glides, drawn from your movements")
+            }
+          >
             <Switch checked={!!ed.cursorStyle()} label={t("Smooth pointer")} onChange={() => ed.toggleCursor()} />
           </Field>
-          <Show when={ed.cursorStyle()}>
-            {(c) => (
-              <>
-                <Field label={t("Look")} stack>
-                  <div class="look-cards">
-                    <For each={POINTER_LOOKS()}>
-                      {(l) => (
-                        <button
-                          type="button"
-                          class="look-card"
-                          classList={{ on: pointerLook(c()) === l.value }}
-                          aria-pressed={pointerLook(c()) === l.value}
-                          data-tip={l.tip}
-                          onClick={() => ed.setCursorLook(l.value)}
-                        >
-                          <span class="look-card-art">
-                            <Show when={l.value === "classic"}>
-                              <Icon name="cursor" size={22} />
-                            </Show>
-                            <Show when={l.value === "dot"}>
-                              <span class="look-dot" />
-                            </Show>
-                            <Show when={l.value === "image"}>
-                              <Show when={c().image && ed.pointerPicture()} fallback={<Icon name="image" size={20} />}>
-                                {(pic) => <img src={pic().preview} alt="" draggable={false} />}
-                              </Show>
-                            </Show>
-                          </span>
-                          {l.label}
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Field>
-                <Show when={pointerLook(c()) === "image" && c().image}>
-                  {(img) => (
-                    <div class="ptr-picture">
-                      <Show
-                        when={ed.pointerPicture()}
-                        fallback={
-                          <span class="ptr-picture-missing">
-                            <Icon name="image" size={18} />
-                          </span>
-                        }
-                      >
-                        {(pic) => (
-                          <button
-                            type="button"
-                            class="ptr-hotspot"
-                            aria-label={t("Set where the picture points")}
-                            data-tip={t("Click where it should point")}
-                            onClick={(e) => {
-                              // A keyboard "click" has no position: the buttons beside it serve that.
-                              if (e.detail === 0) return;
-                              const r = e.currentTarget.getBoundingClientRect();
-                              ed.setCursorHotspot((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
-                            }}
-                          >
-                            <img src={pic().preview} alt="" draggable={false} />
-                            <span
-                              class="ptr-hotspot-track"
-                              style={{ transform: `translate(${img().hotspot[0] * 100}%, ${img().hotspot[1] * 100}%)` }}
-                            >
-                              <span class="ptr-hotspot-mark" />
-                            </span>
-                          </button>
-                        )}
-                      </Show>
-                      <div class="ptr-picture-side">
-                        <span class="ptr-picture-name" data-tip={img().path}>
-                          {img().path.split(/[\\/]/).pop() || t("Picture")}
-                        </span>
-                        <span class="ptr-picture-hint">
-                          {ed.pointerPicture() ? t("Click the picture where it should point") : t("This picture can't be found")}
-                        </span>
-                        <div class="ptr-picture-actions">
-                          <button
-                            type="button"
-                            class="btn sm"
-                            data-tip={t("Points with its top-left corner, like an arrow")}
-                            aria-pressed={img().hotspot[0] === 0 && img().hotspot[1] === 0}
-                            onClick={() => ed.setCursorHotspot(0, 0)}
-                          >
-                            {t("Corner")}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn sm"
-                            data-tip={t("Points with its middle, like a dot or a ring")}
-                            aria-pressed={img().hotspot[0] === 0.5 && img().hotspot[1] === 0.5}
-                            onClick={() => ed.setCursorHotspot(0.5, 0.5)}
-                          >
-                            {t("Center")}
-                          </button>
-                          <button type="button" class="btn sm" onClick={() => void ed.chooseCursorPicture()}>
-                            {t("Change")}
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </Show>
-                <Field label={t("Size")} stack>
-                  <Slider
-                    value={c().size}
-                    min={0.5}
-                    max={3}
-                    step={0.05}
-                    label={t("Pointer size")}
-                    format={(v) => `${v.toFixed(1)}×`}
-                    onInput={ed.setCursorSize}
-                  />
-                </Field>
-                <Field label={t("Smoothing")} stack>
-                  <Slider
-                    value={c().smoothing}
-                    min={0}
-                    max={0.2}
-                    step={0.01}
-                    label={t("Pointer smoothing")}
-                    format={(v) => (v === 0 ? t("Off") : v < 0.04 ? t("Light") : v < 0.1 ? t("Medium") : t("Heavy"))}
-                    onInput={ed.setCursorSmoothing}
-                  />
-                </Field>
-                <Field label={t("Hide when still")} description={t("Fades out while the mouse rests and is back before it moves")}>
-                  <Switch
-                    checked={!!c().hide_idle}
-                    label={t("Hide pointer when still")}
-                    onChange={(v) => ed.setCursorHideIdle(v)}
-                  />
-                </Field>
-                <Field label={t("Opacity")} stack>
-                  <Slider
-                    value={c().opacity ?? 1}
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    label={t("Pointer opacity")}
-                    format={(v) => `${Math.round(v * 100)}%`}
-                    onInput={ed.setCursorOpacity}
-                  />
-                </Field>
-                <Field label={t("Shadow")} description={t("A soft shadow under the pointer")}>
-                  <Switch checked={c().shadow ?? true} label={t("Pointer shadow")} onChange={(v) => ed.setCursorShadow(v)} />
-                </Field>
-                <Show when={pointerLook(c()) !== "image"}>
-                  <Field label={t("Color")} stack>
-                    <SwatchGroup
-                      label={t("Color")}
-                      options={PRESET_COLORS}
-                      selected={(hex) => pointerHex(c().color) === hex}
-                      onSelect={(hex) => ed.setCursorColor(hex === PRESET_COLORS[0] ? null : hex)}
-                      paint={(hex) => hex}
-                      name={(hex) => t("Pointer color {hex}", { hex })}
-                      tip={(hex) => (hex === PRESET_COLORS[0] ? t("White, the classic pointer") : hex)}
+          <DependentControls enabled={!!ed.cursorStyle()} label={t("Smooth pointer")}>
+            <Field label={t("Look")} stack>
+              <div class="look-cards">
+                <For each={POINTER_LOOKS()}>
+                  {(l) => (
+                    <button
+                      type="button"
+                      class="look-card"
+                      classList={{ on: pointerLook(pointer()) === l.value }}
+                      aria-pressed={pointerLook(pointer()) === l.value}
+                      data-tip={l.tip}
+                      onClick={() => ed.setCursorLook(l.value)}
                     >
-                      <label class="swatch swatch-custom" data-tip={t("Custom color")}>
-                        <input
-                          type="color"
-                          value={pointerHex(c().color)}
-                          aria-label={t("Custom pointer color")}
-                          onInput={(e) => ed.setCursorColor(e.currentTarget.value)}
-                        />
-                      </label>
-                    </SwatchGroup>
-                  </Field>
-                </Show>
-                <Field label={t("Highlight")} description={t("A soft yellow disc under the pointer, so viewers never lose it")}>
-                  <Switch checked={!!c().halo} label={t("Highlight the pointer")} onChange={(v) => ed.setCursorHalo(v)} />
-                </Field>
-              </>
-            )}
-          </Show>
-          <Show when={ed.cursorStyle() && ed.pointerCaptured()}>
-            <p class="note">
-              {t("The real pointer is also in this take, so two show. Set the pointer to Smooth before recording for a clean result.")}
-            </p>
-          </Show>
-          <Show when={!ed.cursorStyle() && !ed.pointerCaptured()}>
-            <p class="note">{t("This take has no visible pointer. Turn on the smooth pointer to show one.")}</p>
-          </Show>
+                      <span class="look-card-art">
+                        <Show when={l.value === "classic"}>
+                          <Icon name="cursor" size={22} />
+                        </Show>
+                        <Show when={l.value === "dot"}>
+                          <span class="look-dot" />
+                        </Show>
+                        <Show when={l.value === "image"}>
+                          <Show when={pointer().image && ed.pointerPicture()} fallback={<Icon name="image" size={20} />}>
+                            {(pic) => <img src={pic().preview} alt="" draggable={false} />}
+                          </Show>
+                        </Show>
+                      </span>
+                      {l.label}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Field>
+            <Show when={pointerLook(pointer()) === "image" && pointer().image}>
+              {(img) => (
+                <div class="ptr-picture">
+                  <Show
+                    when={ed.pointerPicture()}
+                    fallback={
+                      <span class="ptr-picture-missing">
+                        <Icon name="image" size={18} />
+                      </span>
+                    }
+                  >
+                    {(pic) => (
+                      <button
+                        type="button"
+                        class="ptr-hotspot"
+                        aria-label={t("Set where the picture points")}
+                        data-tip={t("Click where it should point")}
+                        onClick={(e) => {
+                          // A keyboard "click" has no position: the buttons beside it serve that.
+                          if (e.detail === 0) return;
+                          const r = e.currentTarget.getBoundingClientRect();
+                          ed.setCursorHotspot((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+                        }}
+                      >
+                        <img src={pic().preview} alt="" draggable={false} />
+                        <span
+                          class="ptr-hotspot-track"
+                          style={{ transform: `translate(${img().hotspot[0] * 100}%, ${img().hotspot[1] * 100}%)` }}
+                        >
+                          <span class="ptr-hotspot-mark" />
+                        </span>
+                      </button>
+                    )}
+                  </Show>
+                  <div class="ptr-picture-side">
+                    <span class="ptr-picture-name" data-tip={img().path}>
+                      {img().path.split(/[\\/]/).pop() || t("Picture")}
+                    </span>
+                    <span class="ptr-picture-hint">
+                      {ed.pointerPicture() ? t("Click the picture where it should point") : t("This picture can't be found")}
+                    </span>
+                    <div class="ptr-picture-actions">
+                      <button
+                        type="button"
+                        class="btn sm"
+                        data-tip={t("Points with its top-left corner, like an arrow")}
+                        aria-pressed={img().hotspot[0] === 0 && img().hotspot[1] === 0}
+                        onClick={() => ed.setCursorHotspot(0, 0)}
+                      >
+                        {t("Corner")}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn sm"
+                        data-tip={t("Points with its middle, like a dot or a ring")}
+                        aria-pressed={img().hotspot[0] === 0.5 && img().hotspot[1] === 0.5}
+                        onClick={() => ed.setCursorHotspot(0.5, 0.5)}
+                      >
+                        {t("Center")}
+                      </button>
+                      <button type="button" class="btn sm" onClick={() => void ed.chooseCursorPicture()}>
+                        {t("Change")}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </Show>
+            <Field label={t("Size")} stack>
+              <Slider
+                value={pointer().size}
+                min={0.5}
+                max={3}
+                step={0.05}
+                label={t("Pointer size")}
+                format={(v) => `${v.toFixed(1)}×`}
+                onInput={ed.setCursorSize}
+              />
+            </Field>
+            <Field label={t("Smoothing")} stack>
+              <Slider
+                value={pointer().smoothing}
+                min={0}
+                max={0.2}
+                step={0.01}
+                label={t("Pointer smoothing")}
+                format={(v) => (v === 0 ? t("Off") : v < 0.04 ? t("Light") : v < 0.1 ? t("Medium") : t("Heavy"))}
+                onInput={ed.setCursorSmoothing}
+              />
+            </Field>
+            <Field label={t("Hide when still")} description={t("Fades out while the mouse rests and is back before it moves")}>
+              <Switch
+                checked={!!pointer().hide_idle}
+                label={t("Hide pointer when still")}
+                onChange={(v) => ed.setCursorHideIdle(v)}
+              />
+            </Field>
+            <Field label={t("Opacity")} stack>
+              <Slider
+                value={pointer().opacity ?? 1}
+                min={0}
+                max={1}
+                step={0.05}
+                label={t("Pointer opacity")}
+                format={(v) => `${Math.round(v * 100)}%`}
+                onInput={ed.setCursorOpacity}
+              />
+            </Field>
+            <Field label={t("Shadow")} description={t("A soft shadow under the pointer")}>
+              <Switch checked={pointer().shadow ?? true} label={t("Pointer shadow")} onChange={(v) => ed.setCursorShadow(v)} />
+            </Field>
+            <Show when={pointerLook(pointer()) !== "image"}>
+              <Field label={t("Color")} stack>
+                <SwatchGroup
+                  label={t("Color")}
+                  options={PRESET_COLORS}
+                  selected={(hex) => pointerHex(pointer().color) === hex}
+                  onSelect={(hex) => ed.setCursorColor(hex === PRESET_COLORS[0] ? null : hex)}
+                  paint={(hex) => hex}
+                  name={(hex) => t("Pointer color {hex}", { hex })}
+                  tip={(hex) => (hex === PRESET_COLORS[0] ? t("White, the classic pointer") : hex)}
+                >
+                  <label class="swatch swatch-custom" data-tip={t("Custom color")}>
+                    <input
+                      type="color"
+                      value={pointerHex(pointer().color)}
+                      aria-label={t("Custom pointer color")}
+                      onInput={(e) => ed.setCursorColor(e.currentTarget.value)}
+                    />
+                  </label>
+                </SwatchGroup>
+              </Field>
+            </Show>
+            <Field label={t("Highlight")} description={t("A soft yellow disc under the pointer, so viewers never lose it")}>
+              <Switch checked={!!pointer().halo} label={t("Highlight the pointer")} onChange={(v) => ed.setCursorHalo(v)} />
+            </Field>
+          </DependentControls>
         </ClipSection>
 
         <Show when={ed.cameraOverlay()}>
@@ -2305,60 +2302,58 @@ function ClipPanel(props: {
               <Field label={t("Show camera")} description={t("Hide the bubble without losing the recording")}>
                 <Switch checked={c().visible} label={t("Show camera")} onChange={(v) => ed.updateCamera({ visible: v })} />
               </Field>
-              <Field label={t("Corner")}>
-                <div class="corner-pick">
-                  <For each={CAMERA_CORNERS()}>
-                    {(k) => (
-                      <button
-                        type="button"
-                        class="corner-cell"
-                        classList={{ on: c().corner === k.value }}
-                        aria-pressed={c().corner === k.value}
-                        aria-label={k.label}
-                        data-tip={k.label}
-                        disabled={!c().visible}
-                        onClick={() => ed.updateCamera({ corner: k.value })}
-                      >
-                        <span class="corner-dot" />
-                      </button>
-                    )}
-                  </For>
-                </div>
-              </Field>
-              <Field label={t("Size")} stack>
-                <Slider
-                  value={c().size}
-                  min={0.12}
-                  max={0.6}
-                  step={0.01}
-                  disabled={!c().visible}
-                  label={t("Camera size")}
-                  format={(v) => `${Math.round(v * 100)}%`}
-                  onInput={(v) => ed.updateCamera({ size: v })}
-                />
-              </Field>
-              <Field label={t("Shape")} stack>
-                <Seg
-                  full
-                  value={c().shape}
-                  disabled={!c().visible}
-                  label={t("Camera shape")}
-                  onChange={(v) => ed.updateCamera({ shape: v })}
-                  options={[
-                    { value: "circle", label: t("Circle") },
-                    { value: "square", label: t("Square") },
-                    { value: "wide", label: t("Wide"), tip: t("A 16:9 frame") },
-                  ]}
-                />
-              </Field>
-              <Field label={t("Mirror")} description={t("Flip the camera the way you see yourself")}>
-                <Switch
-                  checked={c().mirror}
-                  disabled={!c().visible}
-                  label={t("Mirror camera")}
-                  onChange={(v) => ed.updateCamera({ mirror: v })}
-                />
-              </Field>
+              <DependentControls enabled={c().visible} label={t("Show camera")}>
+                <Field label={t("Corner")}>
+                  <div class="corner-pick">
+                    <For each={CAMERA_CORNERS()}>
+                      {(k) => (
+                        <button
+                          type="button"
+                          class="corner-cell"
+                          classList={{ on: c().corner === k.value }}
+                          aria-pressed={c().corner === k.value}
+                          aria-label={k.label}
+                          data-tip={k.label}
+                          onClick={() => ed.updateCamera({ corner: k.value })}
+                        >
+                          <span class="corner-dot" />
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Field>
+                <Field label={t("Size")} stack>
+                  <Slider
+                    value={c().size}
+                    min={0.12}
+                    max={0.6}
+                    step={0.01}
+                    label={t("Camera size")}
+                    format={(v) => `${Math.round(v * 100)}%`}
+                    onInput={(v) => ed.updateCamera({ size: v })}
+                  />
+                </Field>
+                <Field label={t("Shape")} stack>
+                  <Seg
+                    full
+                    value={c().shape}
+                    label={t("Camera shape")}
+                    onChange={(v) => ed.updateCamera({ shape: v })}
+                    options={[
+                      { value: "circle", label: t("Circle") },
+                      { value: "square", label: t("Square") },
+                      { value: "wide", label: t("Wide"), tip: t("A 16:9 frame") },
+                    ]}
+                  />
+                </Field>
+                <Field label={t("Mirror")} description={t("Flip the camera the way you see yourself")}>
+                  <Switch
+                    checked={c().mirror}
+                    label={t("Mirror camera")}
+                    onChange={(v) => ed.updateCamera({ mirror: v })}
+                  />
+                </Field>
+              </DependentControls>
             </ClipSection>
           )}
         </Show>
@@ -2371,7 +2366,7 @@ function ClipPanel(props: {
           <Field label={t("Click effect")} description={t("An animation at every recorded click")}>
             <Switch checked={ed.showClicks()} label={t("Click effect")} onChange={() => ed.toggleClicks()} />
           </Field>
-          <Show when={ed.showClicks()}>
+          <DependentControls enabled={ed.showClicks()} label={t("Click effect")}>
             <Field label={t("Animation")} stack>
               <div class="look-cards four">
                 <For each={CLICK_EFFECTS()}>
@@ -2450,7 +2445,7 @@ function ClipPanel(props: {
                 onInput={(v) => ed.updateClickStyle({ opacity: v })}
               />
             </Field>
-          </Show>
+          </DependentControls>
           <Field label={t("Keystrokes")} description={t("Shortcuts you pressed appear as chips. Plain typing never shows")}>
             <Switch checked={ed.showKeys()} label={t("Keystrokes")} onChange={() => ed.toggleKeys()} />
           </Field>
@@ -2581,31 +2576,31 @@ function CaptionsSection() {
         <Field label={t("Show captions")} description={t("Hide them in the video but keep them, and the .srt file")}>
           <Switch checked={style().visible} label={t("Show captions")} onChange={(v) => c.updateStyle({ visible: v })} />
         </Field>
-        <Field label={t("Size")} stack>
-          <Slider
-            value={style().size}
-            min={CAPTION_MIN_SIZE}
-            max={CAPTION_MAX_SIZE}
-            step={0.0025}
-            disabled={!style().visible}
-            label={t("Caption size")}
-            format={(v) => (v < 0.037 ? t("Small") : v < 0.055 ? t("Medium") : t("Large"))}
-            onInput={(v) => c.updateStyle({ size: v })}
-          />
-        </Field>
-        <Field label={t("Position")} stack>
-          <Seg
-            full
-            value={style().position}
-            disabled={!style().visible}
-            label={t("Caption position")}
-            onChange={(v) => c.updateStyle({ position: v })}
-            options={[
-              { value: "bottom", label: t("Bottom") },
-              { value: "top", label: t("Top"), tip: t("Out of the way of subtitles a player adds") },
-            ]}
-          />
-        </Field>
+        <DependentControls enabled={style().visible} label={t("Show captions")}>
+          <Field label={t("Size")} stack>
+            <Slider
+              value={style().size}
+              min={CAPTION_MIN_SIZE}
+              max={CAPTION_MAX_SIZE}
+              step={0.0025}
+              label={t("Caption size")}
+              format={(v) => (v < 0.037 ? t("Small") : v < 0.055 ? t("Medium") : t("Large"))}
+              onInput={(v) => c.updateStyle({ size: v })}
+            />
+          </Field>
+          <Field label={t("Position")} stack>
+            <Seg
+              full
+              value={style().position}
+              label={t("Caption position")}
+              onChange={(v) => c.updateStyle({ position: v })}
+              options={[
+                { value: "bottom", label: t("Bottom") },
+                { value: "top", label: t("Top"), tip: t("Out of the way of subtitles a player adds") },
+              ]}
+            />
+          </Field>
+        </DependentControls>
       </Show>
       <div class="cap-actions">
         <button

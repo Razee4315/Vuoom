@@ -317,6 +317,8 @@ struct Active {
     /// Whether the real pointer is being captured, and whether the take gets a re-drawn one.
     pointer_captured: bool,
     smooth_cursor: bool,
+    /// Nominal rate selected when this recording began, even on a still desktop.
+    capture_fps: u32,
 }
 
 #[derive(Default)]
@@ -599,7 +601,7 @@ impl Session {
         track: CameraTrack,
         start_qpc: i64,
     ) {
-        let cached_fps = recorded_fps(store.recs(), self.clock);
+        let cached_fps = legacy_rate_estimate(project.source.fps, store.recs(), self.clock);
         let clip_rev = self.next_clip_rev();
         self.cancel_estimate();
         {
@@ -1133,15 +1135,16 @@ impl Session {
 
         // Persist a minimal manifest up front so a hard crash mid-recording leaves a
         // *detectable* session, recovery keys off `project.json` existing. The real
-        // dimensions/fps/duration are rebuilt from the incrementally-written frame index at
+        // dimensions and duration are rebuilt from the incrementally-written frame index at
         // recover time (see `recover_session`); this placeholder just has to parse. Without
         // it, a crash before stop would strand the on-disk frames with nothing to open them.
         let (rw, rh) = region.map_or((0, 0), |r| (r.w, r.h));
+        let capture_fps = self.pending_fps.load(Ordering::Relaxed);
         let mut placeholder = Project::new(SourceInfo {
             path: String::new(),
             width: rw,
             height: rh,
-            fps: 0.0,
+            fps: f64::from(capture_fps),
             duration: 0.0,
         });
         // A recovered take must still know its pointer was hidden and re-drawn, and start out
@@ -1166,7 +1169,7 @@ impl Session {
         let pointer_captured = self.pending_cursor.load(Ordering::Relaxed);
         let smooth_cursor = self.pending_smooth.load(Ordering::Relaxed);
         let opts = CaptureOptions {
-            max_fps: self.pending_fps.load(Ordering::Relaxed),
+            max_fps: capture_fps,
             cursor: pointer_captured,
         };
         let crop = match &window {
@@ -1331,6 +1334,7 @@ impl Session {
             hides_panel,
             pointer_captured,
             smooth_cursor,
+            capture_fps,
             screen_height: monitor.as_ref().map_or(0, |m| m.h),
         });
         Ok(())
@@ -1480,7 +1484,9 @@ impl Session {
             ..ZoomConfig::default()
         };
         let zooms = plan_zooms(&events, duration, &cfg);
-        let fps = recorded_fps(store.recs(), self.clock).unwrap_or(60.0);
+        // Unchanged pixels produce no frames. Keep the requested timeline cadence
+        // for smooth pointer and zoom animation, even if the desktop barely changed.
+        let fps = f64::from(session.capture_fps);
         let track = simulate(&events, &zooms, duration, fps.max(1.0), &cfg);
 
         let mut project = Project::new(SourceInfo {
@@ -1659,7 +1665,7 @@ impl Session {
             "The added take's camera isn't shown: a clip has one camera track.".to_string()
         });
         let result = summary(&project, joined.len());
-        let cached_fps = recorded_fps(joined.recs(), self.clock);
+        let cached_fps = legacy_rate_estimate(project.source.fps, joined.recs(), self.clock);
         let clip_rev = self.next_clip_rev();
         let mut merged = Edited {
             frames: Some(Arc::new(joined)),
@@ -4665,7 +4671,7 @@ impl Session {
         crate::camera::recover(&dir, &mut project, start_qpc);
 
         // A take recovered from a hard crash carries only the startup placeholder manifest,
-        // no real dimensions/fps/duration (and no post-processed events/zooms). Rebuild the
+        // no real dimensions or duration (and no post-processed events/zooms). Rebuild the
         // source metadata from the frames that survived so the clip is actually openable. A
         // cleanly stopped session already has these filled in, so leave those untouched.
         if project.source.duration <= 0.0 || project.source.width == 0 {
@@ -4673,7 +4679,10 @@ impl Session {
             project.source.width = first.w;
             project.source.height = first.h;
             project.source.duration = duration;
-            project.source.fps = recorded_fps(store.recs(), self.clock).unwrap_or(60.0);
+            // Older crash manifests lacked the recording rate.
+            if project.source.fps <= 0.0 {
+                project.source.fps = recorded_fps(store.recs(), self.clock).unwrap_or(60.0);
+            }
         }
 
         let track = simulate(
@@ -4788,8 +4797,17 @@ fn scaled_dims(out_w: u32, out_h: u32, max_w: Option<u32>, even: bool) -> (u32, 
     }
 }
 
-/// Recording length (s) implied by the stored frames' QPC span. Rebuilds the source
-/// duration when recovering a crashed take whose manifest is only the startup placeholder.
+/// Normal recording rates are explicit. Re-estimate only for older projects
+/// whose frame counts or timings produced a nonstandard rate. Uneven refresh
+/// intervals must not promote a 24 fps recording to a 30 fps export.
+fn legacy_rate_estimate(fps: f64, recs: &[FrameRec], clock: Clock) -> Option<f64> {
+    if matches!(fps, 24.0 | 30.0 | 60.0) {
+        None
+    } else {
+        recorded_fps(recs, clock)
+    }
+}
+
 /// The frame rate a take was recorded at, from the gaps between its frames.
 ///
 /// Frames only arrive when the screen changes, so dividing the count by the length says how
@@ -4811,6 +4829,8 @@ fn recorded_fps(recs: &[FrameRec], clock: Clock) -> Option<f64> {
     Some((1.0 / gap).round().clamp(1.0, 240.0))
 }
 
+/// Recording length (s) implied by the stored frames' QPC span. Rebuilds the source
+/// duration when recovering a crashed take whose manifest is only the startup placeholder.
 fn store_duration(store: &FrameStore, clock: Clock) -> f64 {
     match (store.recs().first(), store.recs().last()) {
         (Some(a), Some(b)) => clock.seconds_between(a.qpc, b.qpc),
@@ -5857,6 +5877,16 @@ mod tests {
             len: 16,
             flags: 0,
         }
+    }
+
+    #[test]
+    fn explicit_capture_rates_survive_sparse_frames_and_refresh_jitter() {
+        let clock = Clock::new();
+        let sparse = [rec(0), rec(clock.freq() * 2)];
+        let fast_pair = [rec(0), rec(clock.freq() / 30)];
+        assert_eq!(legacy_rate_estimate(60.0, &sparse, clock), None);
+        assert_eq!(legacy_rate_estimate(24.0, &fast_pair, clock), None);
+        assert_eq!(legacy_rate_estimate(2.0, &fast_pair, clock), Some(30.0));
     }
 
     #[test]

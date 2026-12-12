@@ -3942,6 +3942,7 @@ export function createEditor() {
   // Remembered while the pointer is off, so switching it back on restores the last look
   // (the one last chosen in any take, when this take has none of its own yet).
   let lastCursor: CursorStyle = prefs.pointerLook() ?? DEFAULT_CURSOR;
+  const pointerSettings = () => cursorStyle() ?? lastCursor;
   // ── webcam bubble ──────────────────────────────────────────────────────────────
   const [cameraOverlay, setCameraOverlay] = createSignal<CameraOverlay | null>(null);
   const cameraSync = createSyncSlot<CameraOverlay>();
@@ -3987,17 +3988,17 @@ export function createEditor() {
     if (cur) lastCursor = cur;
     applyCursor(cur ? null : lastCursor);
   };
-  const setCursorSize = (size: number) => applyCursor({ ...(cursorStyle() ?? lastCursor), size });
-  const setCursorSmoothing = (smoothing: number) => applyCursor({ ...(cursorStyle() ?? lastCursor), smoothing });
-  const setCursorHideIdle = (hide_idle: boolean) => applyCursor({ ...(cursorStyle() ?? lastCursor), hide_idle });
+  const setCursorSize = (size: number) => applyCursor({ ...pointerSettings(), size });
+  const setCursorSmoothing = (smoothing: number) => applyCursor({ ...pointerSettings(), smoothing });
+  const setCursorHideIdle = (hide_idle: boolean) => applyCursor({ ...pointerSettings(), hide_idle });
   /** The pointer's color as "#rrggbb", or null for the classic white pointer. */
   const setCursorColor = (hex: string | null) => {
     const c = hex ? hexRgb(hex) : null;
-    applyCursor({ ...(cursorStyle() ?? lastCursor), color: c ? [c.r, c.g, c.b] : null });
+    applyCursor({ ...pointerSettings(), color: c ? [c.r, c.g, c.b] : null });
   };
-  const setCursorHalo = (halo: boolean) => applyCursor({ ...(cursorStyle() ?? lastCursor), halo });
-  const setCursorOpacity = (opacity: number) => applyCursor({ ...(cursorStyle() ?? lastCursor), opacity });
-  const setCursorShadow = (shadow: boolean) => applyCursor({ ...(cursorStyle() ?? lastCursor), shadow });
+  const setCursorHalo = (halo: boolean) => applyCursor({ ...pointerSettings(), halo });
+  const setCursorOpacity = (opacity: number) => applyCursor({ ...pointerSettings(), opacity });
+  const setCursorShadow = (shadow: boolean) => applyCursor({ ...pointerSettings(), shadow });
 
   // The pointer picture as the inspector shows it (a small preview and its size), read
   // again whenever the picture's file changes. Null while there is none or it can't be read.
@@ -4006,7 +4007,8 @@ export function createEditor() {
   let shownPicturePath: string | null = null;
   createEffect(() => {
     const path = pointerPicturePath();
-    if (path === shownPicturePath) return;
+    // Keep the existing thumbnail while disabled without reading a file on startup.
+    if (path === shownPicturePath || (!path && pointerSettings().image?.path === shownPicturePath)) return;
     shownPicturePath = path;
     setPointerPicture(null);
     if (!path) return;
@@ -4027,9 +4029,10 @@ export function createEditor() {
     try {
       // Read it first: a file that isn't a picture is refused before anything changes.
       const pic = await invoke<PointerPicture>("pointer_picture", { path });
+      if (!hasClip() || !cursorStyle()) return;
       shownPicturePath = path;
       setPointerPicture(pic);
-      applyCursor({ ...(cursorStyle() ?? lastCursor), look: "image", image: { path, hotspot: [0, 0] } });
+      applyCursor({ ...pointerSettings(), look: "image", image: { path, hotspot: [0, 0] } });
       setStatus(t("Pointer: your picture. Click it in the Pointer panel to set where it points."));
     } catch (e) {
       toast(t("Couldn't use that picture: {why}", { why: friendlyError(e) }), "error");
@@ -4037,7 +4040,7 @@ export function createEditor() {
   };
   /** Vuoom's pointer, a dot, or your picture (asked for when there is none yet). */
   const setCursorLook = (look: PointerLook) => {
-    const cur = cursorStyle() ?? lastCursor;
+    const cur = pointerSettings();
     if (look === "image" && !cur.image) {
       void chooseCursorPicture();
       return;
@@ -4046,7 +4049,7 @@ export function createEditor() {
   };
   /** Where the picture points, as fractions of its width and height. */
   const setCursorHotspot = (x: number, y: number) => {
-    const cur = cursorStyle() ?? lastCursor;
+    const cur = pointerSettings();
     if (!cur.image) return;
     applyCursor({ ...cur, image: { ...cur.image, hotspot: [clamp01(x), clamp01(y)] } });
   };
@@ -4738,7 +4741,7 @@ export function createEditor() {
   // Virtualized ruler ticks: render only the visible viewport window + overscan so a 1-hour
   // recording zoomed to 200 px/s renders ~150 ticks instead of 36,001 DOM nodes, and cache
   // the rendered index window so micro-scrolls inside the overscan reuse the same array.
-  type TickMark = { t: number; major: boolean; mid: boolean };
+  type TickMark = { t: number; label: string; mid: boolean };
   const EMPTY_TICKS: TickMark[] = [];
   let tickCache: { d: number; major: number; minor: number; iStart: number; iEnd: number; list: TickMark[] } | null =
     null;
@@ -4787,13 +4790,17 @@ export function createEditor() {
       return tickCache.list;
     }
     const out: TickMark[] = [];
+    const decimals = major === 0.25 ? 2 : major === 0.5 ? 1 : 0;
     for (let i = iStart; i <= iEnd; i++) {
       const t = i * minor;
       const ratio = t / major;
       const isMajor = Math.abs(ratio - Math.round(ratio)) < 1e-6;
       const frac = ((t % major) + major) % major;
       const isMid = !isMajor && Math.abs(frac - major / 2) < minor / 8;
-      out.push({ t, major: isMajor, mid: isMid });
+      // Derive labels from the exact major interval, avoiding float drift at minute boundaries.
+      const time = Math.round(ratio) * major;
+      const label = isMajor ? fmt(time) + (decimals ? (time % 1).toFixed(decimals).slice(1) : "") : "";
+      out.push({ t, label, mid: isMid });
     }
     tickCache = { d, major, minor, iStart, iEnd, list: out };
     return out;
@@ -5408,6 +5415,7 @@ export function createEditor() {
     onCaptionCancel,
     frameCaption,
     cursorStyle,
+    pointerSettings,
     cameraOverlay,
     updateCamera,
     pointerCaptured,

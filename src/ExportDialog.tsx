@@ -138,6 +138,14 @@ export function ExportDialog(props: {
   const sliderMax = () => Math.max(400, Math.ceil(widest() / WIDTH_STEP) * WIDTH_STEP);
   /** The width the export really gets: never wider than the take. */
   const outWidth = () => Math.min(width(), widest());
+  // Match scaled_dims in the encoder, which rounds both MP4 sides down to even
+  // pixels after scaling. Keep the unrounded width for the export request.
+  const outputSide = (n: number) => format() === "mp4" ? Math.max(2, n - (n % 2)) : Math.max(1, n);
+  const outputWidth = () => outputSide(outWidth());
+  const height = () => {
+    const { width: w, height: h } = full();
+    return outputSide(Math.round(h > 0 ? (outWidth() * h) / w : outWidth() / (props.aspect || 16 / 9)));
+  };
 
   let dialogEl: HTMLDivElement | undefined;
 
@@ -148,8 +156,7 @@ export function ExportDialog(props: {
   const mp4Estimate = () => {
     const q = Math.min(100, Math.max(40, quality()));
     const base1080p30 = 2_600_000 + ((q - 40) / 60) * 11_900_000;
-    const h = Math.round(outWidth() / Math.max(props.aspect || 16 / 9, 0.2));
-    const pxScale = Math.max(0.05, (outWidth() * h) / (1920 * 1080)) ** 0.85;
+    const pxScale = Math.max(0.05, (outputWidth() * height()) / (1920 * 1080)) ** 0.85;
     const fpsScale = (Math.max(1, fps()) / 30) ** 0.75;
     const bits = base1080p30 * pxScale * fpsScale;
     // Plus the AAC soundtrack (192 kbps) when it's included.
@@ -250,12 +257,12 @@ export function ExportDialog(props: {
     }
   };
 
-  // Each format remembers its last settings; otherwise it starts on its Balanced preset.
+  // Preserve screen detail and cadence for a first MP4. Keep animations compact.
   const prefSlot = (f: ExportFormat) => (f === "gif" ? prefs.exportGif : f === "webp" ? prefs.exportWebp : prefs.exportMp4);
   const restore = (f: ExportFormat) => {
     const s = prefSlot(f)();
     if (!s) {
-      applyPreset("readme");
+      applyPreset(f === "mp4" ? "hq" : "readme");
       return;
     }
     // A named preset means what it means for THIS take; only Custom keeps its numbers.
@@ -506,7 +513,6 @@ export function ExportDialog(props: {
   };
   const sizeText = () =>
     estimate() === null ? t("Estimating…") : estimate()! < 0 ? t("Unavailable") : `≈ ${fmtBytes(estimate()!)}`;
-  const height = () => Math.round(outWidth() / Math.max(props.aspect || 16 / 9, 0.2));
 
   return (
     <div class="modal-backdrop" onClick={() => !busy() && props.onClose()}>
@@ -600,6 +606,9 @@ export function ExportDialog(props: {
                 <Icon name={advanced() ? "chevronDown" : "chevronRight"} size={14} />
                 {t("Advanced options")}
               </button>
+              <span class="export-output tabular">
+                {t("Output")} · {outputWidth()} × {height()} · {fps()} fps
+              </span>
               <div id="export-settings" hidden={!advanced()}>
                 <div class="export-controls">
                   <Field label={t("Frame rate")}>
@@ -623,7 +632,7 @@ export function ExportDialog(props: {
                       max={sliderMax()}
                       step={WIDTH_STEP}
                       label={t("Max width")}
-                      format={(v) => (v >= widest() ? t("{width}px (full size)", { width: widest() }) : `${v}px`)}
+                      format={(v) => (v >= widest() ? t("{width}px (full size)", { width: outputSide(widest()) }) : `${v}px`)}
                       onInput={(v) => {
                         setWidth(v);
                         setPreset("custom");
@@ -697,9 +706,6 @@ export function ExportDialog(props: {
                       </button>
                     </div>
                   </Show>
-                  <span class="export-output tabular">
-                    {t("Output")} · {outWidth()} × {height()} · {fps()} fps
-                  </span>
                 </div>
               </div>
             </div>

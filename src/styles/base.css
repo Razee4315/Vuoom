@@ -657,6 +657,30 @@
     padding: 0 14px 14px;
   }
 
+  .dependent-controls {
+    display: flex;
+    flex-direction: column;
+    gap: inherit;
+    min-inline-size: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+  .dependent-controls:disabled {
+    cursor: not-allowed;
+    filter: grayscale(1);
+  }
+  .dependent-controls:disabled > * {
+    pointer-events: none;
+  }
+  .dependent-controls:disabled .field-control,
+  .dependent-controls:disabled > :not(.field) {
+    opacity: 0.65;
+  }
+  .dependent-controls:disabled .slider.disabled {
+    opacity: 1;
+  }
+
   .field {
     display: flex;
     flex-wrap: wrap;

@@ -313,6 +313,16 @@ export function Section(props: {
   );
 }
 
+/** Keep a feature's settings in place while its switch is off. Native disabled
+ * fieldsets also exclude nested buttons and inputs from keyboard navigation. */
+export function DependentControls(props: { enabled: boolean; label: string; children: JSX.Element }): JSX.Element {
+  return (
+    <fieldset class="dependent-controls" aria-label={props.label} disabled={!props.enabled}>
+      {props.children}
+    </fieldset>
+  );
+}
+
 /** One labelled property row: associated label (when `forId` provided), optional description/error, and control. */
 export function Field(props: {
   label: string;

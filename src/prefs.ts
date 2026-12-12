@@ -113,7 +113,7 @@ export const prefs = {
   /** What every new take starts with (each can be changed per clip in the editor). */
   newClicks: persisted<boolean>("new-clicks", true),
   newKeys: persisted<boolean>("new-keys", true),
-  newFrame: persisted<"none" | "subtle" | "studio">("new-frame", "subtle"),
+  newFrame: persisted<"none" | "subtle" | "studio">("new-frame", "none"),
   newDenoise: persisted<boolean>("new-denoise", true),
   /**
    * The smooth pointer's look and the click style last chosen in the editor: new takes

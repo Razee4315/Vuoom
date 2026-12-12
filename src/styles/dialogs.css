@@ -779,8 +779,17 @@
     color: var(--ink-text);
   }
   .export-advanced {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    column-gap: var(--s-2);
     border-top: 1px solid var(--hairline);
     padding-top: var(--s-2);
+  }
+  .export-advanced > #export-settings {
+    flex: 0 0 100%;
+    min-width: 0;
   }
   .export-advanced > .btn {
     padding: 0 var(--s-1);
@@ -821,7 +830,7 @@
     color: var(--text-2);
   }
   .export-output {
-    align-self: end;
+    margin-inline-start: auto;
     color: var(--muted);
     font-size: var(--fs-sm);
   }

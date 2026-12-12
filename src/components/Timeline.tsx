@@ -438,10 +438,10 @@ export default function Timeline() {
                 <div class="tl-ruler">
                   <Index each={ed.tickMarks()}>
                     {(m) => (
-                      <span class="tl-tick" classList={{ major: m().major, mid: m().mid }} style={{ left: `${ed.pct(m().t)}%` }}>
+                      <span class="tl-tick" classList={{ major: !!m().label, mid: m().mid }} style={{ left: `${ed.pct(m().t)}%` }}>
                         <i />
-                        <Show when={m().major}>
-                          <b>{fmt(m().t)}</b>
+                        <Show when={m().label}>
+                          <b>{m().label}</b>
                         </Show>
                       </span>
                     )}

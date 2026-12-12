@@ -44,7 +44,6 @@ type StudioPreset = {
   meta: string;
   fps: number;
   autoZoom: boolean;
-  frame: "none" | "subtle" | "studio";
   clicks: boolean;
   keys: boolean;
   cursor: ReturnType<typeof prefs.cursorMode>;
@@ -53,30 +52,27 @@ type StudioPreset = {
 const STUDIO_PRESETS = (): StudioPreset[] => [
   {
     label: t("Product demo"),
-    meta: t("60 fps · Auto zoom · Subtle"),
+    meta: t("60 fps · Auto zoom · Clicks"),
     fps: 60,
     autoZoom: true,
-    frame: "subtle",
     clicks: true,
     keys: false,
     cursor: "smooth",
   },
   {
     label: t("Bug report"),
-    meta: t("30 fps · Clicks · No frame"),
+    meta: t("30 fps · Clicks · Keys"),
     fps: 30,
     autoZoom: false,
-    frame: "none",
     clicks: true,
     keys: true,
     cursor: "smooth",
   },
   {
     label: t("Walkthrough"),
-    meta: t("60 fps · Keys · Studio"),
+    meta: t("60 fps · Auto zoom · Keys"),
     fps: 60,
     autoZoom: true,
-    frame: "studio",
     clicks: true,
     keys: true,
     cursor: "smooth",
@@ -87,7 +83,6 @@ function CapturePresets() {
   const active = (p: StudioPreset) =>
     prefs.captureFps() === p.fps &&
     prefs.recordAutoZoom() === p.autoZoom &&
-    prefs.newFrame() === p.frame &&
     prefs.newClicks() === p.clicks &&
     prefs.newKeys() === p.keys &&
     prefs.cursorMode() === p.cursor;
@@ -95,7 +90,6 @@ function CapturePresets() {
   const apply = (p: StudioPreset) => {
     prefs.captureFps.set(p.fps);
     prefs.recordAutoZoom.set(p.autoZoom);
-    prefs.newFrame.set(p.frame);
     prefs.newClicks.set(p.clicks);
     prefs.newKeys.set(p.keys);
     prefs.cursorMode.set(p.cursor);

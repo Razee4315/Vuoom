@@ -51,6 +51,20 @@ fn update_interval(max_fps: u32) -> MinimumUpdateIntervalSettings {
     MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(interval))
 }
 
+/// WGC SystemRelativeTime shares QPC's epoch but counts 100 ns ticks. Use the
+/// same clock for sampling and playback, falling back to arrival time if the
+/// timestamp is missing or implausible. Wide math avoids overflow on long uptimes.
+fn admit_frame(pacer: &mut FramePacer, stamp: Option<i64>, now: i64, freq: i64) -> Option<i64> {
+    let freq = i128::from(freq);
+    let qpc = stamp
+        .filter(|&ts| ts > 0)
+        .map(|ts| i128::from(ts) * freq / 10_000_000)
+        .filter(|&t| (t - i128::from(now)).abs() < freq)
+        .and_then(|t| i64::try_from(t).ok())
+        .unwrap_or(now);
+    pacer.admit(qpc).then_some(qpc)
+}
+
 struct Handler {
     tx: SyncSender<CapturedFrame>,
     clock: Clock,
@@ -107,30 +121,13 @@ impl GraphicsCaptureApiHandler for Handler {
         }
         let width = frame.width();
         let height = frame.height();
-        // Prefer WGC's SystemRelativeTime (the frame's real capture instant) over the callback
-        // arrival time, so frames align tightly with input events. SystemRelativeTime shares the
-        // QueryPerformanceCounter epoch but is expressed in 100 ns ticks, so rescale to raw QPC
-        // ticks: qpc = ticks * freq / 10_000_000 (i128 avoids overflow on long uptimes).
-        //
-        // Defensive: if the timestamp is missing or lands implausibly far from `now` (i.e. it is
-        // NOT on the QPC axis we assume, a wrong-epoch conversion would poison every frame
-        // time), fall back to the callback time. `now` here is the capture instant to within the
-        // WGC→callback latency, so a sane frame time is at most ~1 s away.
+        // Pace before GPU readback. A late callback can arrive right beside the next
+        // one even when the compositor captured both frames a full interval apart.
         let now = self.clock.now();
-        // Not due yet: leave the frame on the GPU. Asking for its buffer is what copies it.
-        if !self.pacer.admit(now) {
+        let stamp = frame.timestamp().ok().map(|ts| ts.Duration);
+        let Some(qpc) = admit_frame(&mut self.pacer, stamp, now, self.clock.freq()) else {
             return Ok(());
-        }
-        let freq = i128::from(self.clock.freq());
-        let qpc = frame
-            .timestamp()
-            .ok()
-            // 100 ns ticks → raw QPC ticks. Stay in i128 through the sanity check so a
-            // wrong-epoch value can never overflow the i64 subtraction below.
-            .map(|ts| (i128::from(ts.Duration) * freq) / 10_000_000)
-            .filter(|&t| (t - i128::from(now)).abs() < freq)
-            .map(|t| t as i64)
-            .unwrap_or(now);
+        };
         let (x, y, w, h) = self
             .crop
             .map_or((0, 0, width, height), |r| clamp_region(r, width, height));
@@ -370,5 +367,31 @@ pub(crate) fn run(
             run_monitor(out, stop, crop, name.as_deref(), opts, ready)
         }
         CaptureSource::Window { hwnd } => run_window(out, stop, crop, *hwnd, opts, ready),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_callbacks_keep_evenly_spaced_frames_and_skip_early_refreshes() {
+        let mut pacer = FramePacer::new(60, 60_000);
+        let mut frame = |stamp, now| admit_frame(&mut pacer, Some(stamp), now, 60_000);
+        assert_eq!(frame(10_000_000, 60_920), Some(60_000));
+        assert_eq!(frame(10_166_667, 61_010), Some(61_000));
+        assert_eq!(frame(10_250_000, 61_990), None);
+        assert_eq!(frame(10_333_334, 62_020), Some(62_000));
+    }
+
+    #[test]
+    fn unusable_timestamps_fall_back_to_arrival_time() {
+        let mut pacer = FramePacer::new(30, 60_000);
+        assert_eq!(admit_frame(&mut pacer, None, 1000, 60_000), Some(1000));
+        assert_eq!(admit_frame(&mut pacer, Some(0), 3000, 60_000), Some(3000));
+        assert_eq!(
+            admit_frame(&mut pacer, Some(i64::MAX), 5000, 60_000),
+            Some(5000)
+        );
     }
 }

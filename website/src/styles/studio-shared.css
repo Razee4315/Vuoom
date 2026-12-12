@@ -5,6 +5,31 @@ html {
 html.menu-open {
   overflow: hidden;
 }
+.seg-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+  padding: var(--s-1);
+  border-radius: var(--r-ui);
+  background: var(--ground-well);
+  border: var(--hair) solid var(--rule);
+}
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-1) var(--s-3);
+  min-height: 36px;
+  font-size: var(--step--1);
+  font-weight: 520;
+  color: var(--ink-2);
+  border-radius: var(--r-chip);
+}
+.seg-btn:hover { color: var(--ink); }
+.seg-btn[aria-checked='true'] {
+  background: var(--ink);
+  color: var(--ground);
+}
 html.motion [data-reveal] {
   opacity: 1;
   transform: none;

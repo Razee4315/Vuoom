@@ -108,7 +108,16 @@ const fullTitle = path === '/' ? meta.title : `${meta.title} | Vuoom`;
         d.classList.add('js');
         var savedTheme = null;
         try { savedTheme = localStorage.getItem('vuoom-theme'); } catch (e) {}
-        var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark';
+        // A direct design link works even when storage is unavailable.
+        var designs = ['minimal', 'computer', 'orbit'];
+        var artwork = new URLSearchParams(location.search).get('design');
+        try {
+          if (designs.includes(artwork)) localStorage.setItem('vuoom-artwork', artwork);
+          else artwork = localStorage.getItem('vuoom-artwork');
+        } catch (e) {}
+        d.dataset.artwork = designs.includes(artwork) ? artwork : 'minimal';
+        var defaultTheme = d.dataset.artwork === 'minimal' ? 'light' : 'dark';
+        var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : defaultTheme;
         d.dataset.theme = theme;
         var tc = document.querySelector('meta[name="theme-color"]');
         if (tc) tc.setAttribute('content', theme === 'light' ? '#f4f0e8' : '#110f0e');

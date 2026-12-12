@@ -22,13 +22,11 @@ const PILLS: Pill[] = [
 ---
 <section class="rib-sec" aria-label="Vuoom shipped capabilities">
   <div class="rib-track-wrap">
-    <div class="rib-track rib-track--left">
-      {[...PILLS, ...PILLS].map((p, idx) => (
+    <div class="rib-track">
+      {PILLS.map((p) => (
         <a
           class:list={['rib-pill', p.accent && `rib-pill--${p.accent}`]}
           href={url(p.href)}
-          aria-hidden={idx >= PILLS.length ? 'true' : undefined}
-          tabindex={idx >= PILLS.length ? -1 : undefined}
         >
           <span class="rib-card__dot" aria-hidden="true"></span>
           <span>{p.title}</span>

@@ -52,7 +52,7 @@ export function initNav() {
   sheet.addEventListener('click', (e) => {
     if ((e.target as HTMLElement).closest('a')) setOpen(false);
   });
-  window.matchMedia('(min-width: 721px)').addEventListener('change', (e) => {
+  window.matchMedia('(min-width: 821px)').addEventListener('change', (e) => {
     if (e.matches && !sheet.hidden) setOpen(false);
   });
 }

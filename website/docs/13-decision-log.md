@@ -133,3 +133,19 @@ section height while preserving the small interactive objects and scroll shrink.
 ## 2026-11-25: Tungsten Darkroom redesign & `gpt-6.2-astra` Cut-Paper Graphics (ADR-018)
 
 Co-designed with GPT-6.2 Sol (`codex`) and art-directed with `gpt-6.2-astra` to replace Paper Cut and dummy mock-bar screenshots with **Tungsten Darkroom** (dark default `#110F0E` paired with Daylight Archival Studio `#F4F0E8`), 13 bespoke `gpt-6.2-astra` tactile layered cut-paper screen-recording graphics, minimalist wallpapers, and theme-matched plates (`website/tools/`), zero purple, Windows + macOS v2.2.0 positioning, and six interactive product proofs (Projection Gate spring playground, Capability Ribbon, Screening Room + Before/After wipe, Pointer & Click FX Lab, Studio Finisher with 5 in-app themes & 7 backdrops, RNNoise Voice/Captions panel, and Export Size Estimator). See `docs/17-tungsten-darkroom-redesign.md`.
+
+## 2026-12-12 · ADR-019 · Orbit hero
+
+The opening viewport now demonstrates click-to-zoom on a spacewalk. The camera frame, typography and playback controls stay separate from the artwork so they remain legible on phones and usable from the keyboard. The camera moves only on request. The launch film and recordings below the hero show the actual app. A single theme-specific WebP supplies both the surrounding sky and the camera crop. This supersedes the centered hero and automatic motion in ADR-018.
+
+## 2026-12-12 · ADR-020 · Selectable homepage artwork
+
+The footer offers Computer and Astronaut, with Computer as the default. The artwork choice persists independently of the lighting preference. The browser loads the selected scene and lighting combination, and the camera targets details specific to that image.
+
+## 2026-12-12 · ADR-021 · Minimal homepage
+
+The footer now selects a complete homepage design. Minimal opens in Daylight for first-time visitors and pairs the recording shortcut with a short walkthrough. Computer and Astronaut retain the full interactive studio. Each footer link opens the selected design directly using the design query parameter. The selection persists under the existing vuoom-artwork key, independently of any explicit lighting choice. Only the active layout initializes its interactive content.
+
+## 2026-12-12 · ADR-022 · Product demo
+
+All three homepage designs open the same 42-second demo. The player selects a portrait or landscape cut when opened, so neither video downloads on initial page load. The press kit includes both videos, covers and the Afterglow soundtrack. The original launch film stays on the download page.

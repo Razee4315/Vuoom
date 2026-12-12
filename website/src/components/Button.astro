@@ -6,7 +6,7 @@ import { url } from '../lib/site';
 interface Props {
   href?: string;
   type?: 'button' | 'submit';
-  variant?: 'primary' | 'secondary' | 'ghost';
+  variant?: 'primary' | 'secondary' | 'ghost' | 'solid';
   icon?: 'github' | 'star' | 'arrow' | 'download' | 'external' | 'windows' | 'apple' | 'play' | 'film';
   size?: 'md' | 'lg';
   class?: string;
@@ -60,11 +60,6 @@ const target = href ? url(href) : undefined;
     font-size: 0.9375rem;
     letter-spacing: var(--track-sub);
     white-space: nowrap;
-    transition:
-      transform var(--dur-control) var(--ease-studio),
-      background-color var(--dur-hover) var(--ease-studio),
-      box-shadow var(--dur-hover) var(--ease-studio),
-      border-color var(--dur-hover) var(--ease-studio);
     -webkit-tap-highlight-color: transparent;
   }
   .btn--lg {
@@ -82,13 +77,14 @@ const target = href ? url(href) : undefined;
       inset 0 1px 0 rgb(255 245 235 / 0.28),
       0 12px 32px -12px var(--rec-glow);
   }
+  .btn--solid {
+    background: var(--button-ink, var(--ink));
+    color: var(--button-ground, var(--ground));
+  }
   .btn--secondary {
     color: var(--ink);
-    background: var(--ground-glass);
-    border: var(--hair) solid var(--rule-strong);
-    box-shadow: inset 0 1px 0 var(--rim);
-    backdrop-filter: blur(14px);
-    -webkit-backdrop-filter: blur(14px);
+    background: var(--button-surface, var(--ground-well));
+    border: var(--hair) solid var(--button-line, var(--rule-strong));
   }
   .btn--ghost {
     color: var(--ink-2);
@@ -101,7 +97,6 @@ const target = href ? url(href) : undefined;
     border-radius: var(--r-pill);
     background: var(--on-rec);
     box-shadow: 0 0 0 3px rgb(255 245 235 / 0.24);
-    transition: box-shadow var(--dur-hover) var(--ease-studio);
   }
   .btn__roll {
     position: relative;
@@ -111,7 +106,6 @@ const target = href ? url(href) : undefined;
   }
   .btn__label {
     grid-area: 1 / 1;
-    transition: transform var(--dur-hover) var(--ease-studio);
   }
   .btn__label--dup {
     transform: translateY(115%);
@@ -119,12 +113,20 @@ const target = href ? url(href) : undefined;
   :global(.btn__icon) {
     flex: none;
   }
-  @media (hover: hover) {
-    .btn:hover .btn__label {
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-motion="reduced"])) .btn__label {
+      transition: transform var(--dur-hover) var(--ease-studio);
+    }
+    :global(:root:not([data-motion="reduced"])) .btn:hover .btn__label {
       transform: translateY(-115%);
     }
-    .btn:hover .btn__label--dup {
+    :global(:root:not([data-motion="reduced"])) .btn:hover .btn__label--dup {
       transform: translateY(0);
+    }
+  }
+  @media (hover: hover) {
+    .btn--solid:hover {
+      background: color-mix(in srgb, var(--button-ink, var(--ink)) 87%, var(--button-ground, var(--ground)));
     }
     .btn--primary:hover {
       background: var(--rec);

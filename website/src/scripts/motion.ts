@@ -4,37 +4,11 @@ gsap.registerPlugin(ScrollTrigger);
 
 // Choreography scoped strictly inside gsap.matchMedia(). Content remains visible under reduced motion or no-JS.
 export async function initMotion() {
+  if (document.documentElement.dataset.motion === 'reduced') return;
   await document.fonts.ready;
   const media = gsap.matchMedia();
 
   media.add('(prefers-reduced-motion: no-preference)', () => {
-    // 1. Hero entrance stagger
-    const heroEls = [...document.querySelectorAll<HTMLElement>('[data-hero-anim]')];
-    if (heroEls.length) {
-      gsap.from(heroEls, {
-        opacity: 0,
-        y: 22,
-        duration: 0.78,
-        stagger: 0.08,
-        ease: 'power3.out',
-        clearProps: 'opacity,transform',
-      });
-    }
-
-    const heroOptics = [...document.querySelectorAll<HTMLElement>('.pg-optic')];
-    if (heroOptics.length) {
-      gsap.from(heroOptics, {
-        opacity: 0,
-        y: 26,
-        scale: 0.94,
-        duration: 0.95,
-        delay: 0.22,
-        stagger: 0.14,
-        ease: 'power3.out',
-        clearProps: 'opacity,scale',
-      });
-    }
-
     // 2. Silky scroll-triggered reveals
     const revealEls = [...document.querySelectorAll<HTMLElement>('[data-reveal]')];
     revealEls.forEach((el) => {
@@ -76,7 +50,7 @@ export async function initMotion() {
     // 4. Subtle scrubbed depth parallax on artwork & backdrops
     const parallaxEls = [...document.querySelectorAll<HTMLElement>('[data-parallax-scroll]')];
     parallaxEls.forEach((el) => {
-      const isPlate = el.classList.contains('pg-hero__plates') || el.classList.contains('close-bg');
+      const isPlate = el.classList.contains('close-bg');
       gsap.fromTo(
         el,
         isPlate ? { yPercent: -3 } : { y: 14 },

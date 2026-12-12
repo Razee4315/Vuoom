@@ -1,13 +1,17 @@
 ---
-// The launch film with a custom player: a big play button on the poster, then a quiet
+// The film player has a big play button on the poster, then a quiet
 // control bar (play, scrubber, time, sound, fullscreen) that hides while you watch.
 // Keyboard: Space or K plays, arrows seek 5 s, M mutes, F goes fullscreen.
 import { url } from '../lib/site';
 
 interface Props {
   class?: string;
+  promo?: boolean;
 }
-const { class: cls } = Astro.props;
+const { class: cls, promo = false } = Astro.props;
+const duration = promo ? 42 : 117;
+const clock = promo ? '0:42' : '1:57';
+const title = promo ? 'Vuoom demo, 42 seconds' : 'Vuoom launch film, 1 minute 57 seconds';
 const icon = {
   play: '<path d="M7 4.6v10.8c0 .6.7 1 1.2.6l8.3-5.4a.7.7 0 0 0 0-1.2L8.2 4c-.5-.4-1.2 0-1.2.6z" fill="currentColor"/>',
   pause: '<rect x="5.5" y="4" width="3" height="12" rx="1" fill="currentColor"/><rect x="11.5" y="4" width="3" height="12" rx="1" fill="currentColor"/>',
@@ -22,17 +26,17 @@ const icon = {
     height="1080"
     playsinline
     preload="none"
-    poster={url('/media/launch-poster.jpg')}
-    aria-label="Vuoom launch film, 1 minute 57 seconds"
+    poster={promo ? undefined : url('/media/launch-poster.jpg')}
+    aria-label={title}
   >
-    <source src={url('/media/launch.mp4')} type="video/mp4" />
+    {!promo && <source src={url('/media/launch.mp4')} type="video/mp4" />}
   </video>
 
-  <button class="film__big" type="button" data-film-big aria-label="Play the Vuoom film, 1 minute 57 seconds">
+  <button class="film__big" type="button" data-film-big aria-label={`Play the ${title}`}>
     <span class="film__circle" aria-hidden="true">
       <svg width="30" height="30" viewBox="0 0 20 20" set:html={icon.play} />
     </span>
-    <span class="film__cap" aria-hidden="true">Watch the film <span class="film__len">1:57</span></span>
+    <span class="film__cap" aria-hidden="true">Watch the film <span class="film__len">{clock}</span></span>
   </button>
 
   <div class="film__bar" data-film-bar>
@@ -46,9 +50,9 @@ const icon = {
         <span class="film__buf" data-film-buf></span>
         <span class="film__fill" data-film-fill></span>
       </div>
-      <input class="film__seek" type="range" min="0" max="117" step="0.1" value="0" aria-label="Seek" data-film-seek />
+      <input class="film__seek" type="range" min="0" max={duration} step="0.1" value="0" aria-label="Seek" data-film-seek />
     </div>
-    <span class="film__time film__time--dur" data-film-dur>1:57</span>
+    <span class="film__time film__time--dur" data-film-dur>{clock}</span>
     <button class="film__btn" type="button" data-film-mute aria-label="Mute">
       <svg class="i-sound" width="20" height="20" viewBox="0 0 20 20" set:html={icon.sound} />
       <svg class="i-mute" width="20" height="20" viewBox="0 0 20 20" set:html={icon.mute} />
@@ -60,12 +64,13 @@ const icon = {
 </figure>
 
 <style>
-  .film { --ink: var(--paper); --ink-2: #cfcec3; --ink-3: #afafa3; }
   .film {
     position: relative;
+    container-type: inline-size;
+    color: var(--ink);
     border-radius: var(--r-frame);
     overflow: hidden;
-    background: #000;
+    background: var(--orbit-night);
     box-shadow:
       var(--shadow-stage),
       0 0 0 var(--hair) var(--rule);
@@ -74,6 +79,10 @@ const icon = {
     border-radius: 0;
     display: grid;
     place-items: center;
+  }
+  .film:fullscreen video {
+    max-height: 100dvh;
+    object-fit: contain;
   }
   video {
     display: block;
@@ -105,7 +114,6 @@ const icon = {
     box-shadow:
       0 0 0 10px rgb(229 72 77 / 0.18),
       0 20px 50px -10px rgb(229 72 77 / 0.6);
-    transition: transform 300ms var(--ease-out);
   }
   .film__big:hover .film__circle,
   .film__big:focus-visible .film__circle {
@@ -124,9 +132,7 @@ const icon = {
   .film__cap {
     padding: 8px 16px;
     border-radius: var(--r-pill);
-    background: rgb(11 11 12 / 0.78);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: var(--ground-well);
     color: var(--ink);
     font-weight: 500;
     font-size: 0.9375rem;
@@ -151,20 +157,20 @@ const icon = {
     gap: var(--s-3);
     padding: 6px 10px;
     border-radius: var(--r-pill);
-    background: rgb(16 16 18 / 0.78);
-    backdrop-filter: blur(14px) saturate(1.3);
-    -webkit-backdrop-filter: blur(14px) saturate(1.3);
-    box-shadow: inset 0 0 0 1px rgb(242 240 235 / 0.08);
+    background: var(--ground-well);
+    box-shadow: var(--shadow-island);
     opacity: 0;
     transform: translateY(8px);
     pointer-events: none;
-    transition:
-      opacity 250ms var(--ease-out),
-      transform 250ms var(--ease-out);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-motion="reduced"])) .film__bar {
+      transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-fade) var(--ease-out);
+    }
   }
   :global(.film.is-started.show-ui) .film__bar,
   :global(.film.is-started.is-paused) .film__bar,
-  :global(.film.is-started:focus-within) .film__bar {
+  :global(.film.is-started:has(:focus-visible)) .film__bar {
     opacity: 1;
     transform: none;
     pointer-events: auto;
@@ -180,10 +186,12 @@ const icon = {
     place-items: center;
     border-radius: var(--r-pill);
     color: var(--ink);
-    transition: background-color var(--dur-hover) var(--ease-out-quart);
   }
   .film__btn:hover {
-    background: rgb(242 240 235 / 0.1);
+    background: var(--wash-strong);
+  }
+  .film__btn:focus-visible {
+    outline-offset: 0;
   }
   .i-pause,
   .i-mute {
@@ -210,6 +218,7 @@ const icon = {
   .film__track {
     position: relative;
     flex: 1;
+    min-width: 0;
     height: 38px;
     display: flex;
     align-items: center;
@@ -220,9 +229,8 @@ const icon = {
     right: 0;
     height: 4px;
     border-radius: var(--r-pill);
-    background: rgb(242 240 235 / 0.16);
+    background: var(--orbit-edge);
     overflow: hidden;
-    transition: height 150ms var(--ease-out);
   }
   .film__track:hover .film__rail {
     height: 6px;
@@ -235,10 +243,10 @@ const icon = {
     transform: scaleX(0);
   }
   .film__buf {
-    background: rgb(242 240 235 / 0.22);
+    background: var(--wash-strong);
   }
   .film__fill {
-    background: var(--rec);
+    background: var(--tungsten);
   }
   .film__seek {
     position: relative;
@@ -249,10 +257,10 @@ const icon = {
     cursor: pointer;
   }
   .film__track:has(.film__seek:focus-visible) .film__rail {
-    outline: 2px solid var(--rec);
+    outline: 2px solid var(--focus-ring);
     outline-offset: 4px;
   }
-  @media (max-width: 640px) {
+  @container (max-width: 640px) {
     .film__big {
       padding-left: 58%;
     }
@@ -306,6 +314,7 @@ const icon = {
       fig.classList.add('show-ui');
       fig.classList.remove('hide-cursor');
       clearTimeout(hideTimer);
+      if (v.paused || document.hidden) return;
       hideTimer = window.setTimeout(() => {
         if (v.paused) return;
         fig.classList.remove('show-ui');

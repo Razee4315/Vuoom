@@ -12,6 +12,7 @@ const ROOT = fileURLToPath(new URL('.', import.meta.url));
 // file and the data it renders. Shared chrome (layouts, header, footer, styles) is left out,
 // so a footer tweak does not mark every page as changed. Needs full git history in CI
 // (fetch-depth: 0 in pages.yml); without it a page gets no lastmod rather than a wrong one.
+/** @param {string} path */
 function contentFiles(path) {
   const [section, slug] = path.split('/').filter(Boolean);
   switch (section) {
@@ -32,6 +33,7 @@ function contentFiles(path) {
   }
 }
 
+/** @param {string[]} files */
 function lastCommit(files) {
   try {
     const out = execFileSync('git', ['log', '-1', '--format=%cI', '--', ...files], {
@@ -59,6 +61,7 @@ async function latestRelease() {
 }
 const released = await latestRelease();
 
+/** @param {string} path */
 function lastmod(path) {
   const dates = [lastCommit(contentFiles(path))];
   if (path === '/changelog/' || path === '/download/') dates.push(released);

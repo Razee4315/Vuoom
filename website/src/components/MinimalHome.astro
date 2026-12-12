@@ -1,0 +1,264 @@
+---
+import Button from './Button.astro';
+import Icon from './Icon.astro';
+import type { QA } from '../data/faq';
+import type { Release } from '../lib/github';
+import { SITE, url } from '../lib/site';
+import light from '../assets/studio/keys-light.webp';
+import dark from '../assets/studio/keys-dark.webp';
+
+interface Props { release: Release; faq: QA[] }
+const { release, faq } = Astro.props;
+---
+<div id="minimal-home">
+  <section class="intro" aria-labelledby="keys-title">
+    <div class="statement">
+      <h1 id="keys-title">Just press record.</h1>
+      <p>Vuoom is a free screen recorder for Windows and Mac. It smooths your pointer and zooms in on every click.</p>
+      <div class="actions">
+        <Button variant="solid" icon="download" href="/download/" size="lg">Download free</Button>
+        <Button variant="ghost" icon="play" href="/media/Vuoom-Landscape.mp4" size="lg" data-open-film aria-haspopup="dialog">Watch demo</Button>
+      </div>
+    </div>
+    <div class="keyboard" style={{
+      '--keys-light': `url("${light.src}")`,
+      '--keys-dark': `url("${dark.src}")`,
+    }}>
+      <a class="record-key" href={url('/media/Vuoom-Landscape.mp4')} data-open-film aria-haspopup="dialog"
+        aria-label="Play the Vuoom demo" title="Play the Vuoom demo"></a>
+    </div>
+  </section>
+
+  <div class="measure">
+    <section class="example" id="in-action" aria-labelledby="example-title">
+      <div class="explanation">
+        <h2 id="example-title">A closer look at every click.</h2>
+        <p>Watch the camera move from the whole dashboard to a single number. Vuoom frames the shot automatically. You can fine-tune each zoom in the editor.</p>
+        <a class="more" href={url('/features/auto-zoom/')}>How auto-zoom works <Icon name="arrow" size={18} /></a>
+      </div>
+      <video width="1600" height="900" controls playsinline preload="none" muted
+        aria-label="Demo of Vuoom zooming into a launch dashboard"
+        data-poster={url('/media/demo-poster.jpg')} src={url('/media/demo.mp4')} data-minimal-demo>
+      </video>
+    </section>
+
+    <div class="steps">
+      <section>
+        <h3>Choose your frame</h3>
+        <p>Press Ctrl + Shift + R in Vuoom, or Command + Shift + R on Mac. Select a window, a region or the whole screen.</p>
+      </section>
+      <section>
+        <h3>Keep the good parts</h3>
+        <p>Trim a false start, speed through a loading screen and add captions. Your recording stays on your computer.</p>
+      </section>
+      <section>
+        <h3>Share the result</h3>
+        <p>Save a small GIF for a README or a 4K MP4 for a product launch. Both export without a watermark.</p>
+      </section>
+    </div>
+
+    <section class="answers" aria-labelledby="answers-title">
+      <h2 id="answers-title">Questions</h2>
+      <div>
+        {faq.map(({ q, a }) => (
+          <details>
+            <summary>{q}<Icon name="plus" size={20} /></summary>
+            <p>{a}</p>
+          </details>
+        ))}
+        <a class="more" href={url('/faq/')}>All questions <Icon name="arrow" size={18} /></a>
+      </div>
+    </section>
+
+    <section class="install" aria-labelledby="install-title">
+      <h2 id="install-title">Get Vuoom.</h2>
+      <p>Free and <a href={SITE.repoUrl}>open source</a>. No account required.</p>
+      <div class="actions">
+        <Button variant="solid" icon="windows" href={release.exe?.url ?? '/download/'} data-dl="exe">Windows</Button>
+        <Button variant="solid" icon="apple" href={release.dmg?.url ?? '/download/'} data-dl="dmg">macOS</Button>
+      </div>
+      <a class="more" href={url('/download/')}>All installers and requirements <Icon name="arrow" size={18} /></a>
+    </section>
+  </div>
+</div>
+
+<style>
+  :global(html[data-artwork="computer"]) #minimal-home,
+  :global(html[data-artwork="orbit"]) #minimal-home { display: none; }
+
+  #minimal-home {
+    --ink: var(--keys-ink);
+    --ink-2: var(--keys-body);
+    --ground: var(--keys-paper);
+    color: var(--ink);
+    background: var(--ground);
+    letter-spacing: var(--track-sub);
+  }
+  .intro {
+    position: relative;
+    overflow: clip;
+    text-align: center;
+    isolation: isolate;
+    display: grid;
+    grid-template-rows: 1fr min(27vw, 48svh);
+    min-height: min(100svh, 74vw);
+  }
+  .statement {
+    padding: calc(var(--nav-h) + var(--s-8)) var(--gutter) var(--s-7);
+    align-self: center;
+  }
+  h1, h2 {
+    font-family: var(--font-text);
+    font-weight: 560;
+    letter-spacing: var(--keys-tracking);
+    line-height: 1.04;
+  }
+  h1 { font-size: var(--keys-display); word-spacing: 0.025em; }
+  p { color: var(--ink-2); line-height: 1.6; }
+  .statement p {
+    margin: var(--s-5) auto 0;
+    max-width: 50ch;
+    font-size: clamp(1.0625rem, 1.45vw, 1.375rem);
+    line-height: 1.48;
+    letter-spacing: var(--track-heading);
+    text-wrap: balance;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s-4);
+    align-items: center;
+    justify-content: center;
+    margin-top: var(--s-6);
+  }
+  .statement :global(.btn--ghost) { color: var(--ink); }
+  .statement :global(.btn--ghost svg), .install :global(.btn svg) { fill: currentColor; }
+  .install :global(.btn svg) { stroke: none; }
+  .keyboard {
+    position: absolute;
+    z-index: -1;
+    width: 100%;
+    aspect-ratio: 1983 / 793;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: min(0px, calc(48svh - 27vw));
+    background: var(--keys-dark) center / cover no-repeat;
+    mask-image: linear-gradient(to bottom, transparent 6%, black 38%);
+    pointer-events: none;
+  }
+  :global([data-theme="light"]) .keyboard { background-image: var(--keys-light); }
+  .record-key {
+    pointer-events: auto;
+    position: absolute;
+    inset: 45% 19% 13% 61%;
+    border-radius: var(--r-panel);
+  }
+  .record-key:focus-visible { outline-color: var(--ink); }
+  .measure {
+    max-width: calc(var(--keys-measure) + var(--gutter) * 2);
+    padding-inline: var(--gutter);
+    margin-inline: auto;
+  }
+  h2 { font-size: var(--keys-heading); letter-spacing: var(--orbit-tracking); }
+  .example, .answers {
+    display: grid;
+    grid-template-columns: 0.8fr 1.4fr;
+    gap: clamp(40px, 7vw, 112px);
+    padding-top: var(--section);
+  }
+  .example { align-items: center; }
+  .explanation p { margin-top: var(--s-5); }
+  .more {
+    display: inline-flex;
+    gap: var(--s-2);
+    align-items: center;
+    min-height: var(--s-6);
+    margin-top: var(--s-4);
+    font-size: var(--step--1);
+    font-weight: 550;
+  }
+  .more:hover, .install p a { text-decoration: underline; text-underline-offset: var(--s-1); }
+  video {
+    width: 100%;
+    border-radius: var(--r-frame);
+    border: var(--hair) solid var(--rule);
+    background: var(--ground-well);
+  }
+  .steps {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--s-7);
+    margin-top: var(--s-8);
+    padding-block: var(--s-7) var(--section);
+    border-block: var(--hair) solid var(--rule);
+  }
+  h3 { font-size: var(--step-1); font-weight: 560; letter-spacing: var(--track-heading); }
+  .steps p { margin-top: var(--s-2); }
+  details { border-bottom: var(--hair) solid var(--rule); }
+  summary {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--s-3);
+    align-items: center;
+    padding-block: var(--s-5);
+    font-weight: 520;
+    cursor: pointer;
+    list-style: none;
+  }
+  summary::-webkit-details-marker { display: none; }
+  summary :global(svg) { flex: none; }
+  details[open] :global(svg) { transform: rotate(45deg); }
+  details p { padding: 0 var(--s-6) var(--s-5) 0; }
+  .install {
+    margin-top: var(--section);
+    padding-block: var(--section);
+    border-top: var(--hair) solid var(--rule);
+    text-align: center;
+  }
+  .install p { margin-top: var(--s-4); }
+  @media (max-width: 850px) {
+    .example, .answers, .steps { grid-template-columns: 1fr; gap: var(--s-5); }
+    .explanation, .steps p { max-width: 56ch; }
+    .intro { min-height: min(100svh, 920px); grid-template-rows: 1fr 38vw; }
+    h1 { font-size: 9vw; }
+    .keyboard { width: 140%; bottom: 0; }
+    .statement { padding-block: calc(var(--nav-h) + var(--s-6)) var(--s-6); }
+  }
+  @media (max-width: 650px) {
+    h1 { font-size: clamp(3.45rem, 17.6vw, 5.75rem); max-width: 9ch; margin-inline: auto; }
+    .statement p { max-width: 35ch; font-size: clamp(1rem, 4.7vw, 1.25rem); }
+    .actions { gap: var(--s-2); }
+    .actions :global(.btn) { padding-inline: var(--s-4); gap: var(--s-2); font-size: 0.875rem; }
+    .keyboard { width: 151%; }
+    .intro { grid-template-rows: 1fr 42vw; min-height: 100svh; }
+    .steps { padding-top: var(--s-6); margin-top: var(--s-7); }
+  }
+  @media (max-width: 370px) {
+    .actions :global(.btn) { padding-inline: var(--s-3); gap: var(--s-1); }
+  }
+</style>
+
+<script>
+  const clip = document.querySelector<HTMLVideoElement>('[data-minimal-demo]');
+  if (clip) {
+    const events = new AbortController();
+    const visibility = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) {
+        clip.pause();
+      } else if (!clip.poster) {
+        clip.poster = clip.dataset.poster!;
+      }
+    });
+    visibility.observe(clip);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clip.pause();
+    }, { signal: events.signal });
+    window.addEventListener('pagehide', (event) => {
+      clip.pause();
+      if (!event.persisted) {
+        visibility.disconnect();
+        events.abort();
+      }
+    }, { signal: events.signal });
+  }
+</script>

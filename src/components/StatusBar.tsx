@@ -1,4 +1,4 @@
-// The status bar: semantic status indicator on the left, tabular clip facts and next-take
+// The status bar: semantic status indicator on the left, stage magnification and next-take
 // capture defaults on the right.
 import { Show } from "solid-js";
 import { useEditor } from "../editor/context";
@@ -6,10 +6,19 @@ import { t } from "../i18n";
 import { Icon } from "../icons";
 import { prefs } from "../prefs";
 import { FPS_CHOICES } from "../recordOptions";
-import { Menu } from "../ui";
+import { Menu, Seg } from "../ui";
 
 export default function StatusBar() {
   const ed = useEditor();
+  // Effective Fit scale as a percentage of native output pixels (so Frame On vs None is clear).
+  const fitPercent = () => {
+    const out = ed.outSize();
+    const phys = ed.stagePhysWidth();
+    if (!out || out.w <= 0 || phys <= 0) return null;
+    const pct = Math.round((phys / out.w) * 100);
+    return pct > 0 && pct < 100 ? pct : null;
+  };
+
   const isError = () => ed.statusKind() === "error";
   // Busy means real work in flight; playback is not work, so it gets a calm static dot.
   const isBusy = () => ed.statusKind() === "busy";
@@ -28,13 +37,18 @@ export default function StatusBar() {
         <span>{ed.status()}</span>
       </span>
       <span class="grow" />
-      <Show when={ed.hasClip()}>
-        <span class="sb-item tabular" data-tip={t("Recorded length")}>
-          <Icon name="film" size={12} /> {ed.duration().toFixed(1)}s
-        </span>
-        <span class="sb-item tabular" data-tip={t("Zoom blocks")}>
-          <Icon name="zoomIn" size={12} /> {ed.zooms().length}
-        </span>
+      <Show when={ed.hasClip() && !ed.cropEdit()}>
+        <Seg
+          class="sb-zoom tabular"
+          label={t("Stage zoom")}
+          value={ed.stageZoom()}
+          onChange={ed.setStageZoom}
+          disabled={!ed.outSize()}
+          options={[
+            { value: "fit", label: <span>{fitPercent() ? `${t("Fit")} · ${fitPercent()}%` : t("Fit")}</span> },
+            { value: "100%", label: "100%" },
+          ]}
+        />
       </Show>
       <Menu
         align="end"

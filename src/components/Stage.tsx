@@ -24,7 +24,6 @@ function badgeInk(c: Color): string {
 
 export default function Stage() {
   const ed = useEditor();
-  const [stageZoom, setStageZoom] = createSignal<"fit" | "100%">("fit");
   const [cropLock, setCropLock] = createSignal<number | null>(null);
   const [dpr, setDpr] = createSignal(Math.max(1, window.devicePixelRatio || 1));
   let viewportEl: HTMLDivElement | undefined;
@@ -56,36 +55,21 @@ export default function Stage() {
   // Exact fractional CSS width so 100% maps 1 output pixel -> 1 physical display pixel.
   const actualCssWidth = () => `${sourcePx().w / dpr()}px`;
 
-  // Effective Fit scale as a percentage of native output pixels (so Frame On vs None is clear).
-  const fitPercent = () => {
-    const out = ed.outSize();
-    const phys = ed.stagePhysWidth();
-    if (!out || out.w <= 0 || phys <= 0) return null;
-    const pct = Math.round((phys / out.w) * 100);
-    return pct > 0 && pct < 100 ? pct : null;
-  };
-
-  let zoomRaf = 0;
   onCleanup(() => {
-    if (zoomRaf) cancelAnimationFrame(zoomRaf);
+    ed.setStageZoom("fit");
     ed.detachCanvas();
   });
 
-  const applyStageZoom = (next: "fit" | "100%") => {
-    setStageZoom(next);
-    if (zoomRaf) {
-      cancelAnimationFrame(zoomRaf);
-      zoomRaf = 0;
-    }
-    if (next === "100%") {
-      zoomRaf = requestAnimationFrame(() => {
-        zoomRaf = 0;
-        if (!viewportEl) return;
-        viewportEl.scrollLeft = Math.max(0, (viewportEl.scrollWidth - viewportEl.clientWidth) / 2);
-        viewportEl.scrollTop = Math.max(0, (viewportEl.scrollHeight - viewportEl.clientHeight) / 2);
-      });
-    }
-  };
+  createEffect(() => {
+    if (ed.stageZoom() !== "100%" || ed.cropEdit() || document.hidden) return;
+    const frame = requestAnimationFrame(() => {
+      if (!viewportEl || document.hidden) return;
+      const left = (viewportEl.scrollWidth - viewportEl.clientWidth) / 2;
+      const top = (viewportEl.scrollHeight - viewportEl.clientHeight) / 2;
+      viewportEl.scrollTo(Math.max(0, left), Math.max(0, top));
+    });
+    onCleanup(() => cancelAnimationFrame(frame));
+  });
 
   const hint = () => TOOLS().find((t) => t.id === ed.tool())?.hint;
   const moveFramed = ed.frameCanvas(ed.onPointerMove);
@@ -100,7 +84,7 @@ export default function Stage() {
       class="stage-wrap"
       classList={{
         cropping: !!ed.cropEdit(),
-        zoomed: stageZoom() === "100%" && !ed.cropEdit(),
+        zoomed: ed.stageZoom() === "100%" && !ed.cropEdit(),
       }}
     >
       <Show when={ed.tool() !== "select" && !ed.cropEdit()}>
@@ -616,30 +600,6 @@ export default function Stage() {
         </Show>
         </div>
       </div>
-      <Show when={!ed.cropEdit()}>
-        {/* biome-ignore lint/a11y/useSemanticElements: compact floating zoom group pill */}
-        <div class="stage-zoom island" role="group" aria-label={t("Stage zoom")}>
-          <button
-            type="button"
-            class="stage-zoom-btn"
-            classList={{ on: stageZoom() === "fit" }}
-            aria-pressed={stageZoom() === "fit"}
-            onClick={() => applyStageZoom("fit")}
-          >
-            {fitPercent() ? `${t("Fit")} · ${fitPercent()}%` : t("Fit")}
-          </button>
-          <button
-            type="button"
-            class="stage-zoom-btn"
-            classList={{ on: stageZoom() === "100%" }}
-            aria-pressed={stageZoom() === "100%"}
-            disabled={!ed.outSize()}
-            onClick={() => applyStageZoom("100%")}
-          >
-            100%
-          </button>
-        </div>
-      </Show>
       <Show when={ed.cropEdit()}>
         <CropBar lock={cropLock()} onLockChange={setCropLock} />
       </Show>

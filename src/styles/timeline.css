@@ -131,19 +131,15 @@
   .tl-ins {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: var(--s-1);
     height: 28px;
-    padding: 0 11px 0 9px;
-    border-radius: var(--r-full);
-    border: 1px solid var(--line-2);
-    background: var(--raised);
+    padding: 0 var(--s-2);
+    border-radius: var(--r-sm);
+    border: 0;
+    background: transparent;
     color: var(--text-2);
     font-size: var(--fs-sm);
-    font-weight: 600;
-    transition:
-      background var(--dur-fast) var(--ease-standard),
-      border-color var(--dur-fast) var(--ease-standard),
-      color var(--dur-fast) var(--ease-standard);
+    font-weight: var(--fw-medium);
   }
   .tl-ins svg {
     color: var(--c, var(--text-2));
@@ -151,7 +147,6 @@
   .tl-ins:hover,
   .tl-ins.on {
     color: var(--text);
-    border-color: color-mix(in srgb, var(--c, var(--line-strong)) 55%, transparent);
     background: color-mix(in srgb, var(--c, var(--hover)) 12%, var(--raised));
   }
   .tl-ins.zoom {
@@ -211,12 +206,8 @@
     gap: 5px;
   }
   @container timeline (max-width: 960px) {
-    .tl-insert-inline .tl-ins span {
+    .tl-time-out {
       display: none;
-    }
-    .tl-insert-inline .tl-ins {
-      gap: 0;
-      padding: 0 8px;
     }
   }
   @container timeline (max-width: 760px) {
@@ -229,7 +220,6 @@
     }
     .tl-insert-inline,
     .tl-view-inline,
-    .tl-time-out,
     .tl-rate {
       display: none;
     }
@@ -250,6 +240,8 @@
       min-width: 4.5ch;
       text-align: left;
     }
+  }
+  @container timeline (max-width: 400px) {
     .tl-ins-menu span {
       display: none;
     }

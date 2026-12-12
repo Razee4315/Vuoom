@@ -33,7 +33,11 @@
   .sel-root {
     cursor: crosshair;
     overflow: hidden;
-    animation: sel-in var(--dur-normal) var(--ease-enter);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .sel-root {
+      animation: sel-in var(--dur-normal) var(--ease-enter);
+    }
   }
   .sel-root.full {
     cursor: default;
@@ -145,7 +149,7 @@
     }
   }
 
-  /* The HUD: single-row opaque 44px darkroom bar holding pre-flight choices and Record. */
+  /* The HUD: single-row opaque darkroom bar holding pre-flight choices and Record. */
   .hud {
     position: absolute;
     left: 50%;
@@ -156,17 +160,21 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    height: 44px;
+    height: 52px;
     width: max-content;
     max-width: calc(100vw - 16px);
-    padding: 0 6px 0 12px;
-    border-radius: var(--r-md);
+    padding: 0 var(--s-2);
+    border-radius: var(--r-lg);
     background: var(--glass);
     border: 1px solid var(--line);
     box-shadow: var(--shadow-hud);
     cursor: default;
     transform: translateX(-50%);
-    animation: hud-in var(--dur-slow) var(--ease-enter);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .hud {
+      animation: hud-in var(--dur-slow) var(--ease-enter);
+    }
   }
   .hud.hud-top {
     top: 16px;
@@ -183,48 +191,9 @@
       transform: translate(-50%, 10px);
     }
   }
-  .hud-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
   .hud-label {
     color: var(--muted);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-  @media (max-width: 1180px) {
-    .hud-label {
-      display: none;
-    }
-  }
-  .hud-seg {
-    display: flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--r-sm);
-    background: var(--chip);
-  }
-  .hud-chip {
-    height: 28px;
-    min-width: 32px;
-    padding: 0 8px;
-    border: 0;
-    border-radius: var(--r-xs);
-    background: transparent;
-    color: var(--text-2);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
-  }
-  .hud-chip:hover {
-    background: var(--chip-hover);
-    color: var(--text);
-  }
-  .hud-chip.on {
-    background: var(--ink);
-    color: var(--ink-text);
+    font-size: var(--fs-sm);
   }
   .hud-sep {
     width: 1px;
@@ -235,15 +204,15 @@
   .hud-options {
     display: flex;
     align-items: center;
-    gap: 7px;
-    height: 32px;
-    padding: 0 10px;
+    gap: var(--s-2);
+    height: 34px;
+    padding: 0 var(--s-2);
     border: 0;
     border-radius: var(--r-sm);
-    background: var(--chip);
+    background: transparent;
     color: var(--text);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-medium);
     white-space: nowrap;
   }
   .hud-options:hover,
@@ -274,14 +243,6 @@
     align-items: center;
     gap: 6px;
     flex: none;
-  }
-  .hud-dims {
-    min-width: 84px;
-    color: var(--muted);
-    font-size: var(--fs-xs);
-    font-variant-numeric: tabular-nums;
-    text-align: right;
-    white-space: nowrap;
   }
   .hud-dims-inputs {
     display: inline-flex;
@@ -317,7 +278,7 @@
     height: 32px;
     border: 0;
     border-radius: var(--r-sm);
-    background: var(--chip);
+    background: transparent;
     color: var(--text);
   }
   .hud-cancel:hover {
@@ -328,31 +289,29 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 32px;
+    height: 36px;
     padding: 0 14px 0 12px;
     border: 0;
     border-radius: var(--r-sm);
     background: var(--record);
     color: var(--on-record);
     font-size: var(--fs-sm);
-    font-weight: var(--fw-bold);
+    font-weight: var(--fw-semibold);
     white-space: nowrap;
-    transition: transform var(--dur-instant) var(--ease-standard);
   }
   .hud-record:hover:not(:disabled) {
     background: var(--record-hover);
   }
   .hud-record:active:not(:disabled) {
     background: var(--record-pressed);
-    transform: scale(0.98);
   }
   .hud-record:disabled {
     opacity: 0.45;
   }
   .hud-record-dot {
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
+    width: 9px;
+    height: 9px;
+    border-radius: var(--r-full);
     background: var(--on-record);
   }
 
@@ -374,12 +333,6 @@
     background: var(--panel);
     border: 1px solid color-mix(in srgb, var(--line) 40%, transparent);
     box-shadow: var(--shadow-raised);
-  }
-  .rec-panel.live {
-    border-color: color-mix(in srgb, var(--record) 55%, transparent);
-  }
-  .rec-panel.paused {
-    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
   }
 
   /* ── header (compact & large monitor modes) ─────────────────────────────── */
@@ -412,25 +365,13 @@
     cursor: move;
   }
   .rec-state {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    display: flex;
     flex: none;
-    padding: 2px 8px;
-    border-radius: var(--r-full);
-    background: var(--chip);
     color: var(--text);
-    font-size: var(--fs-xs);
+    font-size: var(--fs-sm);
     font-weight: var(--fw-semibold);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-  .rec-panel.live .rec-state {
-    background: color-mix(in srgb, var(--record) 22%, transparent);
-    color: var(--record-text);
   }
   .rec-panel.paused .rec-state {
-    background: color-mix(in srgb, var(--warn) 18%, transparent);
     color: var(--warn);
   }
   .rec-state-label {
@@ -450,24 +391,17 @@
     font-variant-numeric: tabular-nums;
   }
   .live-dot {
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
     flex: none;
-    border-radius: 50%;
+    border-radius: var(--r-full);
     background: var(--record);
-    animation: live-blink 1.2s ease-in-out infinite;
   }
   .live-dot.ready {
-    opacity: 1;
+    background: var(--muted);
   }
   .rec-panel.paused .live-dot {
     background: var(--warn);
-    animation: none;
-  }
-  @keyframes live-blink {
-    50% {
-      opacity: 0.35;
-    }
   }
   .rec-drag-end {
     display: flex;
@@ -479,17 +413,13 @@
     display: grid;
     place-items: center;
     width: 28px;
-    height: 26px;
+    height: 28px;
     flex: none;
     border: 1px solid transparent;
     border-radius: var(--r-sm);
-    background: color-mix(in srgb, var(--text) 6%, transparent);
+    background: transparent;
     color: var(--text-2);
-    transition:
-      background var(--dur-fast) var(--ease-standard),
-      color var(--dur-fast) var(--ease-standard),
-      border-color var(--dur-fast) var(--ease-standard);
-  }
+}
   .rec-icon-btn:hover {
     background: var(--chip-hover);
     border-color: color-mix(in srgb, var(--text) 16%, transparent);
@@ -499,8 +429,7 @@
   .rec-stop:focus-visible,
   .rec-pause:focus-visible,
   .rec-start-now:focus-visible,
-  .rec-cancel:focus-visible,
-  .rec-resume-pill:focus-visible {
+  .rec-cancel:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
   }
@@ -519,37 +448,11 @@
     background: var(--stage-bg);
     border: 1px solid color-mix(in srgb, var(--line) 35%, transparent);
   }
-  .rec-panel.live .rec-screen {
-    border-color: color-mix(in srgb, var(--record) 55%, transparent);
-  }
-  .rec-panel.paused .rec-screen {
-    border-color: color-mix(in srgb, var(--warn) 55%, transparent);
-  }
   .rec-canvas {
     width: 100%;
     height: 100%;
     object-fit: contain;
     display: block;
-  }
-  .rec-previewtag {
-    position: absolute;
-    top: 8px;
-    right: 8px;
-    max-width: calc(100% - 16px);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 8px;
-    border-radius: var(--r-full);
-    background: var(--tag-bg);
-    border: 1px solid var(--deck-line);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
-    letter-spacing: 0.02em;
-    pointer-events: none;
   }
   .rec-audio {
     position: absolute;
@@ -605,7 +508,6 @@
     stroke: var(--record);
     stroke-width: 3.5;
     stroke-linecap: round;
-    transition: stroke-dashoffset 0.85s var(--ease-standard);
   }
   .rec-num {
     position: absolute;
@@ -631,38 +533,6 @@
     text-align: center;
     background: var(--veil);
   }
-  .rec-paused-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: var(--r-full);
-    background: color-mix(in srgb, var(--warn) 20%, transparent);
-    border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
-    color: var(--warn);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-  }
-  .rec-resume-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 30px;
-    margin-top: 2px;
-    padding: 0 14px;
-    border: 0;
-    border-radius: var(--r-full);
-    background: var(--ink);
-    color: var(--ink-text);
-    font-size: var(--fs-xs);
-    font-weight: var(--fw-semibold);
-  }
-  .rec-resume-pill:hover {
-    background: var(--key-light);
-  }
-
   /* ── bottom control deck ────────────────────────────────────────────────── */
 
   .rec-controls {
@@ -707,12 +577,6 @@
     color: var(--muted);
     font-size: var(--fs-xs);
   }
-  .rec-hint kbd {
-    height: 16px;
-    min-width: 16px;
-    padding: 0 4px;
-    font-size: 11px;
-  }
   .rec-hint.finalizing {
     width: 100%;
     justify-content: center;
@@ -747,7 +611,7 @@
     width: 10px;
     height: 10px;
     flex: none;
-    border-radius: 2px;
+    border-radius: calc(var(--r-xs) / 2);
     background: var(--on-record);
   }
   .rec-stop:hover {

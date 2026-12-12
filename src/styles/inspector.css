@@ -1,4 +1,4 @@
-/* Inspector: pinned tabs + search, clip summary, grouped sections, property controls. */
+/* Inspector: Video tasks and selection properties. */
 
 @layer screens {
   .inspector {
@@ -8,7 +8,11 @@
     flex: none;
     min-height: 0;
     margin-bottom: var(--gutter);
-    animation: slide-in var(--dur-normal) var(--ease-enter);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :root:not([data-motion="reduced"]) .inspector {
+      animation: slide-in var(--dur-normal) var(--ease-enter);
+    }
   }
   @keyframes slide-in {
     from {
@@ -20,8 +24,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    height: 36px;
-    padding: 0 6px 0 8px;
+    height: 44px;
+    padding: 0 var(--s-2);
     border-bottom: 1px solid var(--hairline);
     flex: none;
   }
@@ -60,13 +64,13 @@
     overflow-x: hidden;
   }
 
-  /* Pinned Clip settings search bar (outside .insp-scroll). */
+  /* Pinned video settings search bar (outside .insp-scroll). */
   .clip-search {
     display: flex;
     align-items: center;
     flex: none;
-    height: 32px;
-    padding: 0 6px;
+    height: 38px;
+    padding: 0 var(--s-2);
     background: var(--panel-2);
     border-bottom: 1px solid var(--hairline);
   }
@@ -102,7 +106,6 @@
     border-radius: 50%;
     background: transparent;
     color: var(--muted);
-    animation: pop-in var(--dur-fast) var(--ease-enter);
   }
   .clip-search-x:hover {
     background: var(--hover);
@@ -117,115 +120,78 @@
     color: var(--muted);
     font-size: var(--fs-sm);
     text-align: center;
-    animation: fade-up var(--dur-normal) var(--ease-enter) both;
   }
   .clip-search-empty strong {
     color: var(--text);
     font-size: var(--fs-md);
     font-weight: 600;
   }
-  .sect-miss {
+  .insp-scroll:has(.clip-detail:not([hidden])) .clip-search-empty {
     display: none;
   }
-
-  /* Editable project-name summary strip at the top of the Clip panel. */
-  .clip-summary {
+  .edit-menu {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--hairline);
-    background: var(--panel-2);
+    gap: var(--s-1);
+    min-height: 100%;
+    padding: var(--s-2);
   }
-  .clip-summary-head {
+  .edit-task {
+    flex: 1 0 auto;
+    height: auto;
+    max-height: 92px;
+    padding: clamp(8px, 1.6vh, 16px) var(--s-2);
+    gap: var(--s-3);
+    text-align: left;
+    white-space: normal;
+    font-weight: var(--fw-regular);
+    transition: none;
+  }
+  .edit-task svg {
+    flex: none;
+    color: var(--muted);
+  }
+  .edit-task strong {
+    color: var(--text);
+  }
+  .clip-summary {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-  }
-  .clip-summary-label {
-    color: var(--muted);
-    font-size: var(--fs-2xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-  .clip-summary-status {
-    color: var(--faint);
-    font-size: var(--fs-2xs);
-    font-weight: 500;
-  }
-  .clip-summary-status.dirty {
-    color: var(--warn);
-  }
-  .clip-summary-btn {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    height: 32px;
-    padding: 0 9px;
-    border-radius: var(--r-sm);
-    border: 1px solid var(--hairline);
-    background: var(--panel);
-    color: var(--text);
-    text-align: left;
-    transition:
-      background var(--dur-fast) var(--ease-standard),
-      border-color var(--dur-fast) var(--ease-standard);
-  }
-  .clip-summary-btn:hover {
-    background: var(--raised);
-    border-color: var(--line);
-  }
-  .clip-summary-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-    color: var(--text);
-    font-size: var(--fs-sm);
-    font-weight: 600;
-  }
-  .clip-summary-edit {
-    flex: none;
-    color: var(--faint);
-  }
-  .clip-summary-btn:hover .clip-summary-edit,
-  .clip-summary-btn:focus-visible .clip-summary-edit {
-    color: var(--text);
-  }
-  .clip-summary-input {
-    height: 32px;
-    padding: 0 9px;
-    font-size: var(--fs-sm);
-    font-weight: 600;
-  }
-  .clip-summary-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex: none;
+    padding: var(--s-2) var(--s-1) 0;
+    margin-top: auto;
     color: var(--muted);
     font-size: var(--fs-xs);
-    font-weight: 500;
-  }
-
-  /* Visual section groups inside the Clip panel. */
-  .insp-group + .insp-group {
     border-top: 1px solid var(--hairline);
   }
-  .insp-group:not(:has(.sect:not(.sect-miss))) {
-    display: none;
+  .clip-summary .dirty {
+    color: var(--warn);
   }
-  .insp-group-label {
-    padding: 10px 14px 2px;
-    color: var(--faint);
-    font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+  .insp-scroll:has(.edit-nav) {
+    scroll-padding-top: 96px;
+  }
+  .edit-nav {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: grid;
+    justify-items: start;
+    gap: var(--s-2);
+    padding: var(--s-2) var(--s-3) var(--s-3);
+    background: var(--panel);
+  }
+  .edit-nav .btn {
+    padding: 0 var(--s-1);
+    font-size: var(--fs-md);
+    font-weight: var(--fw-semibold);
+  }
+  .clip-detail .sect-head {
+    justify-content: space-between;
+    padding-inline: var(--s-4);
+  }
+  .clip-detail .sect-body {
+    padding-top: var(--s-2);
+    gap: var(--s-4);
   }
 
   .insp-title {
@@ -259,9 +225,8 @@
   .insp-title-text small {
     color: var(--muted);
     font-size: var(--fs-xs);
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
   }
   .insp-title-actions {
     display: flex;
@@ -329,9 +294,7 @@
     padding: 0 4px 6px;
     color: var(--faint);
     font-size: var(--fs-xs);
-    font-weight: 600;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
+    font-weight: var(--fw-semibold);
   }
   .ann-list-rows {
     display: flex;
@@ -343,8 +306,8 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    min-height: 28px;
-    padding: 4px 8px;
+    min-height: 36px;
+    padding: var(--s-1) var(--s-2);
     border: 0;
     border-radius: var(--r-sm);
     background: transparent;

@@ -244,6 +244,11 @@
     flex-direction: column;
     gap: 12px;
   }
+  .settings-presets {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--s-2);
+  }
   .settings-body h3 {
     margin: 10px 0 2px;
     color: var(--muted);
@@ -759,82 +764,35 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
   }
-  .export-format {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 11px 12px;
-    border-radius: var(--r-md);
-    border: 1px solid var(--hairline);
-    background: var(--panel-2);
-    text-align: left;
+  .export-formats .choice-card {
+    gap: var(--s-2);
+    padding: var(--s-3) var(--s-2);
+    transition: none;
   }
-  .export-format:hover {
-    border-color: var(--line);
+  .export-formats .choice-card-icon {
+    width: 28px;
+    height: 28px;
+    background: transparent;
   }
-  .export-format.on {
-    border-color: var(--ink);
-    box-shadow: 0 0 0 1px var(--ink);
-    background: var(--raised);
+  .export-formats .choice-card.on .choice-card-icon {
+    background: var(--ink);
+    color: var(--ink-text);
   }
-  .export-format-icon {
-    display: grid;
-    place-items: center;
-    width: 34px;
-    height: 34px;
+  .export-advanced {
+    border-top: 1px solid var(--hairline);
+    padding-top: var(--s-2);
+  }
+  .export-advanced > .btn {
+    padding: 0 var(--s-1);
+  }
+  .export-body > * {
     flex: none;
-    border-radius: var(--r);
-    background: var(--hover);
-    color: var(--text);
-  }
-  .export-format span:last-child {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .export-format small {
-    color: var(--muted);
-    font-size: var(--fs-xs);
-    line-height: 1.35;
-  }
-  .export-presets {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .export-preset {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding: 9px 11px;
-    border-radius: var(--r);
-    border: 1px solid var(--hairline);
-    background: var(--raised);
-    text-align: left;
-    font-weight: 600;
-  }
-  .export-preset small {
-    color: var(--muted);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-  }
-  .export-preset:hover {
-    border-color: var(--line);
-  }
-  .export-preset.on {
-    border-color: var(--ink);
-    background: var(--active);
   }
   .export-controls {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 14px;
-    border-radius: var(--r-md);
-    background: var(--panel-2);
-    border: 1px solid var(--hairline);
+    gap: var(--s-3);
+    padding: var(--s-2) var(--s-1);
   }
   .export-controls .field {
     display: grid;
@@ -852,32 +810,20 @@
   .export-controls .slider {
     width: 100%;
   }
-  .export-summary {
-    display: flex;
+  .export-actions {
     align-items: center;
-    gap: 12px;
-    padding: 12px 14px;
-    border-radius: var(--r-md);
-    background: var(--raised);
-  }
-  .export-summary > div {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    flex: 1;
-  }
-  .export-summary small {
-    color: var(--muted);
-    font-size: var(--fs-xs);
+    padding-top: var(--s-4);
+    border-top: 1px solid var(--hairline);
   }
   .export-size {
-    font-size: var(--fs-xl);
-    font-weight: 700;
-    letter-spacing: -0.01em;
-    font-variant-numeric: tabular-nums;
+    margin-right: auto;
+    font-size: var(--fs-sm);
+    color: var(--text-2);
   }
   .export-output {
-    font-variant-numeric: tabular-nums;
+    align-self: end;
+    color: var(--muted);
+    font-size: var(--fs-sm);
   }
   .export-audio-note {
     display: flex;
@@ -918,6 +864,25 @@
   .export-fit-btn {
     width: 72px;
     justify-content: center;
+  }
+  @media (max-height: 660px) {
+    .modal.export:has([aria-expanded="true"]) {
+      gap: var(--s-2);
+      padding-block: var(--s-3);
+    }
+    .export-body:has([aria-expanded="true"]) {
+      gap: var(--s-2);
+    }
+    .export-body:has([aria-expanded="true"]) .export-controls {
+      gap: var(--s-1);
+      padding-block: 0;
+    }
+    .export-advanced:has([aria-expanded="true"]) {
+      padding-top: 0;
+    }
+    .export-actions {
+      padding-top: var(--s-2);
+    }
   }
   .export-progress {
     display: flex;

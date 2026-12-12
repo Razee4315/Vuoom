@@ -46,7 +46,6 @@ const P: Record<string, string> = {
   frame: "M3 6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM7.5 8.5h9v7h-9z",
   crop: "M6 2v14a2 2 0 0 0 2 2h14M18 22V8a2 2 0 0 0-2-2H2",
   layers: "M12 2l10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5",
-  panelLeft: "M3 4h18v16H3zM9 4v16",
   panelRight: "M3 4h18v16H3zM15 4v16",
   panelBottom: "M3 4h18v16H3zM3 15h18",
   monitor: "M2 4h20v13H2zM8 21h8M12 17v4",

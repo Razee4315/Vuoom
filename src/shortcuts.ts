@@ -129,7 +129,6 @@ export const SHORTCUTS = (): { group: string; items: { keys: string[]; label: st
     items: [
       { keys: ["Ctrl", "K"], label: t("Search every action") },
       { keys: ["Ctrl", ","], label: t("Settings") },
-      { keys: ["Ctrl", "1"], label: t("Show / hide tools") },
       { keys: ["Ctrl", "2"], label: t("Show / hide inspector") },
       { keys: ["Ctrl", "3"], label: t("Show / hide timeline") },
       { keys: ["Ctrl", "0"], label: t("Reset layout") },

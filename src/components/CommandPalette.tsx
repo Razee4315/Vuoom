@@ -122,7 +122,6 @@ export default function CommandPalette() {
     { id: "crop-169", label: t("Crop: 16:9"), group: t("Clip"), icon: "crop", run: () => void ed.applyCrop(ed.centeredCrop(16 / 9)), when: clip },
     { id: "crop-11", label: t("Crop: 1:1"), group: t("Clip"), icon: "crop", run: () => void ed.applyCrop(ed.centeredCrop(1)), when: clip },
     { id: "crop-916", label: t("Crop: 9:16"), group: t("Clip"), icon: "crop", run: () => void ed.applyCrop(ed.centeredCrop(9 / 16)), when: clip },
-    { id: "v-rail", label: t("Toggle tools panel"), group: t("View"), icon: "panelLeft", kbd: "Ctrl+1", run: () => layout.railOpen.set(!layout.railOpen()) },
     { id: "v-insp", label: t("Toggle inspector"), group: t("View"), icon: "panelRight", kbd: "Ctrl+2", run: () => layout.inspectorOpen.set(!layout.inspectorOpen()) },
     { id: "v-tl", label: t("Toggle timeline"), group: t("View"), icon: "panelBottom", kbd: "Ctrl+3", run: () => layout.timelineOpen.set(!layout.timelineOpen()) },
     { id: "v-reset", label: t("Reset layout"), group: t("View"), icon: "reset", kbd: "Ctrl+0", run: resetLayout },

@@ -42,9 +42,7 @@ function Workspace() {
   return (
     <Suspense>
       <div class="workspace">
-        <Show when={layout.railOpen()}>
-          <ToolRail />
-        </Show>
+        <ToolRail />
         <div class="center">
           <Stage />
           <Timeline />
@@ -92,7 +90,6 @@ export default function App() {
     }
     if (ed.isModal() || e.shiftKey) return;
     const toggles: Record<string, () => void> = {
-      Digit1: () => layout.railOpen.set(!layout.railOpen()),
       Digit2: () => layout.inspectorOpen.set(!layout.inspectorOpen()),
       Digit3: () => layout.timelineOpen.set(!layout.timelineOpen()),
       Digit0: resetLayout,

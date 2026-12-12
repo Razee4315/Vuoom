@@ -21,7 +21,7 @@ import { layout, type Persisted, prefs, resetLayout } from "../prefs";
 import { chooseSaveDir, openSaveDir, useSaveDir } from "../saveDir";
 import { SHORTCUTS } from "../shortcuts";
 import { applyTheme, THEMES } from "../themes";
-import { Field, IconButton, Kbd, Seg, Switch } from "../ui";
+import { ChoiceCard, Field, IconButton, Kbd, Seg, Switch } from "../ui";
 import { AudioPicker } from "./AudioControls";
 import { CameraPicker } from "./CameraControls";
 import { StudioEmblem } from "./StudioArt";
@@ -38,6 +38,82 @@ const TABS = (): { id: Tab; label: string; icon: IconName }[] => [
   { id: "shortcuts", label: t("Shortcuts"), icon: "keyboard" },
   { id: "about", label: t("About"), icon: "info" },
 ];
+
+type StudioPreset = {
+  label: string;
+  meta: string;
+  fps: number;
+  autoZoom: boolean;
+  frame: "none" | "subtle" | "studio";
+  clicks: boolean;
+  keys: boolean;
+  cursor: ReturnType<typeof prefs.cursorMode>;
+};
+
+const STUDIO_PRESETS = (): StudioPreset[] => [
+  {
+    label: t("Product demo"),
+    meta: t("60 fps · Auto zoom · Subtle"),
+    fps: 60,
+    autoZoom: true,
+    frame: "subtle",
+    clicks: true,
+    keys: false,
+    cursor: "smooth",
+  },
+  {
+    label: t("Bug report"),
+    meta: t("30 fps · Clicks · No frame"),
+    fps: 30,
+    autoZoom: false,
+    frame: "none",
+    clicks: true,
+    keys: true,
+    cursor: "smooth",
+  },
+  {
+    label: t("Walkthrough"),
+    meta: t("60 fps · Keys · Studio"),
+    fps: 60,
+    autoZoom: true,
+    frame: "studio",
+    clicks: true,
+    keys: true,
+    cursor: "smooth",
+  },
+];
+
+function CapturePresets() {
+  const active = (p: StudioPreset) =>
+    prefs.captureFps() === p.fps &&
+    prefs.recordAutoZoom() === p.autoZoom &&
+    prefs.newFrame() === p.frame &&
+    prefs.newClicks() === p.clicks &&
+    prefs.newKeys() === p.keys &&
+    prefs.cursorMode() === p.cursor;
+
+  const apply = (p: StudioPreset) => {
+    prefs.captureFps.set(p.fps);
+    prefs.recordAutoZoom.set(p.autoZoom);
+    prefs.newFrame.set(p.frame);
+    prefs.newClicks.set(p.clicks);
+    prefs.newKeys.set(p.keys);
+    prefs.cursorMode.set(p.cursor);
+  };
+
+  return (
+    <>
+      <h3>{t("Quick capture presets")}</h3>
+      <div class="settings-presets tabular">
+        <For each={STUDIO_PRESETS()}>
+          {(p) => (
+            <ChoiceCard title={p.label} subtitle={p.meta} selected={active(p)} onClick={() => apply(p)} />
+          )}
+        </For>
+      </div>
+    </>
+  );
+}
 
 /** One rebindable hotkey: shows the chord; click it, then press the new one. */
 function HotkeyField(props: {
@@ -267,9 +343,6 @@ export default function Settings() {
               <Field label={t("Show hints")} hint={t("Lane hints and helper notes for newcomers")}>
                 <Switch checked={prefs.hints()} label={t("Show hints")} onChange={(v) => prefs.hints.set(v)} />
               </Field>
-              <Field label={t("Compact tool rail")}>
-                <Switch checked={layout.railCompact()} label={t("Compact tool rail")} onChange={(v) => layout.railCompact.set(v)} />
-              </Field>
               <Field label={t("Panel layout")}>
                 <button type="button" class="btn sm" onClick={resetLayout}>
                   <Icon name="reset" size={13} /> {t("Reset layout")}
@@ -278,6 +351,7 @@ export default function Settings() {
             </Show>
 
             <Show when={tab() === "recording"}>
+              <CapturePresets />
               <h3>{t("New recordings")}</h3>
               <Field label={t("Frame rate")} hint={t("30 fps keeps files and GIFs lean; 60 fps is smoother for MP4")}>
                 <Seg

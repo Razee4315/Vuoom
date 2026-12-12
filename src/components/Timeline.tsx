@@ -581,7 +581,7 @@ export default function Timeline() {
                 {/* Speed + cuts: amber means faster, striped red means removed. */}
                 <div class="tl-lane tl-effects">
                   <Show when={ed.speed().length === 0 && ed.cuts().length === 0 && prefs.hints()}>
-                    <div class="tl-lanehint">{t("Speed-ups and cuts land here. Try Skim idle in the Clip panel")}</div>
+                    <div class="tl-lanehint">{t("To shorten pauses, open Zoom & timing and choose Speed & cuts")}</div>
                   </Show>
                   <For each={ed.speed()}>
                     {(r, i) => {

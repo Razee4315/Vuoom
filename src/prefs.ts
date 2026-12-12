@@ -92,7 +92,7 @@ export const prefs = {
   /** The chosen camera's id; `null` is the first camera. */
   cameraDevice: persisted<string | null>("camera-device", null),
   /** Show the live picture in the recording panel. Off frees processor time on slower PCs. */
-  livePreview: persisted<boolean>("live-preview", true),
+  livePreview: persisted<boolean>("live-preview", false),
   /** Folder exports and projects are saved in; `null` = the default, Videos\Vuoom. */
   saveDir: persisted<string | null>("save-dir", null),
   /** Ask for a name and place on every export; off saves straight into `saveDir`. */
@@ -125,12 +125,12 @@ export const prefs = {
   snapping: persisted<boolean>("snapping", true),
   /** The interface language; `null` until chosen, which follows the system language. */
   language: persisted<string | null>("language", null),
-  /** Hover hints, coachmarks and lane hints for newcomers. */
+  /** Hover hints and lane hints for newcomers. */
   hints: persisted<boolean>("hints", true),
   /** Tone down interface animation. */
   reduceMotion: persisted<boolean>("reduce-motion", false),
   /** Default export format when the export dialog opens. */
-  exportFormat: persisted<ExportFormat>("export-format", "gif"),
+  exportFormat: persisted<ExportFormat>("export-format", "mp4"),
   /** Loop playback by default (GIFs loop). */
   loop: persisted<boolean>("loop", false),
   /** Preview playback speed (does not affect the export). */
@@ -156,15 +156,12 @@ export interface ExportSettings {
 
 /** Workspace layout: which panels are open and how large they are. */
 export const layout = {
-  /** Tool rail shows labels under icons (wide) or icons only (compact). */
-  railCompact: persisted<boolean>("rail-compact", false),
-  railOpen: persisted<boolean>("rail-open", true),
   /** The recording panel's size: the bigger live preview, or compact. */
   panelLarge: persisted<boolean>("panel-large", false),
   inspectorOpen: persisted<boolean>("inspector-open", true),
   inspectorW: persisted<number>("inspector-w", 312),
   timelineOpen: persisted<boolean>("timeline-open", true),
-  timelineH: persisted<number>("timeline-h", 300),
+  timelineH: persisted<number>("timeline-h", 240),
   /** All annotation bars on one lane instead of one lane each. */
   compactNotes: persisted<boolean>("compact-notes", false),
   /** Rule-of-thirds + center guides over the stage (G). */
@@ -191,17 +188,6 @@ export function resetLayout(): void {
 // Collapsible inspector sections remember whether they are open, keyed by section id.
 const [sections, setSections] = createSignal<Record<string, boolean>>(read("sections", {}));
 export const sectionOpen = (id: string, fallback = true): boolean => sections()[id] ?? fallback;
-/** Forget whether the sections whose id starts with `prefix` were open, so each falls back
- *  to its default (a fresh take opens with the Clip settings folded). */
-export function resetSections(prefix: string): void {
-  const next = Object.fromEntries(Object.entries(sections()).filter(([id]) => !id.startsWith(prefix)));
-  setSections(next);
-  try {
-    localStorage.setItem(`${PREFIX}sections`, JSON.stringify(next));
-  } catch {
-    /* storage unavailable */
-  }
-}
 export function toggleSection(id: string, fallback = true): void {
   const next = { ...sections(), [id]: !sectionOpen(id, fallback) };
   setSections(next);

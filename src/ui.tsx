@@ -260,11 +260,6 @@ export function Slider(props: {
 
 // ── inspector & form layout ───────────────────────────────────────────────────
 
-/** What the inspector's settings search is looking for (lowercase, trimmed). */
-const [sectionQuery, setSectionQueryRaw] = createSignal("");
-export { sectionQuery };
-export const setSectionQuery = (q: string) => setSectionQueryRaw(q.trim().toLowerCase());
-
 /** A collapsible, titled group whose open state persists per `id`. */
 export function Section(props: {
   id: string;
@@ -272,24 +267,16 @@ export function Section(props: {
   icon?: IconName;
   aside?: JSX.Element;
   defaultOpen?: boolean;
-  keywords?: string;
   children: JSX.Element;
 }): JSX.Element {
-  let body: HTMLDivElement | undefined;
-  const matches = () => {
-    const q = sectionQuery();
-    if (!q) return true;
-    const hay = `${props.title} ${props.keywords ?? ""} ${body?.textContent ?? ""}`.toLowerCase();
-    return q.split(/\s+/).every((w) => hay.includes(w));
-  };
-  const open = () => (sectionQuery() ? matches() : sectionOpen(props.id, props.defaultOpen ?? true));
+  const open = () => sectionOpen(props.id, props.defaultOpen ?? true);
   // Set only by a user toggle, cleared when the reveal finishes: a remount (new selection)
   // shows the body at rest instead of replaying the entrance.
   const [revealing, setRevealing] = createSignal(false);
   return (
     <section
       class="sect"
-      classList={{ open: open(), revealing: revealing(), "sect-miss": !matches() }}
+      classList={{ open: open(), revealing: revealing() }}
       data-sect={props.id}
     >
       <header class="sect-head">
@@ -315,7 +302,6 @@ export function Section(props: {
       <div class="sect-body-wrap">
         <div
           class="sect-body"
-          ref={body}
           onAnimationEnd={(e) => {
             if (e.target === e.currentTarget) setRevealing(false);
           }}

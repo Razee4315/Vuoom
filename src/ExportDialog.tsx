@@ -4,7 +4,7 @@ import { t } from "./i18n";
 import { pickSavePath } from "./saveDir";
 import { Icon } from "./icons";
 import { type ExportFormat, prefs } from "./prefs";
-import { Field, IconButton, Slider, Switch, toast } from "./ui";
+import { ChoiceCard, Field, IconButton, Seg, Slider, Switch, toast } from "./ui";
 import { dialogA11y } from "./dialog";
 import { fmtBytes, friendlyError, timeLeft } from "./format";
 import { outputDuration } from "./geometry";
@@ -55,6 +55,7 @@ export function ExportDialog(props: {
 }): JSX.Element {
   const [format, setFormat] = createSignal<ExportFormat>(prefs.exportFormat());
   const [preset, setPreset] = createSignal<"readme" | "hq" | "custom">("readme");
+  const [advanced, setAdvanced] = createSignal(false);
   const [fps, setFps] = createSignal(15);
   const [width, setWidth] = createSignal(1000);
   const [quality, setQuality] = createSignal(80);
@@ -179,6 +180,7 @@ export function ExportDialog(props: {
     args: Record<string, unknown>;
   }>();
   createEffect(() => {
+    if (phase() !== "configure") return;
     const f = format();
     const w = outWidth();
     const q = quality();
@@ -315,7 +317,7 @@ export function ExportDialog(props: {
   const fitToBudget = async () => {
     const mb = Number(budgetMb());
     const f = format();
-    if (!Number.isFinite(mb) || mb <= 0 || (f !== "gif" && f !== "webp")) return;
+    if (!Number.isFinite(mb) || mb < 0.2 || (f !== "gif" && f !== "webp")) return;
     cancelFit();
     const ctrl = new AbortController();
     fitAbort = ctrl;
@@ -525,239 +527,188 @@ export function ExportDialog(props: {
               <h2 data-phase-title tabindex="-1">
                 {t("Export")}
               </h2>
-              <p class="muted small">{t("Zooms, annotations, speed-ups and cuts are baked into the file.")}</p>
             </div>
             <IconButton icon="close" size={14} tip={t("Close")} onClick={props.onClose} />
           </header>
 
           <div class="export-body">
-          <div class="export-formats">
-            <button
-              type="button"
-              class="export-format"
-              classList={{ on: format() === "gif" }}
-              aria-pressed={format() === "gif"}
-              onClick={() => switchFormat("gif")}
-            >
-              <span class="export-format-icon">
-                <Icon name="gif" size={20} />
-              </span>
-              <span>
-                <strong>GIF</strong>
-                <small>{t("Animated image")}</small>
-              </span>
-            </button>
-            <button
-              type="button"
-              class="export-format"
-              classList={{ on: format() === "webp" }}
-              aria-pressed={format() === "webp"}
-              onClick={() => switchFormat("webp")}
-            >
-              <span class="export-format-icon">
-                <Icon name="webp" size={20} />
-              </span>
-              <span>
-                <strong>WebP</strong>
-                <small>{t("Compact animated image")}</small>
-              </span>
-            </button>
-            <button
-              type="button"
-              class="export-format"
-              classList={{ on: format() === "mp4" }}
-              aria-pressed={format() === "mp4"}
-              onClick={() => switchFormat("mp4")}
-            >
-              <span class="export-format-icon">
-                <Icon name="film" size={20} />
-              </span>
-              <span>
-                <strong>{t("MP4 video")}</strong>
-                <small>{t("Video with audio")}</small>
-              </span>
-            </button>
-          </div>
-
-          <div class="export-presets">
-            {(() => {
-              const bal = () => presetValues("readme");
-              const hq = () => presetValues("hq");
-              const sameDims = () => bal().fps === hq().fps && bal().width === hq().width;
-              return (
-                <>
-                  <button
-                    type="button"
-                    class="export-preset"
-                    classList={{ on: preset() === "readme" }}
-                    aria-pressed={preset() === "readme"}
-                    onClick={() => applyPreset("readme")}
-                  >
-                    {t("Balanced")}
-                    <small>
-                      {sameDims() ? t("Quality {q}", { q: bal().quality }) : `${bal().fps} fps · ${bal().width}px`}
-                    </small>
-                  </button>
-                  <button
-                    type="button"
-                    class="export-preset"
-                    classList={{ on: preset() === "hq" }}
-                    aria-pressed={preset() === "hq"}
-                    onClick={() => applyPreset("hq")}
-                  >
-                    {t("High quality")}
-                    <small>
-                      {sameDims() ? t("Quality {q}", { q: hq().quality }) : `${hq().fps} fps · ${hq().width}px`}
-                    </small>
-                  </button>
-                  <button
-                    type="button"
-                    class="export-preset"
-                    classList={{ on: preset() === "custom" }}
-                    aria-pressed={preset() === "custom"}
-                    onClick={() => applyPreset("custom")}
-                  >
-                    {t("Custom")}
-                    <small>{t("Tune every setting")}</small>
-                  </button>
-                </>
-              );
-            })()}
-          </div>
-
-          <div class="export-controls">
-            <Field label={t("Frame rate")}>
-              <Slider
-                value={fps()}
-                min={8}
-                max={format() === "gif" ? 30 : 60}
-                step={1}
-                label={t("Frame rate")}
-                format={(v) => `${v} fps`}
-                onInput={(v) => {
-                  setFps(v);
-                  setPreset("custom");
-                }}
+            <div class="export-formats">
+              <ChoiceCard
+                title={t("MP4 video")}
+                subtitle={props.hasAudio ? t("Supports sound") : t("For sharing")}
+                icon={<Icon name="film" size={19} />}
+                selected={format() === "mp4"}
+                onClick={() => switchFormat("mp4")}
               />
-            </Field>
-            <Field label={t("Width")}>
-              <Slider
-                value={width() >= widest() ? sliderMax() : width()}
-                min={400}
-                max={sliderMax()}
-                step={WIDTH_STEP}
-                label={t("Max width")}
-                format={(v) => (v >= widest() ? t("{width}px (full size)", { width: widest() }) : `${v}px`)}
-                onInput={(v) => {
-                  setWidth(v);
-                  setPreset("custom");
-                }}
+              <ChoiceCard
+                title={t("GIF animation")}
+                subtitle={t("For chat and email")}
+                icon={<Icon name="gif" size={19} />}
+                selected={format() === "gif"}
+                onClick={() => switchFormat("gif")}
               />
-            </Field>
-            <Field label={t("Quality")}>
-              <Slider
-                value={quality()}
-                min={40}
-                max={100}
-                step={1}
-                label={t("Quality")}
-                format={(v) => `${v}`}
-                onInput={(v) => {
-                  setQuality(v);
-                  setPreset("custom");
-                }}
+              <ChoiceCard
+                title={t("WebP animation")}
+                subtitle={t("For websites")}
+                icon={<Icon name="webp" size={19} />}
+                selected={format() === "webp"}
+                onClick={() => switchFormat("webp")}
               />
-            </Field>
-            <Show when={props.hasAudio}>
-              <Show
-                when={format() === "mp4"}
-                fallback={
-                  <p class="note export-audio-note">
-                    <Icon name="volumeOff" size={13} />{" "}
-                    {format() === "webp"
-                      ? t("WebP animations are silent. Pick MP4 to keep the sound.")
-                      : t("GIFs are silent. Pick MP4 to keep the sound.")}
-                  </p>
-                }
-              >
-                <Field label={t("Include audio")} hint={t("Narration and system sound, mixed as set in the Audio panel")}>
-                  <Switch checked={withAudio()} label={t("Include audio")} onChange={setWithAudio} />
-                </Field>
-              </Show>
-            </Show>
-            <Show when={format() === "gif"}>
-              <Field
-                label={t("Smooth gradients")}
-                hint={t("Dithers backdrops, shadows and the webcam so they don't show bands. Off makes a slightly smaller file")}
-              >
-                <Switch
-                  checked={prefs.gifDither()}
-                  label={t("Smooth gradients")}
-                  onChange={(v) => prefs.gifDither.set(v)}
+            </div>
+            <div class="export-controls">
+              <Field label={t("Quality")}>
+                <Seg
+                  label={t("Quality")}
+                  value={preset()}
+                  options={[
+                    { value: "readme", label: t("Balanced") },
+                    { value: "hq", label: t("High quality") },
+                    { value: "custom", label: t("Custom") },
+                  ]}
+                  onChange={(value) => {
+                    applyPreset(value);
+                    setAdvanced(value === "custom");
+                  }}
                 />
               </Field>
-            </Show>
-            <Show when={format() === "webp"}>
-              <Field
-                label={t("Lossless")}
-                hint={t("Pixel-exact text and UI with no compression artifacts. Larger than lossy WebP, still smaller than GIF")}
-              >
-                <Switch
-                  checked={prefs.webpLossless()}
-                  label={t("Lossless")}
-                  onChange={(v) => prefs.webpLossless.set(v)}
-                />
-              </Field>
-            </Show>
-            <Show when={format() === "gif" || format() === "webp"}>
-              <div class="export-fit">
-                <span class="export-fit-label">
-                  <Icon name="target" size={14} />
-                  {t("Fit under")}
-                </span>
-                <div class="export-fit-input">
-                  <input
-                    class="input"
-                    type="number"
-                    min="0.2"
-                    step="0.5"
-                    placeholder="MB"
-                    aria-label={t("Size budget in MB")}
-                    value={budgetMb()}
-                    onInput={(e) => setBudgetMb(e.currentTarget.value)}
-                  />
-                  <span class="export-fit-unit">MB</span>
-                </div>
-                <button
-                  type="button"
-                  class="btn sm export-fit-btn"
-                  disabled={!Number(budgetMb()) || fitting()}
-                  data-tip={t("Find the largest width and quality that stay under the budget")}
-                  onClick={() => void fitToBudget()}
+              <Show when={props.hasAudio}>
+                <Show
+                  when={format() === "mp4"}
+                  fallback={
+                    <p class="note export-audio-note">
+                      <Icon name="volumeOff" size={13} />{" "}
+                      {format() === "webp"
+                        ? t("WebP animations are silent. Pick MP4 to keep the sound.")
+                        : t("GIFs are silent. Pick MP4 to keep the sound.")}
+                    </p>
+                  }
                 >
-                  {fitting() ? t("Fitting…") : t("Fit")}
-                </button>
+                  <Field label={t("Include audio")} hint={t("Narration and system sound, mixed as set in the Audio panel")}>
+                    <Switch checked={withAudio()} label={t("Include audio")} onChange={setWithAudio} />
+                  </Field>
+                </Show>
+              </Show>
+            </div>
+            <div class="export-advanced">
+              <button
+                type="button"
+                class="btn ghost"
+                aria-expanded={advanced()}
+                aria-controls="export-settings"
+                onClick={() => setAdvanced(!advanced())}
+              >
+                <Icon name={advanced() ? "chevronDown" : "chevronRight"} size={14} />
+                {t("Advanced options")}
+              </button>
+              <div id="export-settings" hidden={!advanced()}>
+                <div class="export-controls">
+                  <Field label={t("Frame rate")}>
+                    <Slider
+                      value={fps()}
+                      min={8}
+                      max={format() === "gif" ? 30 : 60}
+                      step={1}
+                      label={t("Frame rate")}
+                      format={(v) => `${v} fps`}
+                      onInput={(v) => {
+                        setFps(v);
+                        setPreset("custom");
+                      }}
+                    />
+                  </Field>
+                  <Field label={t("Width")}>
+                    <Slider
+                      value={width() >= widest() ? sliderMax() : width()}
+                      min={400}
+                      max={sliderMax()}
+                      step={WIDTH_STEP}
+                      label={t("Max width")}
+                      format={(v) => (v >= widest() ? t("{width}px (full size)", { width: widest() }) : `${v}px`)}
+                      onInput={(v) => {
+                        setWidth(v);
+                        setPreset("custom");
+                      }}
+                    />
+                  </Field>
+                  <Field label={t("Quality")}>
+                    <Slider
+                      value={quality()}
+                      min={40}
+                      max={100}
+                      step={1}
+                      label={t("Quality")}
+                      format={(v) => `${v}`}
+                      onInput={(v) => {
+                        setQuality(v);
+                        setPreset("custom");
+                      }}
+                    />
+                  </Field>
+                  <Show when={format() === "gif"}>
+                    <Field
+                      label={t("Smooth gradients")}
+                      hint={t("Dithers backdrops, shadows and the webcam so they don't show bands. Off makes a slightly smaller file")}
+                    >
+                      <Switch
+                        checked={prefs.gifDither()}
+                        label={t("Smooth gradients")}
+                        onChange={(v) => prefs.gifDither.set(v)}
+                      />
+                    </Field>
+                  </Show>
+                  <Show when={format() === "webp"}>
+                    <Field
+                      label={t("Lossless")}
+                      hint={t("Pixel-exact text and UI with no compression artifacts. Larger than lossy WebP, still smaller than GIF")}
+                    >
+                      <Switch
+                        checked={prefs.webpLossless()}
+                        label={t("Lossless")}
+                        onChange={(v) => prefs.webpLossless.set(v)}
+                      />
+                    </Field>
+                  </Show>
+                  <Show when={format() === "gif" || format() === "webp"}>
+                    <div class="export-fit">
+                      <span class="export-fit-label">
+                        <Icon name="target" size={14} />
+                        {t("Fit under")}
+                      </span>
+                      <div class="export-fit-input">
+                        <input
+                          class="input"
+                          type="number"
+                          min="0.2"
+                          step="0.1"
+                          aria-label={t("Size budget in MB")}
+                          value={budgetMb()}
+                          onInput={(e) => setBudgetMb(e.currentTarget.value)}
+                        />
+                        <span class="export-fit-unit">MB</span>
+                      </div>
+                      <button
+                        type="button"
+                        class="btn sm export-fit-btn"
+                        disabled={Number(budgetMb()) < 0.2 || fitting()}
+                        data-tip={t("Find the largest width and quality that stay under the budget")}
+                        onClick={() => void fitToBudget()}
+                      >
+                        {fitting() ? t("Fitting…") : t("Fit")}
+                      </button>
+                    </div>
+                  </Show>
+                  <span class="export-output tabular">
+                    {t("Output")} · {outWidth()} × {height()} · {fps()} fps
+                  </span>
+                </div>
               </div>
-            </Show>
-          </div>
-
-          <div class="export-summary">
-            <div>
-              <small>{t("Estimated size")}</small>
-              <span class="export-size" role="status" aria-live="polite">
-                {sizeText()}
-              </span>
-            </div>
-            <div>
-              <small>{t("Output")}</small>
-              <span class="export-output">
-                {outWidth()} × {height()} · {fps()} fps · {outDur().toFixed(1)}s
-              </span>
             </div>
           </div>
-          </div>
 
-          <div class="modal-actions">
+          <div class="modal-actions export-actions">
+            <span class="export-size tabular" role="status" aria-live="polite">
+              {outDur().toFixed(1)}s · {estimate() === null ? sizeText() : `${t("Estimated size")} ${sizeText()}`}
+            </span>
             <button type="button" class="btn ghost" onClick={props.onClose}>
               {t("Cancel")}
             </button>

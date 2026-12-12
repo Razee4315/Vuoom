@@ -7,6 +7,14 @@ All notable changes to Vuoom. Newest first. Full notes for every version are on
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from inside the app.
 
+## [2.8.4] - 2026-12-13
+
+### Changed
+- Choose a region, full screen or window on Home. Audio and camera stay within reach, and recording presets are under **Options**.
+- The recording bar starts compact and lets you open a live preview during a take. Saved preview preferences still apply.
+- Editor tools stay visible with their names. The **Video** tab groups settings by task, and **Selection** shows controls for the current tool or item. Press `Ctrl+F` to find a video setting.
+- Export starts with MP4 unless you chose another default. GIF and WebP clearly indicate when sound will be omitted. Open **Advanced options** to adjust frame rate, width and quality or set an animation size target.
+
 ## [2.8.0] - 2026-12-08
 
 ### Graphics, GPU Compositor & Camera Physics
@@ -268,6 +276,7 @@ A new studio: sound, a webcam, captions made on your PC, and tools to mark up yo
 Versions 0.1.x are listed on [GitHub Releases](https://github.com/Razee4315/Vuoom/releases).
 
 [Unreleased]: https://github.com/Razee4315/Vuoom/compare/v2.2.0...HEAD
+[2.8.4]: https://github.com/Razee4315/Vuoom/compare/v2.8.3...v2.8.4
 [2.2.0]: https://github.com/Razee4315/Vuoom/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/Razee4315/Vuoom/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/Razee4315/Vuoom/releases/tag/v2.0.0

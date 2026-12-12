@@ -353,65 +353,35 @@
   .rail {
     display: flex;
     flex-direction: column;
-    align-items: stretch;
-    gap: 2px;
-    width: 116px;
+    gap: var(--s-1);
     flex: none;
+    width: clamp(130px, 11vw, 156px);
     min-height: 0;
     margin-bottom: var(--gutter);
-    padding: 5px;
-    border-radius: var(--r-lg);
-    background: var(--panel);
-    border: 1px solid var(--hairline);
-    box-shadow: var(--shadow-panel);
+    padding: var(--s-2);
     overflow-y: auto;
-    overflow-x: hidden;
-    scrollbar-width: none;
-  }
-  .rail.compact {
-    width: 48px;
   }
   .rail-tool {
-    position: relative;
     display: flex;
-    flex-direction: row;
     align-items: center;
-    justify-content: flex-start;
-    gap: 6px;
-    flex: 0 1 32px;
-    height: 32px;
+    gap: var(--s-2);
+    flex: 1 1 0;
     min-height: 30px;
-    padding: 0 7px;
+    max-height: 52px;
+    padding: 0 var(--s-2);
     border: 0;
     border-radius: var(--r-sm);
     background: transparent;
-    color: var(--muted);
-    transition: transform var(--dur-instant) var(--ease-standard);
-  }
-  .rail-tool.locked {
-    padding-right: 16px;
+    color: var(--text-2);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-medium);
   }
   .rail-tool > svg {
     flex: none;
   }
-  .rail.compact .rail-tool {
-    width: 32px;
-    height: 32px;
-    min-height: 30px;
-    flex-basis: 32px;
-    padding: 0;
-    justify-content: center;
-    align-self: center;
-  }
-  .rail.compact .rail-label {
-    display: none;
-  }
   .rail-tool:hover:not(.on):not(:disabled) {
     background: var(--hover);
     color: var(--text);
-  }
-  .rail-tool:active:not(:disabled) {
-    transform: scale(0.98);
   }
   .rail-tool:disabled {
     opacity: 0.4;
@@ -420,58 +390,35 @@
     background: var(--ink);
     color: var(--ink-text);
   }
-  .rail-label {
+  .rail-key {
+    margin-left: auto;
     font-size: var(--fs-xs);
-    font-weight: 500;
-    letter-spacing: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    min-width: 0;
+    color: var(--muted);
   }
-  .rail-lockdot {
-    position: absolute;
-    top: 50%;
-    right: 6px;
-    transform: translateY(-50%);
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    box-shadow: 0 0 0 1.5px var(--panel);
-  }
-  .rail-tool.on .rail-lockdot {
-    background: var(--ink-text);
-    box-shadow: 0 0 0 1.5px var(--ink);
-  }
-  .rail.compact .rail-lockdot {
-    top: 4px;
-    right: 4px;
-    transform: none;
+  .rail-tool.on .rail-key {
+    color: inherit;
   }
   .rail-sep {
     height: 1px;
-    margin: 4px 6px;
+    margin: clamp(4px, 1.2vh, 14px) var(--s-2);
     flex: none;
     background: var(--hairline);
   }
-  .rail-spacer {
-    flex: 1 1 0;
-    min-height: 0;
-  }
-  .rail-tool.rail-collapse {
-    flex: 0 0 28px;
-    min-height: 28px;
-    height: 28px;
-    padding: 0;
-    justify-content: center;
-    color: var(--faint);
-  }
-  .rail.compact .rail-tool.rail-collapse {
-    width: 32px;
-    height: 28px;
-    min-height: 28px;
-    flex-basis: 28px;
+  @media (max-width: 1240px) {
+    .rail {
+      width: 112px;
+      padding-inline: var(--s-1);
+    }
+    .rail-tool {
+      gap: var(--s-1);
+      padding-inline: var(--s-1);
+    }
+    .rail-tool:not(.locked) .rail-key {
+      display: none;
+    }
+    .rail-tool.locked > svg {
+      display: none;
+    }
   }
 
   /* ── status bar ────────────────────────────────────────────────────────── */
@@ -523,6 +470,23 @@
   .sb-dot.playing {
     background: var(--ok);
     box-shadow: 0 0 0 2px var(--ok-soft);
+  }
+  .sb-zoom {
+    flex: none;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .sb-zoom .seg-btn {
+    height: 24px;
+    font-size: var(--fs-xs);
+    padding-inline: var(--s-2);
+  }
+  .sb-zoom .seg-btn:focus-visible {
+    outline-offset: -2px;
+  }
+  .sb-zoom .seg-thumb {
+    box-shadow: none;
   }
   .sb-item {
     display: inline-flex;

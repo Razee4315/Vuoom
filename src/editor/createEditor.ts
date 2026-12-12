@@ -27,7 +27,7 @@ import { pushAudioChoice } from "../components/AudioControls";
 import { pushCameraChoice } from "../components/CameraControls";
 import { pushTakeDefaults } from "../takeDefaults";
 import { pushCursorMode } from "../cursorMode";
-import { pushHotkeys } from "../hotkeys";
+import { pushHotkeys, RECORD_KEYS } from "../hotkeys";
 import type { PickableWindow } from "../components/WindowPicker";
 import { IDLE, PENDING, ownsScreen, type RecordFlow, type RecordTarget, type WindowPick } from "./recordFlow";
 import { ensureScreenAccess } from "../permissions";
@@ -36,7 +36,7 @@ import { createSyncSlot, createPointerFrame } from "../sync";
 import { clamp01, distToSeg, rangeOpacity, timelineMap, v2, zoomFrame } from "../geometry";
 import { baseName, fmt, fmtBytes, friendlyError, hexRgb } from "../format";
 import { CROP_KEY, TOOL_KEYS } from "../shortcuts";
-import { layout, prefs, resetSections } from "../prefs";
+import { layout, prefs } from "../prefs";
 import type {
   AnnotationSet,
   ArrowAnn,
@@ -345,7 +345,7 @@ export function createEditor() {
   // The GPU compositor failed at boot: preview and export are dead (recording to disk
   // still works). Drives a persistent, dismissible warning strip under the top bar.
   const [gpuLost, setGpuLost] = createSignal(false);
-  // First-run onboarding: a one-time welcome card, then a coachmark pointing at Record.
+  // First-run onboarding: a one-time welcome card and a shortcut hint in the status bar.
   const [showWelcome, setShowWelcome] = createSignal(false);
   // Keyboard cheat-sheet modal (opened with "?").
   // Settings dialog: null = closed, else the open tab. "?" opens it on Shortcuts.
@@ -364,9 +364,6 @@ export function createEditor() {
   // Recovery-store disk usage, shown in the shortcuts panel. `null` until first probed.
   const [recoveryBytes, setRecoveryBytes] = createSignal<number | null>(null);
   const [clearingStorage, setClearingStorage] = createSignal(false);
-  const [coachRecord, setCoachRecord] = createSignal(false);
-  const [coachPos, setCoachPos] = createSignal({ x: 0, y: 0 });
-  let recordBtnEl: HTMLButtonElement | undefined;
 
   // ── recent projects (local) ─────────────────────────────────────────────────
   // A lightweight "pick up where you left off" grid for the empty state. Entries are
@@ -747,7 +744,6 @@ export function createEditor() {
       }
       void invoke("set_pref", { key: "seen_welcome", value: "1" }).catch(() => undefined);
       setShowWelcome(false);
-      setCoachRecord(false);
       try {
         const summary = await invoke<RecordingSummary>("recover_session");
         setRecoverable(null);
@@ -783,7 +779,7 @@ export function createEditor() {
       try {
         const conn = await invoke<{ port: number; token: string }>("preview_port");
         setPreviewConn(conn);
-        setStatus(t("Ready. Press Record to start."));
+        setStatus(t("Ready"));
         hideSplash();
         void maybeShowWelcome();
         // One-shot health probe: a failed GPU compositor still "boots", but preview and
@@ -934,7 +930,7 @@ export function createEditor() {
     }
     if (!seen) setShowWelcome(true);
   };
-  // Dismiss the welcome card; `hint` pops a coachmark pointing at Record for skippers. Persist
+  // Keep the shortcut hint out of the way of project and recovery actions. Persist
   // to BOTH the disk pref (durable) and localStorage (fast cache) so it stays dismissed.
   const dismissWelcome = (hint: boolean) => {
     try {
@@ -946,11 +942,7 @@ export function createEditor() {
       /* pref store unavailable, localStorage cache still covers this session */
     });
     setShowWelcome(false);
-    if (hint && recordBtnEl) {
-      const r = recordBtnEl.getBoundingClientRect();
-      setCoachPos({ x: r.left, y: r.bottom });
-      setCoachRecord(true);
-    }
+    if (hint && prefs.hints() && statusKind() === "ok") setStatus(t("Record any time from here, or press {keys}.", { keys: RECORD_KEYS }));
   };
 
   onCleanup(() => {
@@ -965,6 +957,7 @@ export function createEditor() {
     preview.disconnect();
   });
 
+  const [stageZoom, setStageZoom] = createSignal<"fit" | "100%">("fit");
   // Exact physical pixel width of the stage canvas (via ResizeObserver devicePixelContentBoxSize
   // or fractional rect * DPR). Rendering settled frames at the canvas's exact physical pixels
   // eliminates Chromium's secondary bilinear CSS rescale and keeps UI text razor sharp.
@@ -3044,7 +3037,6 @@ export function createEditor() {
         return;
       }
     }
-    setCoachRecord(false);
     setRecordMode(mode);
     await invoke("set_append_take", { on: add }).catch(() => undefined);
     let displays: DisplayInfo[] = [];
@@ -3132,7 +3124,6 @@ export function createEditor() {
     // flow only while it is still there, so nothing can leave it stuck in `pending`.
     let owned = recordFlow();
     try {
-      setCoachRecord(false);
       // The capture rate is a preference; older engines without the command just keep theirs.
       void invoke("set_capture_fps", { fps: prefs.captureFps() }).catch(() => undefined);
       void invoke("set_live_preview", { on: prefs.livePreview() }).catch(() => undefined);
@@ -3285,8 +3276,6 @@ export function createEditor() {
     // A take, a recovered session and an opened project all start without a save folder;
     // opening a project sets its own right after.
     setProjectDir(null);
-    // Each take opens with the Clip settings folded, so the panel reads as a short list.
-    resetSections("clip-");
     setHasClip(true);
     setClipId((n) => n + 1);
     setOutSize(null);
@@ -5336,9 +5325,6 @@ export function createEditor() {
     tlTrack: (el: HTMLDivElement) => {
       tlTrackEl = el;
     },
-    recordBtn: (el: HTMLButtonElement) => {
-      recordBtnEl = el;
-    },
     contentInput: (el: HTMLTextAreaElement) => {
       contentInput = el;
       // The field mounts after the selection changed, so seed it now.
@@ -5501,9 +5487,6 @@ export function createEditor() {
     showWelcome,
     recoveryBytes,
     clearingStorage,
-    coachRecord,
-    setCoachRecord,
-    coachPos,
     recents,
     removeRecent,
     recentSearch,
@@ -5676,6 +5659,8 @@ export function createEditor() {
     commitProjectName,
     renameRecentProject,
     stagePhysWidth,
+    stageZoom,
+    setStageZoom,
     onRecover,
     clearStorage,
     onOpenProject,

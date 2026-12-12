@@ -40,23 +40,22 @@ you can paste anywhere.**
 
 The interface is a quiet workspace built from floating panels you control:
 
-- **Every panel is yours to arrange.** Show or hide the tool rail, inspector and
-  timeline (`Ctrl+1/2/3`), drag the inspector and timeline to any size, collapse
-  the timeline to its transport bar, slim the tool rail to icons. Double click a
-  divider to reset it, `Ctrl+0` resets everything. Layout is remembered.
-- **An inspector that follows you.** Select something and its every property is
-  there in collapsible sections; select nothing and the **Clip** tab holds the
-  whole-recording settings: frame and backdrop, crop, auto zooms, pacing, click
-  ripples and keystrokes.
+- **Tools stay visible.** Choose a tool by name on the left. Toggle the inspector
+  with `Ctrl+2` or the timeline with `Ctrl+3`. Drag their dividers to resize them
+  or press `Ctrl+0` to reset the layout.
+- **Edit one thing at a time.** The **Video** tab groups frame and background,
+  zoom and timing, audio and captions, mouse and keyboard, and camera settings.
+  Use `Ctrl+F` to find a setting. Choose a tool or a timeline item to see its
+  controls in **Selection**.
 - **Search every action** with `Ctrl+K`, right-click anything for its menu, and
   hover any control to see its shortcut.
-- **Home that starts the right take**: Region, Full screen or Window, with frame
-  rate, zoom strength, audio and countdown set right there.
+- **Choose a capture area.** Select Region, Full screen or Window. Open **Options**
+  to adjust frame rate, zoom strength and countdown.
 
 | | |
 |---|---|
 | <img src=".github/assets/screenshot-home.png" alt="Vuoom home with recovery and recents" /> | <img src=".github/assets/screenshot-record.png" alt="Picking a region to record" /> |
-| **Home that starts the right take.** Region, full screen or window, with frame rate, zoom and countdown on the page; recovery and recents below. | **Framing first.** One glass HUD over the frozen desktop: aspect presets, zoom, fps and countdown next to a single Record button. |
+| **Home that starts the right take.** Region, full screen or window, with device controls and recording options. Recovery and recent projects appear below. | **Frame the recording.** Select an area, check its size and press Record. |
 | <img src=".github/assets/screenshot-export.png" alt="The export card with GIF and MP4 presets" /> | <img src=".github/assets/screenshot-editor-light.png" alt="The editor in the light theme" /> |
 | **Export without a wizard.** Format cards, presets, sliders, an honest size estimate and a fit-under-N-MB helper, then copy or reveal. | **Five themes, re-tuned.** Black and white first, plus Graphite, Paper and Midnight. No purple anywhere. |
 
@@ -140,7 +139,9 @@ The interface is a quiet workspace built from floating panels you control:
    beat, `Ctrl+Shift+X` to stop.
 4. Trim the ends, cut the fumbles, skim the idle parts, drop a text label or
    arrow, toggle click ripples.
-5. **Export**, choose GIF or MP4, **Copy**, paste it wherever the demo goes.
+5. **Export** as an MP4 video to keep sound, or choose a silent GIF or WebP
+   animation. Open **Advanced options** to set frame rate, width and quality
+   or fit an animation under a file size limit.
 
 ## Keyboard shortcuts
 
@@ -161,11 +162,11 @@ The interface is a quiet workspace built from floating panels you control:
 | `Ctrl+D` / `Ctrl+C` / `Ctrl+V` | Duplicate / copy / paste annotations |
 | `Ctrl+]` / `Ctrl+[` | Bring forward / send backward (`Shift` = front / back) |
 | `Delete` | Remove the selected annotation, zoom, speed-up, or cut |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Show or hide tools / inspector / timeline |
+| `Ctrl+2` / `Ctrl+3` | Show or hide the inspector / timeline |
 | `Ctrl+0` | Reset the layout |
 | `Ctrl+S` / `Ctrl+O` | Save / open a project |
 | `Ctrl+Shift+S` | Save the project under a new name |
-| `Ctrl+E` | Export GIF / MP4 |
+| `Ctrl+E` | Export MP4, GIF or WebP |
 | `Ctrl+,` | Settings |
 | `?` | Keyboard cheat sheet |
 

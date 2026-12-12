@@ -111,12 +111,6 @@ export default function Titlebar() {
 
   const viewItems = (): MenuItem[] => [
     {
-      label: t("Tools"),
-      kbd: "Ctrl+1",
-      checked: layout.railOpen(),
-      onSelect: () => layout.railOpen.set(!layout.railOpen()),
-    },
-    {
       label: t("Inspector"),
       kbd: "Ctrl+2",
       checked: layout.inspectorOpen(),
@@ -129,11 +123,6 @@ export default function Titlebar() {
       onSelect: () => layout.timelineOpen.set(!layout.timelineOpen()),
     },
     { separator: true },
-    {
-      label: t("Compact tool rail"),
-      checked: layout.railCompact(),
-      onSelect: () => layout.railCompact.set(!layout.railCompact()),
-    },
     {
       label: t("Composition guides"),
       kbd: "G",
@@ -159,12 +148,6 @@ export default function Titlebar() {
   const workspaceItems = (): MenuItem[] => [
     ...(ed.hasClip()
       ? ([
-          {
-            label: t("Tools"),
-            kbd: "Ctrl+1",
-            checked: layout.railOpen(),
-            onSelect: () => layout.railOpen.set(!layout.railOpen()),
-          },
           {
             label: t("Timeline"),
             kbd: "Ctrl+3",
@@ -199,16 +182,17 @@ export default function Titlebar() {
       <div class="tb-brand" data-tauri-drag-region="">
         <LogoMark size={18} />
       </div>
-      <button
-        type="button"
-        class="btn record sm tb-record"
-        ref={ed.refs.recordBtn}
-        data-tip={t("Start a new recording")}
-        data-kbd="Ctrl+Shift+R"
-        onClick={() => void ed.startRecord()}
-      >
-        <span class="rec-dot" /> {t("Record")}
-      </button>
+      <Show when={ed.hasClip()}>
+        <button
+          type="button"
+          class="btn record sm tb-record"
+          data-tip={t("Start a new recording")}
+          data-kbd="Ctrl+Shift+R"
+          onClick={() => void ed.startRecord()}
+        >
+          <span class="rec-dot" /> {t("Record")}
+        </button>
+      </Show>
 
       <nav class="tb-menus" aria-label={t("Application menu")}>
         <Menu
@@ -301,13 +285,6 @@ export default function Titlebar() {
 
         <div class="tb-group tb-panels">
           <IconButton
-            icon="panelLeft"
-            tip={t("Tools")}
-            kbd="Ctrl+1"
-            active={layout.railOpen()}
-            onClick={() => layout.railOpen.set(!layout.railOpen())}
-          />
-          <IconButton
             icon="panelBottom"
             tip={t("Timeline")}
             kbd="Ctrl+3"
@@ -363,17 +340,18 @@ export default function Titlebar() {
         )}
       />
 
-      <button
-        type="button"
-        class="btn primary sm tb-export"
-        disabled={!ed.hasClip()}
-        data-tip={t("Export a GIF, WebP or MP4")}
-        data-kbd="Ctrl+E"
-        onClick={() => ed.setShowExport(true)}
-      >
-        <Icon name="export" size={14} />
-        {t("Export")}
-      </button>
+      <Show when={ed.hasClip()}>
+        <button
+          type="button"
+          class="btn primary sm tb-export"
+          data-tip={t("Export a GIF, WebP or MP4")}
+          data-kbd="Ctrl+E"
+          onClick={() => ed.setShowExport(true)}
+        >
+          <Icon name="export" size={14} />
+          {t("Export")}
+        </button>
+      </Show>
 
       <Show when={!isMac}>
         <WindowControls />

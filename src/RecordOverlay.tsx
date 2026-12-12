@@ -6,7 +6,7 @@ import { t } from "./i18n";
 import { Icon } from "./icons";
 import { stopKeys, zoomKeys } from "./hotkeys";
 import { layout, prefs } from "./prefs";
-import { Menu, type MenuItem, Rich, toast } from "./ui";
+import { Menu, type MenuItem, toast } from "./ui";
 import { createPreviewClient } from "./preview";
 import type { RecordTarget } from "./editor/recordFlow";
 import {
@@ -33,7 +33,7 @@ import { CURSOR_MODES, cursorSummary, pushCursorMode } from "./cursorMode";
 import { COUNTDOWN_CHOICES, FPS_CHOICES, ZOOM_CHOICES } from "./recordOptions";
 import { pushTakeDefaults } from "./takeDefaults";
 import "./RecordOverlay.css";
-import { keyCaps } from "./platform";
+import { keyText } from "./platform";
 
 /** Mirrors src-tauri session::RecordingSummary. */
 interface Summary {
@@ -860,14 +860,13 @@ export default function RecordOverlay(props: {
     drag = null;
     if (p.ratio === "full" || p.ratio === null || props.target?.kind === "window") {
       // Full screen and window targets need no rectangle; Custom starts empty (Start
-      // stays disabled until the user draws), so the highlighted chip ALWAYS matches
+      // stays disabled until the user draws), so the chosen preset matches
       // what will actually record.
       setSel(null);
       setCursor(p.ratio === "full" || props.target?.kind === "window" ? "default" : "crosshair");
       return;
     }
-    // Seed a centered 2/3-width rectangle in the chosen aspect so the highlight on the
-    // chip matches a real, visible region from the first frame.
+    // Seed a visible region in the chosen aspect.
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const w = Math.round(vw * 0.66);
@@ -981,7 +980,6 @@ export default function RecordOverlay(props: {
           <div
             class="rec-panel"
             classList={{
-              live: phase() === "recording",
               paused: paused(),
               large: prefs.livePreview() && layout.panelLarge(),
             }}
@@ -1010,7 +1008,7 @@ export default function RecordOverlay(props: {
                             <button
                               type="button"
                               class="rec-icon-btn"
-                              aria-label={t("Show live preview")}
+                              aria-label={t("Show live preview")} data-tip={t("Show live preview")}
                               onClick={() => setLivePreview(true)}
                             >
                               <Icon name="eye" size={14} />
@@ -1060,7 +1058,7 @@ export default function RecordOverlay(props: {
                     <button
                       type="button"
                       class="rec-icon-btn"
-                      aria-label={t("Show live preview")}
+                      aria-label={t("Show live preview")} data-tip={t("Show live preview")}
                       onClick={() => setLivePreview(true)}
                     >
                       <Icon name="eye" size={14} />
@@ -1078,6 +1076,8 @@ export default function RecordOverlay(props: {
                     <button
                       type="button"
                       class="rec-stop mini"
+                      data-tip={t("Stop and open the editor")}
+                      data-kbd={stopKeys()}
                       aria-label={t("Stop recording")}
                       onClick={() => void stop()}
                     >
@@ -1175,21 +1175,9 @@ export default function RecordOverlay(props: {
                 </Show>
                 <Show when={phase() === "recording" && paused()}>
                   <div class="rec-paused-veil">
-                    <span class="rec-paused-badge">{t("Paused")}</span>
+                    <Icon name="pause" size={24} />
                     <span class="rec-sub">{t("This gap is cut from the take")}</span>
-                    <button type="button" class="rec-resume-pill" onClick={() => void togglePause()}>
-                      <Icon name="play" size={12} />
-                      {t("Resume")}
-                    </button>
                   </div>
-                </Show>
-                <Show when={phase() === "recording" && !paused() && props.zoom > 1}>
-                  <span class="rec-previewtag">
-                    <Rich
-                      text={t("{keys} zooms {amount}×", { amount: props.zoom.toFixed(1) })}
-                      parts={{ keys: () => <For each={keyCaps(zoomKeys())}>{(k) => <kbd>{k}</kbd>}</For> }}
-                    />
-                  </span>
                 </Show>
                 <Show when={phase() === "recording" && (prefs.recordMic() || prefs.recordSystem())}>
                   <div class="rec-audio">
@@ -1216,17 +1204,7 @@ export default function RecordOverlay(props: {
                       when={phase() === "finalizing"}
                       fallback={
                         <>
-                          <div class="rec-timebox">
-                            <span class="rec-time" aria-live="off">
-                              {fmt(0)}
-                            </span>
-                            <span class="rec-hint">
-                              <Rich
-                                text={t("{keys} cancels")}
-                                parts={{ keys: () => <kbd>Esc</kbd> }}
-                              />
-                            </span>
-                          </div>
+                          <span class="rec-hint">{t("{keys} cancels", { keys: "Esc" })}</span>
                           <div class="rec-btn-group">
                             <button
                               type="button"
@@ -1256,12 +1234,11 @@ export default function RecordOverlay(props: {
                     <span class="rec-time" classList={{ paused: paused() }} aria-live="off">
                       {fmt(elapsed())}
                     </span>
-                    <span class="rec-hint">
-                      <Rich
-                        text={t("{keys} stops")}
-                        parts={{ keys: () => <For each={keyCaps(stopKeys())}>{(k) => <kbd>{k}</kbd>}</For> }}
-                      />
-                    </span>
+                    <Show when={prefs.hints() && props.zoom > 1 && !paused()}>
+                      <span class="rec-hint">
+                        {t("{keys} zooms {amount}×", { keys: keyText(zoomKeys()), amount: props.zoom.toFixed(1) })}
+                      </span>
+                    </Show>
                   </div>
                   <div class="rec-btn-group">
                     <button
@@ -1400,33 +1377,42 @@ export default function RecordOverlay(props: {
 
         <div
           class="hud"
-          classList={{ "hud-top": hudAtTop(), "hud-compact": vp().w < 1040 }}
+          classList={{ "hud-top": hudAtTop() }}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <Show when={!windowMode()}>
-            <div class="hud-group">
-              <span class="hud-label">{t("Area")}</span>
-              <div class="hud-seg">
-                <For each={PRESETS()}>
-                  {(p) => (
-                    <button
-                      type="button"
-                      class="hud-chip"
-                      classList={{ on: preset().id === p.id }}
-                      aria-pressed={preset().id === p.id}
-                      data-tip={p.hint}
-                      onClick={() => pickPreset(p)}
-                    >
-                      {p.id === "full" ? t("Full") : p.id === "free" ? t("Free") : p.label}
-                    </button>
-                  )}
-                </For>
-              </div>
-            </div>
+            <Menu
+              class="hud-menu"
+              items={() => [
+                { heading: t("Area") },
+                ...PRESETS().map((p) => ({
+                  label: p.ratio === "full" ? p.label : `${p.label} · ${p.hint}`,
+                  checked: preset().id === p.id,
+                  onSelect: () => {
+                    if (preset().id !== p.id) pickPreset(p);
+                    selRootEl?.focus();
+                  },
+                })),
+              ]}
+              trigger={(m) => (
+                <button
+                  type="button"
+                  class="hud-options tabular"
+                  ref={m.ref}
+                  classList={{ on: m.open }}
+                  data-tip={t("Aspect ratio")}
+                  onClick={m.toggle}
+                >
+                  <Icon name={preset().ratio === "full" ? "fullscreen" : "region"} size={16} />
+                  <span>{preset().ratio === null ? t("Region") : preset().label}</span>
+                  <Icon name={hudAtTop() ? "chevronDown" : "chevronUp"} size={12} />
+                </button>
+              )}
+            />
             <span class="hud-sep" />
           </Show>
           <Show
-            when={vp().w >= 1040}
+            when={vp().w >= 880}
             fallback={
               <Menu
                 class="hud-menu"
@@ -1450,7 +1436,7 @@ export default function RecordOverlay(props: {
                   >
                     <Icon name="sliders" size={14} />
                     <span>{t("Setup")}</span>
-                    <Icon name="chevronUp" size={12} />
+                    <Icon name={hudAtTop() ? "chevronDown" : "chevronUp"} size={12} />
                   </button>
                 )}
               />
@@ -1473,7 +1459,7 @@ export default function RecordOverlay(props: {
                   <Show when={prefs.recordMic()}>
                     <LevelMeter level={levels.mic()} class="hud-meter" />
                   </Show>
-                  <Icon name="chevronUp" size={12} />
+                  <Icon name={hudAtTop() ? "chevronDown" : "chevronUp"} size={12} />
                 </button>
               )}
             />
@@ -1492,7 +1478,7 @@ export default function RecordOverlay(props: {
                 >
                   <Icon name={prefs.recordCamera() ? "camera" : "cameraOff"} size={14} />
                   <span>{prefs.recordCamera() ? t("Camera") : t("No camera")}</span>
-                  <Icon name="chevronUp" size={12} />
+                  <Icon name={hudAtTop() ? "chevronDown" : "chevronUp"} size={12} />
                 </button>
               )}
             />
@@ -1515,7 +1501,7 @@ export default function RecordOverlay(props: {
                 >
                   <Icon name="sliders" size={14} />
                   <span>{t("Options")}</span>
-                  <Icon name="chevronUp" size={12} />
+                  <Icon name={hudAtTop() ? "chevronDown" : "chevronUp"} size={12} />
                 </button>
               )}
             />
@@ -1537,7 +1523,6 @@ export default function RecordOverlay(props: {
             </Show>
             <Show
               when={!windowMode() && preset().ratio !== "full" && sel()}
-              fallback={<span class="hud-dims">{windowMode() ? t("Window") : dims()}</span>}
             >
               {(r) => {
                 const phys = () => {

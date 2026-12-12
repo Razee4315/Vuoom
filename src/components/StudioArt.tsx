@@ -24,84 +24,41 @@ export function ContactSheetArt(props: ArtProps): JSX.Element {
   );
 }
 
-/** Studio-framed preview illustration of the bundled 1600x900 sample recording for Home. */
-export function SamplePreviewArt(props: ArtProps): JSX.Element {
+/** The same scale and stroke weight across all three capture choices. */
+export function CaptureArt(props: { mode: "region" | "full" | "window" }): JSX.Element {
   return (
     <svg
-      class={props.class}
-      viewBox="0 0 640 360"
-      preserveAspectRatio="xMidYMid meet"
+      width={76}
+      height={56}
+      viewBox="0 0 76 56"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
       {...decorative}
     >
-      {/* Subtle studio mat frame */}
-      <rect x="0" y="0" width="640" height="360" fill="var(--stage-bg)" />
-      <rect
-        x="40"
-        y="28"
-        width="560"
-        height="304"
-        rx="14"
-        fill="var(--panel-2)"
-        stroke="var(--line)"
-        stroke-width="1.5"
-      />
-      {/* App window chrome */}
-      <path d="M40 60h560" stroke="var(--hairline)" stroke-width="1.5" />
-      <circle cx="60" cy="44" r="4" fill="var(--line-strong)" />
-      <circle cx="74" cy="44" r="4" fill="var(--line-strong)" />
-      <circle cx="88" cy="44" r="4" fill="var(--line-strong)" />
-      <rect x="230" y="38" width="180" height="12" rx="6" fill="var(--raised)" />
-      {/* Left sidebar in recorded UI */}
-      <rect x="56" y="76" width="128" height="238" rx="8" fill="var(--panel)" stroke="var(--hairline)" />
-      <rect x="70" y="92" width="100" height="10" rx="4" fill="var(--ink)" opacity="0.85" />
-      <rect x="70" y="114" width="76" height="8" rx="4" fill="var(--muted)" opacity="0.45" />
-      <rect x="70" y="132" width="88" height="8" rx="4" fill="var(--muted)" opacity="0.35" />
-      <rect x="70" y="150" width="64" height="8" rx="4" fill="var(--muted)" opacity="0.3" />
-      <rect x="70" y="178" width="100" height="1" fill="var(--hairline)" />
-      <rect x="70" y="194" width="82" height="8" rx="4" fill="var(--muted)" opacity="0.35" />
-      <rect x="70" y="212" width="70" height="8" rx="4" fill="var(--muted)" opacity="0.3" />
-      {/* Main canvas area in recorded UI */}
-      <rect x="198" y="76" width="386" height="238" rx="8" fill="var(--panel)" stroke="var(--hairline)" />
-      <rect x="220" y="98" width="150" height="14" rx="5" fill="var(--text)" opacity="0.82" />
-      <rect x="220" y="122" width="236" height="8" rx="4" fill="var(--muted)" opacity="0.45" />
-      <rect x="220" y="140" width="196" height="8" rx="4" fill="var(--muted)" opacity="0.35" />
-      {/* Action card being zoomed & clicked */}
-      <rect
-        x="220"
-        y="170"
-        width="342"
-        height="120"
-        rx="10"
-        fill="var(--raised)"
-        stroke="var(--line)"
-        stroke-width="1.25"
-      />
-      <rect x="240" y="192" width="118" height="10" rx="4" fill="var(--text-2)" opacity="0.7" />
-      <rect x="240" y="212" width="184" height="8" rx="4" fill="var(--muted)" opacity="0.4" />
-      <rect x="448" y="238" width="94" height="32" rx="7" fill="var(--ink)" />
-      <rect x="468" y="250" width="54" height="8" rx="4" fill="var(--ink-text)" />
-      {/* Zoom focus framing reticle + click ripple + crisp pointer */}
-      <rect
-        x="388"
-        y="186"
-        width="184"
-        height="112"
-        rx="10"
-        fill="none"
-        stroke="var(--ink)"
-        stroke-width="1.5"
-        stroke-dasharray="6 5"
-        opacity="0.7"
-      />
-      <circle cx="495" cy="254" r="24" fill="none" stroke="var(--ink)" stroke-width="1.5" opacity="0.35" />
-      <circle cx="495" cy="254" r="13" fill="none" stroke="var(--ink)" stroke-width="1.5" opacity="0.7" />
-      <path
-        d="M495 254l16 11-7 1.6 4.4 9.6-4.2 2-4.4-9.6-4.8 5.2Z"
-        fill="var(--ink)"
-        stroke="var(--stage-bg)"
-        stroke-width="1.5"
-        stroke-linejoin="round"
-      />
+      {props.mode === "region" && (
+        <>
+          <rect x="11" y="8" width="52" height="36" rx="4" fill="currentColor" fill-opacity=".06" stroke-dasharray="3 5" />
+          <path d="M11 17v-5a4 4 0 0 1 4-4h5m34 0h5a4 4 0 0 1 4 4v5M11 35v5a4 4 0 0 0 4 4h5" />
+          <path d="M32 26h10m-5-5v10" />
+          <path d="m50 33 16 10-7 1.5 4 8-3 1.5-4-8-5 5Z" stroke="var(--raised)" fill="currentColor" />
+        </>
+      )}
+      {props.mode === "full" && (
+        <>
+          <rect x="9" y="6" width="58" height="37" rx="4" fill="currentColor" fill-opacity=".06" />
+          <path d="M30 50h16m-8-7v7M17 20v-6h7m28 0h7v6m0 9v6h-7m-28 0h-7v-6" />
+        </>
+      )}
+      {props.mode === "window" && (
+        <>
+          <path d="M17 39h-5a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4h38a4 4 0 0 1 4 4v2" opacity=".65" />
+          <rect x="23" y="17" width="45" height="33" rx="4" fill="currentColor" fill-opacity=".06" />
+          <path d="M23 27h45m-38-5h.2m4.8 0h.2m4.8 0h.2" />
+        </>
+      )}
     </svg>
   );
 }

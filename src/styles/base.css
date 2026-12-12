@@ -454,6 +454,47 @@
   .seg-btn.on {
     color: var(--text);
   }
+  /* Illustrated choices use the same roving selection and keyboard behavior as compact Seg. */
+  .seg.illustrated {
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+  .seg.illustrated .seg-thumb {
+    display: none;
+  }
+  .seg.illustrated .seg-btn {
+    height: auto;
+    min-height: 124px;
+    flex-direction: column;
+    gap: var(--s-3);
+    margin-inline: var(--s-1);
+    padding: var(--s-4) var(--s-1);
+    border: 1px solid transparent;
+    border-radius: var(--r-lg);
+    font-size: var(--fs-md);
+    font-weight: var(--fw-semibold);
+    transition: none;
+  }
+  .seg.illustrated .seg-btn:hover {
+    background: var(--panel-2);
+    color: var(--text);
+  }
+  .seg.illustrated .seg-btn.on {
+    border-color: var(--ink);
+    background: var(--raised);
+    color: var(--text);
+  }
+  @media (max-height: 680px) {
+    .seg.illustrated .seg-btn {
+      min-height: 96px;
+      gap: var(--s-2);
+      padding-block: var(--s-2);
+    }
+    .seg.illustrated svg {
+      height: 44px;
+    }
+  }
   .seg.disabled {
     opacity: 0.45;
   }
@@ -680,6 +721,14 @@
   .audio-picker:hover,
   .audio-picker.on {
     border-color: var(--line-strong);
+  }
+  .audio-picker.ghost {
+    border-color: transparent;
+    background: transparent;
+  }
+  .audio-picker.ghost:is(:hover, .on) {
+    background: var(--hover);
+    color: var(--text);
   }
   .audio-picker > svg:first-child {
     color: var(--t-audio);

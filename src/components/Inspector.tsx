@@ -1,9 +1,4 @@
-// The inspector: a resizable, collapsible right panel with two tabs.
-//  - Selection: every property of whatever is selected (single or multi-selected
-//    annotations, zoom, speed, cut, caption), the armed tool's card + clip annotation
-//    list, or a calm empty state.
-//  - Clip: pinned search + clip summary + grouped whole-recording settings (Framing,
-//    Motion, Sound & Text, Presentation, Clip facts).
+// The Video tab opens one editing task at a time. Selection follows tools and timeline items.
 import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { trackLabel } from "../editor/audio";
 import {
@@ -32,8 +27,6 @@ import {
   Rich,
   Section,
   Seg,
-  sectionQuery,
-  setSectionQuery,
   Slider,
   SwatchGroup,
   Switch,
@@ -66,74 +59,44 @@ const TOOL_ICON: Record<Tool, IconName> = {
 
 export default function Inspector() {
   const ed = useEditor();
-  // Manual tab lock: clicking or keyboard-activating a tab pins that choice until the
-  // user picks the other tab or opens a different clip.
+  // A tab choice holds until the next tool, selection change or clip.
   const [manualTab, setManualTab] = createSignal<InspectorTab | null>(null);
   const suggestedTab = (): InspectorTab => (ed.somethingSelected() || ed.drawingToolActive() ? "selection" : "clip");
-  const tab = (): InspectorTab => manualTab() ?? suggestedTab();
+  const tab = createMemo(() => manualTab() ?? suggestedTab());
 
-  // Roving tabindex for the Selection / Clip tablist.
+  // Roving tabindex for the Video / Selection tablist.
   let tablistEl: HTMLDivElement | undefined;
   const [rovingTab, setRovingTab] = createSignal<InspectorTab | null>(null);
   const tabTarget = (): InspectorTab => rovingTab() ?? tab();
   const onRovingKey = createRovingTabindex(() => tablistEl, '[role="tab"]', { orientation: "horizontal" });
 
-  // Settings search (Clip tab): pinned outside .insp-scroll; Ctrl+F jumps here.
   let searchEl: HTMLInputElement | undefined;
-  let searchRaf = 0;
-  const [query, setQuery] = createSignal("");
-  const [noMatch, setNoMatch] = createSignal(false);
+  let scrollEl: HTMLDivElement | undefined;
+  const [query, search] = createSignal("");
+  const [page, setPage] = createSignal<EditPage | null>(null);
+  createEffect(on([ed.clipId, ed.hasClip], () => {
+    setManualTab(null);
+    setPage(null);
+    search("");
+  }));
+  createEffect(on([ed.tool, ed.somethingSelected], () => setManualTab(null)));
 
-  const checkSearchMatches = () => {
-    cancelAnimationFrame(searchRaf);
-    if (!sectionQuery()) {
-      setNoMatch(false);
-      return;
-    }
-    searchRaf = requestAnimationFrame(() => {
-      searchRaf = 0;
-      const shown = document.querySelectorAll(".insp-scroll .sect[data-sect^='clip-']:not(.sect-miss)");
-      setNoMatch(!!sectionQuery() && shown.length === 0);
-    });
-  };
-  const search = (q: string) => {
-    setQuery(q);
-    setSectionQuery(q);
-    checkSearchMatches();
-  };
-
-  // Reset manual tab lock & search only when a different clip opens or closes.
-  createEffect(
-    on(
-      () => [ed.clipId(), ed.hasClip()] as const,
-      () => {
-        setManualTab(null);
-        search("");
-      },
-      { defer: true },
-    ),
-  );
-
-  // Re-evaluate search matches whenever returning to the Clip tab with an active query.
-  createEffect(() => {
-    if (tab() === "clip" && sectionQuery()) checkSearchMatches();
-  });
+  createEffect(on([page, query, tab], () => scrollEl?.scrollTo(0, 0)));
 
   const onFind = (e: KeyboardEvent) => {
-    if (mod(e) && !e.shiftKey && !e.altKey && e.code === "KeyF" && tab() === "clip" && searchEl && !ed.isModal()) {
+    if (mod(e) && !e.shiftKey && !e.altKey && e.code === "KeyF" && !ed.isModal()) {
       e.preventDefault();
-      searchEl.focus();
-      searchEl.select();
+      setManualTab("clip");
+      queueMicrotask(() => {
+        searchEl?.focus();
+        searchEl?.select();
+      });
     }
   };
   // In the capture phase, next to the editor's own key guard: that guard swallows Ctrl+F as
   // a browser shortcut and stops it there, so a listener later in the path never hears it.
   onMount(() => window.addEventListener("keydown", onFind, true));
-  onCleanup(() => {
-    window.removeEventListener("keydown", onFind, true);
-    cancelAnimationFrame(searchRaf);
-    setSectionQuery("");
-  });
+  onCleanup(() => window.removeEventListener("keydown", onFind, true));
 
   // Resize: the width follows the pointer through a local signal while dragging, and is
   // persisted to localStorage once on release (no storage write per pointermove).
@@ -160,20 +123,6 @@ export default function Inspector() {
     setDragW(null);
     document.body.classList.remove("resizing-x");
   };
-
-  // Entrance motion plays when the panel mounts or the tab switches, never on every
-  // selection change inside the same tab (sections remount as the selection changes).
-  const [entering, setEntering] = createSignal(true);
-  let enterTimer: number | undefined;
-  const settledTab = createMemo(tab); // notifies only when the tab really changes
-  createEffect(
-    on(settledTab, () => {
-      setEntering(true);
-      clearTimeout(enterTimer);
-      enterTimer = window.setTimeout(() => setEntering(false), 360);
-    }),
-  );
-  onCleanup(() => clearTimeout(enterTimer));
 
   const onTabKeyDown = (target: InspectorTab) => (e: KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -215,6 +164,21 @@ export default function Inspector() {
         >
           <button
             type="button"
+            id="insp-tab-clip"
+            role="tab"
+            class="insp-tab"
+            classList={{ on: tab() === "clip" }}
+            aria-selected={tab() === "clip"}
+            aria-controls="insp-panel-clip"
+            tabindex={tabTarget() === "clip" ? 0 : -1}
+            onFocus={() => setRovingTab("clip")}
+            onClick={() => setManualTab("clip")}
+            onKeyDown={onTabKeyDown("clip")}
+          >
+            {t("Video")}
+          </button>
+          <button
+            type="button"
             id="insp-tab-selection"
             role="tab"
             class="insp-tab"
@@ -230,21 +194,6 @@ export default function Inspector() {
             <Show when={ed.selCount() > 1}>
               <span class="badge tabular">{ed.selCount()}</span>
             </Show>
-          </button>
-          <button
-            type="button"
-            id="insp-tab-clip"
-            role="tab"
-            class="insp-tab"
-            classList={{ on: tab() === "clip" }}
-            aria-selected={tab() === "clip"}
-            aria-controls="insp-panel-clip"
-            tabindex={tabTarget() === "clip" ? 0 : -1}
-            onFocus={() => setRovingTab("clip")}
-            onClick={() => setManualTab("clip")}
-            onKeyDown={onTabKeyDown("clip")}
-          >
-            {t("Clip")}
           </button>
         </div>
         <IconButton
@@ -264,7 +213,7 @@ export default function Inspector() {
               class="input"
               type="search"
               placeholder={t("Search settings")}
-              aria-label={t("Search clip settings")}
+              aria-label={t("Search video settings")}
               spellcheck={false}
               value={query()}
               onInput={(e) => search(e.currentTarget.value)}
@@ -294,8 +243,8 @@ export default function Inspector() {
       </Show>
       <div
         id={tab() === "selection" ? "insp-panel-selection" : "insp-panel-clip"}
+        ref={scrollEl}
         class="insp-scroll"
-        classList={{ entering: entering() }}
         role="tabpanel"
         aria-labelledby={tab() === "selection" ? "insp-tab-selection" : "insp-tab-clip"}
       >
@@ -304,7 +253,8 @@ export default function Inspector() {
           fallback={
             <ClipPanel
               query={query}
-              noMatch={noMatch}
+              page={page()}
+              setPage={setPage}
               onClear={() => {
                 search("");
                 searchEl?.focus();
@@ -571,7 +521,7 @@ function MultiSelectProps() {
         </Section>
       </Show>
 
-      <Section id="multi-timing" title={t("Timing")} icon="timer">
+      <Section id="multi-timing" title={t("Timing")} icon="timer" defaultOpen={false}>
         <Field label={t("Appears")}>
           <ScrubField
             value={sharedStart()}
@@ -730,15 +680,14 @@ function ToolCard() {
         <button type="button" class="btn primary block" onClick={() => void ed.placeDefaultForTool()}>
           <Icon name="plus" size={14} /> {t("Place {label}…", { label: placeLabel() })}
         </button>
-        <p class="note">
-          <Rich
-            text={t("Options appear here once you place one. Hold {shift} for clean angles and squares, {esc} returns to Select.")}
-            parts={{ shift: () => <kbd>Shift</kbd>, esc: () => <kbd>Esc</kbd> }}
-          />
-        </p>
-        <Field label={t("Draw several")} description={t("Keep this tool after each one instead of returning to Select")}>
+        <Field label={t("Draw several")} hint={t("Keep this tool after each one instead of returning to Select")}>
           <Switch checked={ed.toolLock()} label={t("Draw several")} onChange={(v) => ed.setToolLock(v)} />
         </Field>
+        <Show when={prefs.hints()}>
+          <p class="note">
+            <Rich text={t("Press {esc} to return to Select.")} parts={{ esc: () => <kbd>Esc</kbd> }} />
+          </p>
+        </Show>
       </div>
       <AnnotationList />
     </Show>
@@ -832,7 +781,7 @@ function TimingSection(props: { id: string }) {
   const ed = useEditor();
   const r = () => ed.selectedRange()!;
   return (
-    <Section id={`${props.id}-timing`} title={t("Timing")} icon="timer">
+    <Section id={`${props.id}-timing`} title={t("Timing")} icon="timer" defaultOpen={false}>
       <Field label={t("Appears")}>
         <ScrubField
           value={Number(r().start.toFixed(2))}
@@ -1054,7 +1003,7 @@ function AnnotationProps() {
                 </div>
               </Field>
             </Section>
-            <Section id="ann-font" title={t("Typeface")} icon="text">
+            <Section id="ann-font" title={t("Typeface")} icon="text" defaultOpen={false}>
               <div class="font-grid">
                 <For each={TEXT_FONTS()}>
                   {(f) => (
@@ -1358,7 +1307,7 @@ function ZoomProps() {
           />
         </Field>
       </Section>
-      <Section id="zoom-timing" title={t("Timing")} icon="timer">
+      <Section id="zoom-timing" title={t("Timing")} icon="timer" defaultOpen={false}>
         <Field label={t("Start")}>
           <ScrubField
             value={Number(z().start.toFixed(2))}
@@ -1435,7 +1384,7 @@ function SpeedProps() {
           </For>
         </div>
       </Section>
-      <Section id="speed-timing" title={t("Timing")} icon="timer">
+      <Section id="speed-timing" title={t("Timing")} icon="timer" defaultOpen={false}>
         <Field label={t("Start")}>
           <ScrubField
             value={Number(r().start.toFixed(2))}
@@ -1535,7 +1484,7 @@ function CaptionProps() {
         />
         <p class="note">{t("Two short lines read best. Drag the ends of the bar on the timeline to retime it.")}</p>
       </Section>
-      <Section id="caption-timing" title={t("Timing")} icon="timer">
+      <Section id="caption-timing" title={t("Timing")} icon="timer" defaultOpen={false}>
         <Field label={t("Shows at")}>
           <ScrubField
             value={Number(c().range.start.toFixed(2))}
@@ -1590,7 +1539,15 @@ const CROPS = (): { id: string; label: string; ratio: number | null }[] => [
 
 const SKIMS = [2, 3, 4, 6, 8];
 
-function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear: () => void }) {
+type EditPage = "frame" | "crop" | "zoom" | "pacing" | "audio" | "captions" | "pointer" | "overlays" | "camera" | "info";
+type EditGroup = { title: string; hint: string; icon: IconName; pages: EditPage[] };
+
+function ClipPanel(props: {
+  query: () => string;
+  page: EditPage | null;
+  setPage: (page: EditPage | null) => void;
+  onClear: () => void;
+}) {
   const ed = useEditor();
   const cropMatches = (c: CropRect | null, ratio: number | null) => {
     if (!ratio) return !c;
@@ -1638,89 +1595,126 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
     return parts.length > 0 ? parts.join(" · ") : t("Off");
   };
 
-  const [editingClipName, setEditingClipName] = createSignal(false);
-  const [clipNameDraft, setClipNameDraft] = createSignal("");
-  let clipNameInputEl: HTMLInputElement | undefined;
-  let clipNameBtnEl: HTMLButtonElement | undefined;
-  let clipNameFinishing = false;
-
-  const beginClipNameEdit = () => {
-    clipNameFinishing = false;
-    setClipNameDraft(ed.projectName());
-    setEditingClipName(true);
+  const titles = createMemo<Record<EditPage, string>>(() => ({
+    frame: t("Frame"), crop: t("Crop"), zoom: t("Zooms"), pacing: t("Speed & cuts"),
+    audio: t("Audio"), captions: t("Captions"), pointer: t("Pointer"), overlays: t("Clicks & keys"),
+    camera: t("Camera"), info: t("Video details"),
+  }));
+  const groups = createMemo<EditGroup[]>(() => [
+    { title: t("Frame & background"), hint: t("Pick a backdrop or crop the video"), icon: "frame", pages: ["frame", "crop"] },
+    { title: t("Zoom & timing"), hint: t("Zoom in, speed up or cut pauses"), icon: "timer", pages: ["zoom", "pacing"] },
+    { title: t("Audio & captions"), hint: t("Adjust volume or add subtitles"), icon: "waves", pages: ["audio", "captions"] },
+    { title: t("Mouse & keyboard"), hint: t("Show clicks and keyboard shortcuts"), icon: "cursor", pages: ["pointer", "overlays"] },
+    { title: t("Camera"), hint: t("Move or resize the camera bubble"), icon: "camera", pages: ["camera"] },
+  ]);
+  const group = createMemo(() => {
+    const page = props.page;
+    return page ? groups().find((g) => g.pages.includes(page)) : undefined;
+  });
+  const query = () => props.query().trim().toLowerCase();
+  let back: HTMLButtonElement | undefined;
+  let menu: HTMLDivElement | undefined;
+  const navigate = (target: EditPage | null) => {
+    const from = group()?.pages[0] ?? "info";
+    props.setPage(target);
     queueMicrotask(() => {
-      clipNameInputEl?.focus();
-      clipNameInputEl?.select();
+      if (target) back?.focus();
+      else menu?.querySelector<HTMLElement>(`[data-page="${from}"]`)?.focus();
     });
   };
-  const endClipNameEdit = (commit: boolean) => {
-    if (clipNameFinishing) return;
-    clipNameFinishing = true;
-    const raw = clipNameDraft();
-    setEditingClipName(false);
-    if (commit) void ed.commitProjectName(raw);
-    queueMicrotask(() => clipNameBtnEl?.focus());
-  };
+
+  // Mount expensive controls only for the chosen task. Search also inspects their
+  // localized field labels, without filtering the separate Selection tab.
+  function ClipSection(section: { id: EditPage; keywords: string; aside: JSX.Element; children: JSX.Element }) {
+    const [body, setBody] = createSignal<HTMLDivElement>();
+    const matches = () => {
+      const q = query();
+      if (!q) return true;
+      const text = `${titles()[section.id]} ${section.keywords} ${body()?.textContent ?? ""}`.toLowerCase();
+      return q.split(/\s+/).every((word) => text.includes(word));
+    };
+    return (
+      <Show when={query() || props.page === section.id}>
+        <section class="sect clip-detail" data-sect={`clip-${section.id}`} hidden={!matches()}>
+          <Show when={query()}>
+            <header class="sect-head">
+              <strong>{titles()[section.id]}</strong>
+              {section.aside}
+            </header>
+          </Show>
+          <div
+            class="sect-body"
+            ref={(el) => {
+              setBody(el);
+              onCleanup(() => setBody(undefined));
+            }}
+          >
+            {section.children}
+          </div>
+        </section>
+      </Show>
+    );
+  }
 
   return (
     <>
-      <Show when={!sectionQuery()}>
-        <div class="clip-summary">
-          <div class="clip-summary-head">
-            <span class="clip-summary-label">{t("Project name")}</span>
-            <span class="clip-summary-status" classList={{ dirty: ed.dirty() }}>
-              {ed.dirty() ? t("Unsaved changes") : ed.projectDir() ? t("Saved") : t("Unsaved")}
-            </span>
-          </div>
-          <Show
-            when={editingClipName()}
-            fallback={
-              <button
-                ref={clipNameBtnEl}
-                type="button"
-                class="clip-summary-btn"
-                aria-label={t("Rename project, {name}", { name: ed.projectName() })}
-                onClick={beginClipNameEdit}
-              >
-                <span class="clip-summary-name">{ed.projectName()}</span>
-                <Icon name="pencil" size={12} class="clip-summary-edit" />
-              </button>
-            }
-          >
-            <input
-              ref={clipNameInputEl}
-              class="input clip-summary-input"
-              value={clipNameDraft()}
-              spellcheck={false}
-              aria-label={t("Project name")}
-              onInput={(e) => setClipNameDraft(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.isComposing) return;
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  endClipNameEdit(false);
-                } else if (e.key === "Enter") {
-                  e.preventDefault();
-                  endClipNameEdit(true);
-                }
-              }}
-              onBlur={() => endClipNameEdit(true)}
-            />
-          </Show>
-          <div class="clip-summary-meta tabular">
-            <Show when={ed.outSize()}>
-              {(s) => (
-                <span>
-                  {s().w}×{s().h}
+      <Show when={!query()}>
+        <Show
+          when={props.page}
+          fallback={
+            <div class="edit-menu" ref={menu}>
+              <For each={groups()}>
+                {(item) => (
+                  <Show when={item.pages[0] !== "camera" || ed.cameraOverlay()}>
+                    <button type="button" class="btn ghost edit-task" data-page={item.pages[0]} onClick={() => navigate(item.pages[0])}>
+                      <Icon name={item.icon} size={18} />
+                      <span class="choice-card-text">
+                        <strong>{item.title}</strong>
+                        <small>{item.hint}</small>
+                      </span>
+                      <Icon name="chevronRight" size={14} />
+                    </button>
+                  </Show>
+                )}
+              </For>
+              <div class="clip-summary tabular">
+                <button type="button" class="btn ghost sm" data-page="info" onClick={() => navigate("info")}>
+                  <Icon name="info" size={14} /> {titles().info}
+                </button>
+                <span classList={{ dirty: ed.dirty() }}>
+                  {ed.dirty() ? t("Unsaved changes") : ed.projectDir() ? t("Saved") : t("Unsaved")}
                 </span>
+              </div>
+            </div>
+          }
+        >
+          <div class="edit-nav">
+            <button
+              type="button"
+              class="btn ghost"
+              ref={back}
+              aria-label={t("Back to all edits")}
+              data-tip={t("Back to all edits")}
+              onClick={() => navigate(null)}
+            >
+              <Icon name="chevronLeft" size={16} /> {group()?.title ?? titles().info}
+            </button>
+            <Show when={group()?.pages.length === 2 && group()}>
+              {(item) => (
+                <Seg
+                  full
+                  label={item().title}
+                  options={item().pages.map((value) => ({ value, label: titles()[value] }))}
+                  value={props.page!}
+                  onChange={props.setPage}
+                />
               )}
             </Show>
-            <span>{outDur().toFixed(1)}s</span>
           </div>
-        </div>
+        </Show>
       </Show>
 
-      <Show when={props.noMatch()}>
+      <Show when={query()}>
         <div class="clip-search-empty">
           <Icon name="search" size={18} />
           <strong>{t("No matching settings")}</strong>
@@ -1731,13 +1725,9 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
         </div>
       </Show>
 
-      <div class="insp-group">
-        <div class="insp-group-label">{t("Framing")}</div>
-        <Section
-          id="clip-frame"
-          title={t("Frame")}
-          icon="frame"
-          defaultOpen={true}
+      <Show when={props.page || query()}>
+        <ClipSection
+          id="frame"
           keywords={t("padding corners rounded radius shadow backdrop background wallpaper picture image photo color gradient border")}
           aside={<span class="badge">{isCustomFrame() ? t("Custom") : frameName()}</span>}
         >
@@ -1912,13 +1902,10 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
               )}
             </Show>
           </Show>
-        </Section>
+        </ClipSection>
 
-        <Section
-          id="clip-crop"
-          title={t("Crop")}
-          icon="crop"
-          defaultOpen={false}
+        <ClipSection
+          id="crop"
           keywords={t("aspect ratio 16:9 square vertical portrait 9:16 reel shorts tiktok edges")}
           aside={<span class="badge">{cropName()}</span>}
         >
@@ -1949,16 +1936,10 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
               })}
             </p>
           </Show>
-        </Section>
-      </div>
+        </ClipSection>
 
-      <div class="insp-group">
-        <div class="insp-group-label">{t("Motion")}</div>
-        <Section
-          id="clip-zoom"
-          title={t("Zooms")}
-          icon="zoomIn"
-          defaultOpen={false}
+        <ClipSection
+          id="zoom"
           keywords={t("zoom auto camera motion blur strength close magnify")}
           aside={
             <span class="badge tabular">
@@ -1998,13 +1979,10 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
           <Field label={t("Motion blur")} description={t("Softens fast zooms and pans the way a camera's shutter does")}>
             <Switch checked={ed.motionBlur()} label={t("Motion blur")} onChange={() => ed.toggleMotionBlur()} />
           </Field>
-        </Section>
+        </ClipSection>
 
-        <Section
-          id="clip-pacing"
-          title={t("Pacing")}
-          icon="speed"
-          defaultOpen={false}
+        <ClipSection
+          id="pacing"
           keywords={t("speed skim idle fast faster silence cut length duration")}
           aside={<span class="badge tabular">{outDur().toFixed(1)}s</span>}
         >
@@ -2048,16 +2026,10 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
               </Show>
             </span>
           </Field>
-        </Section>
-      </div>
+        </ClipSection>
 
-      <div class="insp-group">
-        <div class="insp-group-label">{t("Sound & Text")}</div>
-        <Section
-          id="clip-audio"
-          title={t("Audio")}
-          icon="waves"
-          defaultOpen={false}
+        <ClipSection
+          id="audio"
           keywords={t("sound microphone mic system volume mute noise voice narration")}
           aside={<span class="badge">{audioBadge()}</span>}
         >
@@ -2120,18 +2092,18 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
               {t("Sped-up stretches play silent and cuts remove their sound. MP4 carries the audio; GIF and WebP are always silent.")}
             </p>
           </Show>
-        </Section>
+        </ClipSection>
 
-        <CaptionsSection />
-      </div>
+        <ClipSection
+          id="captions"
+          keywords={t("subtitles srt words speech transcribe text language")}
+          aside={<span class="badge tabular">{ed.captions.list().length}</span>}
+        >
+          <CaptionsSection />
+        </ClipSection>
 
-      <div class="insp-group">
-        <div class="insp-group-label">{t("Presentation")}</div>
-        <Section
-          id="clip-pointer"
-          title={t("Pointer")}
-          icon="cursor"
-          defaultOpen={false}
+        <ClipSection
+          id="pointer"
           keywords={t("cursor mouse arrow size smooth hide still color colour custom highlight halo picture image upload dot opacity transparent shadow")}
           aside={
             <span class="badge">{ed.cursorStyle() ? t("Smooth") : ed.pointerCaptured() ? t("Recorded") : t("Hidden")}</span>
@@ -2321,15 +2293,12 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
           <Show when={!ed.cursorStyle() && !ed.pointerCaptured()}>
             <p class="note">{t("This take has no visible pointer. Turn on the smooth pointer to show one.")}</p>
           </Show>
-        </Section>
+        </ClipSection>
 
         <Show when={ed.cameraOverlay()}>
           {(c) => (
-            <Section
-              id="clip-camera"
-              title={t("Camera")}
-              icon="camera"
-              defaultOpen={false}
+            <ClipSection
+              id="camera"
               keywords={t("webcam face bubble corner mirror circle")}
               aside={<span class="badge">{c().visible ? t("On") : t("Hidden")}</span>}
             >
@@ -2390,15 +2359,12 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
                   onChange={(v) => ed.updateCamera({ mirror: v })}
                 />
               </Field>
-            </Section>
+            </ClipSection>
           )}
         </Show>
 
-        <Section
-          id="clip-overlays"
-          title={t("Overlays")}
-          icon="clicks"
-          defaultOpen={false}
+        <ClipSection
+          id="overlays"
           keywords={t("clicks ripples keystrokes keys shortcuts keyboard click effect animation rings pulse burst color size speed")}
           aside={<span class="badge">{overlaysBadge()}</span>}
         >
@@ -2488,15 +2454,10 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
           <Field label={t("Keystrokes")} description={t("Shortcuts you pressed appear as chips. Plain typing never shows")}>
             <Switch checked={ed.showKeys()} label={t("Keystrokes")} onChange={() => ed.toggleKeys()} />
           </Field>
-        </Section>
-      </div>
+        </ClipSection>
 
-      <div class="insp-group">
-        <Section
-          id="clip-info"
-          title={t("Clip facts")}
-          icon="info"
-          defaultOpen={false}
+        <ClipSection
+          id="info"
           keywords={t("facts details duration length aspect")}
           aside={<span class="badge tabular">{ed.duration().toFixed(1)}s</span>}
         >
@@ -2526,8 +2487,8 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
             <dt>{t("Cuts")}</dt>
             <dd>{ed.cuts().length}</dd>
           </dl>
-        </Section>
-      </div>
+        </ClipSection>
+      </Show>
     </>
   );
 }
@@ -2535,7 +2496,9 @@ function ClipPanel(props: { query: () => string; noMatch: () => boolean; onClear
 function CaptionsSection() {
   const ed = useEditor();
   const c = ed.captions;
-  onMount(() => void c.loadStatus());
+  onMount(() => {
+    if (!c.statusChecked()) void c.loadStatus();
+  });
   const count = () => c.list().length;
   const checking = () => !c.statusChecked() && !c.status();
   const supported = () => c.status()?.supported ?? true;
@@ -2543,18 +2506,7 @@ function CaptionsSection() {
   const canGenerate = () => !checking() && supported() && ed.audio.hasAudio();
   const style = () => c.style();
   return (
-    <Section
-      id="clip-captions"
-      title={t("Captions")}
-      icon="captions"
-      defaultOpen={false}
-      keywords={t("subtitles srt words speech transcribe text language")}
-      aside={
-        <Show when={count() > 0}>
-          <span class="badge tabular">{style().visible ? count() : t("Hidden")}</span>
-        </Show>
-      }
-    >
+    <>
       <Show
         when={c.job()}
         fallback={
@@ -2680,6 +2632,6 @@ function CaptionsSection() {
           <Icon name="trash" size={14} /> {t("Remove all captions")}
         </button>
       </Show>
-    </Section>
+    </>
   );
 }

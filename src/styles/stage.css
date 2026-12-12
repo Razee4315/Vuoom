@@ -11,9 +11,7 @@
     display: flex;
     border-radius: var(--r-lg);
     border: 1px solid var(--hairline);
-    background:
-      radial-gradient(circle at 1px 1px, var(--stage-dot) 1px, transparent 0) 0 0 / 22px 22px,
-      var(--stage-bg);
+    background: var(--stage-bg);
     box-shadow: var(--shadow-panel);
     overflow: hidden;
   }
@@ -62,39 +60,6 @@
   .stage-wrap.cropping .stage {
     width: max(64px, min(100cqw - 32px, (100cqh - 32px) * var(--ar)));
     overflow: visible;
-  }
-  .stage-zoom {
-    position: absolute;
-    right: 14px;
-    bottom: 14px;
-    z-index: 6;
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--r-sm);
-  }
-  .stage-zoom-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 38px;
-    height: 24px;
-    padding: 0 8px;
-    border: 0;
-    border-radius: calc(var(--r-sm) - 2px);
-    background: transparent;
-    color: var(--muted);
-    font-size: var(--fs-xs);
-    font-weight: 500;
-    font-variant-numeric: tabular-nums;
-  }
-  .stage-zoom-btn:hover:not(.on) {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .stage-zoom-btn.on {
-    background: var(--ink);
-    color: var(--ink-text);
-    font-weight: 600;
   }
   .stage-canvas {
     position: absolute;
@@ -268,41 +233,6 @@
   }
   .text-edit::selection {
     background: var(--text-sel);
-  }
-
-  /* Coachmark pointing at Record for newcomers who skipped the welcome. */
-  .coachmark {
-    position: fixed;
-    z-index: 800;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    max-width: 340px;
-    padding: 10px 10px 10px 14px;
-    border-radius: var(--r-md);
-    background: var(--ink);
-    color: var(--ink-text);
-    font-size: var(--fs-sm);
-    box-shadow: var(--shadow-pop);
-    animation: toast-in var(--dur-normal) var(--ease-enter);
-  }
-  .coachmark p {
-    margin: 0;
-    line-height: 1.45;
-  }
-  .coachmark kbd {
-    background: color-mix(in srgb, var(--ink-text) 12%, transparent);
-    border-color: color-mix(in srgb, var(--ink-text) 25%, transparent);
-    color: var(--ink-text);
-  }
-  .coach-arrow {
-    position: absolute;
-    top: -5px;
-    left: 22px;
-    width: 10px;
-    height: 10px;
-    background: var(--ink);
-    transform: rotate(45deg);
   }
 
   .overlay.hidden {

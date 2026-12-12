@@ -13,7 +13,7 @@ rayon = "1"
 png = "0.18"
 # Pure-Rust animated-GIF encoder (MIT/Apache), linked — this is the shipping GIF encoder.
 # See docs/06-Export.md. Default features are disabled to omit duplicate `color_quant 1.x`.
-gif = { version = "0.13", default-features = false, features = ["std", "raii_no_panic"] }
+gif = { version = "0.14", default-features = false, features = ["std", "raii_no_panic"] }
 # NeuQuant quantizer (MIT/Apache) — used directly to build ONE global palette for the whole
 # clip so frames can be delta-encoded.
 color_quant = "2.0"

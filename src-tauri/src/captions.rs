@@ -46,6 +46,9 @@ pub async fn download(
     // reqwest is built without a TLS crypto provider (the updater shares it); install ring
     // unless something else already has.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // rustls 0.23.48 deprecates the ring provider (no post-quantum key exchange). It still
+        // works for this plain HTTPS model download; moving to aws-lc-rs is a separate change.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     let client = reqwest::Client::builder()

@@ -7,7 +7,7 @@ import dark from '../assets/studio/keys-dark.webp';
 <section class="intro" aria-labelledby="keys-title">
   <div class="statement">
     <h1 id="keys-title">Just press record.</h1>
-    <p>Vuoom is a free screen recorder for Windows and Mac. It smooths your pointer and zooms in on every click.</p>
+    <p>A screen recorder that zooms in when you click.</p>
     <div class="actions">
       <Button variant="solid" icon="download" href="/download/" size="lg">Download free</Button>
       <Button variant="ghost" icon="play" href="/media/Vuoom-Landscape.mp4" size="lg" data-open-film aria-haspopup="dialog">Watch demo</Button>
@@ -35,8 +35,10 @@ import dark from '../assets/studio/keys-dark.webp';
     text-align: center;
     isolation: isolate;
     display: grid;
-    grid-template-rows: 1fr min(24vw, 40svh, 350px);
-    min-height: min(82svh, 60vw, 800px);
+    --key-space: min(27vw, 46svh);
+    grid-template-rows: 1fr var(--key-space);
+    min-height: 100svh;
+    min-height: 100dvh;
   }
   .statement {
     padding: calc(var(--nav-h) + var(--s-7)) var(--gutter) var(--s-6);
@@ -52,7 +54,7 @@ import dark from '../assets/studio/keys-dark.webp';
   }
   .statement p {
     color: var(--ink-2);
-    margin: var(--s-4) auto 0;
+    margin: var(--s-5) auto 0;
     max-width: 50ch;
     font-size: var(--keys-copy);
     line-height: 1.48;
@@ -62,25 +64,23 @@ import dark from '../assets/studio/keys-dark.webp';
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--s-3);
+    gap: var(--s-4);
     align-items: center;
     justify-content: center;
-    margin-top: var(--s-5);
+    margin-top: var(--s-6);
   }
   .statement :global(.btn--ghost) { color: var(--ink); }
   .statement :global(.btn--ghost svg) { fill: currentColor; }
   .keyboard {
     position: absolute;
     z-index: -1;
-    width: min(92%, 1340px);
+    width: 100%;
     aspect-ratio: 1983 / 793;
     left: 50%;
     transform: translateX(-50%);
-    bottom: min(0px, calc(40svh - min(24vw, 350px)));
+    bottom: clamp(-10vw, calc(var(--key-space) - 27vw), 0px);
     background: var(--keys-dark) center / cover no-repeat;
-    mask-image: linear-gradient(to bottom, transparent 6%, black 38%),
-      linear-gradient(to right, transparent, black 12%, black 88%, transparent);
-    mask-composite: intersect;
+    mask-image: linear-gradient(to bottom, transparent 8%, black 42%);
     pointer-events: none;
   }
   :global([data-theme="light"]) .keyboard { background-image: var(--keys-light); }
@@ -92,20 +92,28 @@ import dark from '../assets/studio/keys-dark.webp';
   }
   .record-key:focus-visible { outline-color: var(--ink); }
   @media (max-width: 850px) {
-    .intro { min-height: min(79svh, 720px); grid-template-rows: 1fr 32vw; }
+    .intro { --key-space: 34vw; }
     h1 { font-size: 7.5vw; }
-    .keyboard { width: 118%; bottom: 0; mask-image: linear-gradient(to bottom, transparent 6%, black 38%); }
+    .keyboard { width: 124%; bottom: 0; }
     .statement { padding-block: calc(var(--nav-h) + var(--s-6)) var(--s-6); }
   }
   @media (max-width: 650px) {
     h1 { font-size: clamp(2.625rem, 13vw, 4rem); max-width: 9ch; margin-inline: auto; }
-    .statement p { max-width: 34ch; font-size: var(--step-0); }
+    .statement p { max-width: 28ch; font-size: var(--step-0); }
     .actions { gap: var(--s-2); }
     .actions :global(.btn) { padding-inline: var(--s-4); gap: var(--s-2); font-size: 0.8125rem; }
-    .keyboard { width: 128%; }
-    .intro { grid-template-rows: 1fr 35vw; min-height: min(76svh, 600px); }
+    .keyboard { width: 138%; }
+    .intro { --key-space: 40vw; }
   }
   @media (max-width: 370px) {
     .actions :global(.btn) { padding-inline: var(--s-3); gap: var(--s-1); }
+  }
+  @media (orientation: landscape) and (max-height: 570px) {
+    .intro { --key-space: min(27vw, 39svh); }
+    .statement { padding-block: calc(var(--nav-h) + var(--s-5)) var(--s-3); }
+    h1 { font-size: clamp(2rem, 9svh, 3.25rem); max-width: none; }
+    .statement p { margin-top: var(--s-3); max-width: none; }
+    .actions { margin-top: var(--s-4); }
+    .keyboard { width: 100%; bottom: clamp(-10vw, calc(var(--key-space) - 27vw), 0px); }
   }
 </style>

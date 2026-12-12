@@ -11,9 +11,9 @@ Treatment recipe: genuine product recordings (`demo.mp4`, `github.mp4`, `voice.m
 | IMG03 | Home native craft & crash recovery, Guide, Features | Vuoom Home screen | 16:10 | 1440×900 | AVIF/WebP | `src/assets/shots/screenshot-home.png` | ready | Vuoom's home screen with Region, Full screen, Window and crash recovery |
 | LOGO | Header, favicon, press | Logo mark | 1:1 | 1024 | SVG + PNG | `.github/assets/logo.png` | ready | Vuoom |
 | OG | Every page | Generated Tungsten Darkroom card | 1200×630 | 1200×630 | PNG | `src/pages/og/[slug].png.ts` | generated | (meta, no alt) |
-| VID01 | Screening room, Studio Finisher, Guide, GIF export | Aurora dashboard take with auto-zoom | 16:9 | 1600×900 30 fps | MP4 + poster | `public/media/demo.mp4` | ready | A dashboard recording where the camera zooms into each click |
-| VID02 | Screening room, Auto-zoom feature page | Browser take with zoom and motion blur | 16:9 | 1000×562 | MP4 + poster | `public/media/github.mp4` | ready | Zooming into a GitHub page in a browser, with motion blur |
-| VID03 | Screening room, Captions feature page | Narrated take with burned-in captions | 16:9 | 1000×562 | MP4 + poster | `public/media/voice.mp4` | ready | The Vuoom README recorded with captions reading "I am using Vuoom" |
+| VID01 | Guide, GIF export | Aurora dashboard take with auto-zoom | 16:9 | 1600×900 30 fps | MP4 + poster | `public/media/demo.mp4` | ready | A dashboard recording where the camera zooms into each click |
+| VID02 | Homepage, Auto-zoom feature page | Browser take with zoom and motion blur | 16:9 | 1000×562 | MP4 + poster | `public/media/github.mp4` | ready | Zooming into a GitHub page in a browser, with motion blur |
+| VID03 | Captions feature page | Narrated take with burned-in captions | 16:9 | 1000×562 | MP4 + poster | `public/media/voice.mp4` | ready | The Vuoom README recorded with captions reading "I am using Vuoom" |
 | VID04 | Download page, Press | Full Vuoom launch film | 16:9 | 1920×1080 | MP4 + poster | `public/media/launch.mp4` | ready | Vuoom launch film, 1 minute 57 seconds |
 | VID05 | Homepage demo, Press | Product demo with Afterglow | 16:9 | 1920×1080 | MP4 + PNG | `public/media/Vuoom-Landscape.mp4` | ready | Record, edit and export in Vuoom, 42 seconds |
 | VID06 | Portrait homepage demo, Press | Product demo with Afterglow | 9:16 | 1080×1920 | MP4 + PNG | `public/media/Vuoom-Vertical.mp4` | ready | Record, edit and export in Vuoom, 42 seconds |

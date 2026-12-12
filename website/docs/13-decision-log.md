@@ -157,3 +157,7 @@ The Minimal keyboard hero now leads directly into the interactive sections and f
 ## 2026-12-12 · ADR-024 · Compact layout and navigation
 
 Smaller type, buttons and section spacing bring the feature links closer to the keyboard hero. The shared header hides on downward scroll and returns on upward scroll or keyboard focus. It stays visible while the mobile menu is open. Reduced motion disables the slide.
+
+## 2026-12-12 · ADR-025 · Full-screen hero and single recording
+
+Keep the compact typography and scrolling header from ADR-024. The keyboard spans the viewport and feature content starts below it. The single browser clip doubles as the frame preview. Detailed copy stays on the feature pages, with the narrated demo on the captions page.

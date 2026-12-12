@@ -13,12 +13,10 @@ Co-designed with GPT-6.2 Sol and executed across `website/`, superseding `docs/1
 
 ## 3. Homepage
 
-1. **Keyboard hero** opens in Daylight with a centered headline and the [recording shortcut keyboard](hero-artwork.md). The red R key and Watch demo play the 42-second product demo. The header switches between Daylight and Darkroom.
-2. **Capability ribbon** links to the shipped features and stays still at rest.
-3. **Dark Cinema Screening Room (`ScreeningRoom.astro` / `screening-room.ts`)**: Centered dark theater switching between `github.mp4` and `voice.mp4` (`preload="none"` at rest).
-4. **Gallery Studio Finisher (`StudioFinisher.astro` / `studio-finisher.ts`)**: Clean frameless preview card wrapping dark `<Video name="github" deferSource />` inside `None`/`Subtle`/`Studio` frames and 4 balanced wallpapers (`Crimson`, `Sage`, `Paper`, `Obsidian`) alongside `graphic-timeline`.
-5. **Streamlined Voice Cleanup + Export Estimator (`AudioCaptionsPanel.astro`, `ExportEstimator.astro`)**: Ambient RNNoise noise-floor waveform + Web Audio toggle (`graphic-soundwave`), cycling live subtitle strip, and preset-calibrated GIF/MP4 byte calculator (`graphic-export`) with `Fit under 10 MB`.
-6. **GSAP Motion Choreography (`motion.ts`)**: Scroll-triggered `[data-reveal]` / `[data-reveal-stagger]` reveals and subtle scrubbed depth parallax under `gsap.matchMedia()`.
+1. **Keyboard hero** fills the viewport with the [recording shortcut keyboard](hero-artwork.md). The red R key and Watch demo open the 42-second promo.
+2. **Auto-zoom in action** shows the browser recording once. Frame and background controls share that player. The narrated clip remains on the captions feature page.
+3. **FAQ** contains three short answers and a file size estimator that visitors can expand.
+4. **Downloads** links directly to both installers. The homepage footer keeps essential links, and interior pages retain the full sitemap.
 
 ## 4. Multi-Platform v2.2.0 Coverage
 Updated copy, download routing (`lib/github.ts`, `scripts/download.ts`, `pages/download.astro`), schema, FAQ, and comparisons for **Windows 10/11** (`.exe`/`.msi`) and **macOS 14+ Apple Silicon** (`.dmg`).

@@ -95,7 +95,7 @@ html.motion [data-reveal] {
   }
 }
 
-/* Shared video player chrome (used by <Video /> and ScreeningRoom) */
+/* Shared video player chrome (used by <Video />) */
 .vid {
   position: relative;
   border-radius: var(--r-frame);

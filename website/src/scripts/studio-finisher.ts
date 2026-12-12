@@ -11,6 +11,7 @@ export function initStudioFinisher(root: HTMLElement) {
   }
 
   function setBackdrop(val: string) {
+    if (stage!.dataset.frame === 'none') setFrame('studio');
     stage!.dataset.backdrop = val;
     backdropBtns.forEach((b) => b.setAttribute('aria-checked', String(b.dataset.sfBackdrop === val)));
   }

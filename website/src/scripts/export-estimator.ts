@@ -101,7 +101,7 @@ export function initExportEstimator(root: HTMLElement, motion = true) {
     root.dataset.fits = String(fits);
 
     if (statusOut) {
-      statusOut.textContent = fits ? 'Under GitHub 10 MB limit' : 'Over 10 MB · Click Fit under 10 MB';
+      statusOut.textContent = fits ? 'Under 10 MB' : 'Over 10 MB';
     }
 
     fmtBtns.forEach((b) => b.setAttribute('aria-checked', String(b.dataset.eeFormat === state.format)));

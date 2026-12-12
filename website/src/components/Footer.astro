@@ -5,12 +5,24 @@ import type { Release } from '../lib/github';
 
 interface Props {
   release: Release;
+  compact?: boolean;
 }
-const { release } = Astro.props;
+const { release, compact = false } = Astro.props;
 const year = new Date().getFullYear();
 const cols = FOOTER.filter((c) => c.title !== 'Legal');
 const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
 ---
+{compact ? (
+  <footer class="foot foot--compact">
+    <nav class="wrap" aria-label="Footer">
+      <span>© {year} Vuoom</span>
+      <a href={url('/faq/')}>FAQ</a>
+      <a href={url('/press/')}>Press kit</a>
+      <a href={SITE.repoUrl} rel="noopener">GitHub</a>
+      {legal.map((l) => <a href={url(l.href)}>{l.label}</a>)}
+    </nav>
+  </footer>
+) : (
 <footer class="foot">
   <div class="foot__rule" aria-hidden="true"></div>
   <div class="wrap">
@@ -52,6 +64,7 @@ const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
     <span class="foot__word">VUOOM</span><span class="foot__dot"></span>
   </p>
 </footer>
+)}
 
 <style>
   .foot {
@@ -61,6 +74,28 @@ const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
     padding-top: var(--s-8);
     overflow: hidden;
     border-top: var(--hair) solid var(--rule);
+  }
+  .foot--compact {
+    padding-block: var(--s-7);
+    color: var(--ink-2);
+    font-size: var(--step--1);
+  }
+  .foot--compact nav {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: var(--s-3) var(--s-5);
+  }
+  .foot--compact a { display: inline-flex; align-items: center; min-height: var(--s-6); }
+  .foot--compact a:hover { color: var(--ink); text-decoration: underline; }
+  @media (min-width: 760px) {
+    .foot--compact span { margin-right: auto; }
+  }
+  @media (max-width: 759px) {
+    .foot--compact nav { display: grid; grid-template-columns: repeat(3, auto); text-align: center; }
+    .foot--compact span { grid-column: 1 / -1; }
+    .foot--compact a { justify-content: center; }
   }
   .foot__rule {
     position: absolute;

@@ -18,19 +18,9 @@ initDownload();
 document.querySelectorAll<HTMLElement>('[data-ba]').forEach(initBeforeAfter);
 const keys = initKeycaps();
 
-const screenRoom = document.querySelector<HTMLElement>('[data-screening-room]');
-if (screenRoom) {
-  import('./screening-room').then((m) => m.initScreeningRoom(screenRoom));
-}
-
 const studioFinisher = document.querySelector<HTMLElement>('[data-studio-finisher]');
 if (studioFinisher) {
   import('./studio-finisher').then((m) => m.initStudioFinisher(studioFinisher));
-}
-
-const audioPanel = document.querySelector<HTMLElement>('[data-audio-panel]');
-if (audioPanel) {
-  import('./audio-panel').then((m) => m.initAudioPanel(audioPanel, motion));
 }
 
 const exportCalc = document.querySelector<HTMLElement>('[data-export-estimator]');

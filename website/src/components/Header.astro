@@ -17,7 +17,7 @@ const links = [
 <header class:list={['nav', { 'nav--home': path === '/' }]} data-nav>
   <div class="nav__pill">
     <a class="nav__brand" href={url('/')} aria-label="Vuoom home">
-      <Logo size={36} tile={path !== '/'} />
+      <Logo size={30} tile={path !== '/'} />
       <span class="nav__word">Vuoom</span>
     </a>
 
@@ -97,7 +97,7 @@ const links = [
 <style>
   .nav {
     position: fixed;
-    top: var(--s-4);
+    top: var(--s-3);
     inset-inline: 0;
     z-index: var(--z-nav);
     padding-inline: var(--gutter);
@@ -109,13 +109,14 @@ const links = [
     align-items: center;
     gap: var(--s-4);
     max-width: var(--nav-max);
-    height: 64px;
+    height: 54px;
     padding: var(--s-2) var(--s-3) var(--s-2) var(--s-4);
     margin: auto;
     background: var(--ground-well);
     border: var(--hair) solid var(--nav-rule);
     border-radius: var(--r-pill);
     box-shadow: var(--nav-shadow);
+    transition-property: none;
     pointer-events: auto;
   }
   :global(.is-scrolled) .nav__pill {
@@ -123,6 +124,16 @@ const links = [
     height: var(--nav-h-compact);
     padding-block: var(--s-1);
     transform: translateY(-2px);
+  }
+  .nav.is-hidden .nav__pill {
+    transform: translateY(calc(-100% - var(--s-8)));
+    opacity: 0;
+    pointer-events: none;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    :global(:root:not([data-motion="reduced"])) .nav:not(:focus-within) .nav__pill {
+      transition: transform var(--nav-slide) var(--ease-out), opacity var(--nav-slide) var(--ease-out);
+    }
   }
   .nav__brand {
     display: inline-flex;
@@ -142,7 +153,7 @@ const links = [
     transform: rotate(-6deg);
   }
   .nav__word {
-    font: 750 22px var(--font-display);
+    font: 750 19px var(--font-display);
     letter-spacing: -0.045em;
   }
   :global(.is-scrolled) .nav__word {
@@ -156,7 +167,7 @@ const links = [
   }
   .nav__link {
     position: relative;
-    padding: 8px 14px;
+    padding: 7px 11px;
     font-size: 13px;
     color: var(--ink-2);
     border-radius: var(--r-pill);
@@ -216,8 +227,8 @@ const links = [
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    height: 40px;
-    padding-inline: 18px;
+    height: 34px;
+    padding-inline: 14px;
     margin-left: var(--s-1);
     background: var(--ink);
     color: var(--ground);
@@ -240,8 +251,8 @@ const links = [
   .theme-toggle,
   .nav__menu {
     position: relative;
-    width: 40px;
-    height: 40px;
+    width: 36px;
+    height: 36px;
     display: grid;
     place-items: center;
     border-radius: 50%;
@@ -337,7 +348,7 @@ const links = [
     display: flex;
     align-items: center;
     gap: var(--s-5);
-    padding-block: 14px;
+    padding-block: var(--s-2);
     border-bottom: var(--hair) solid var(--rule);
     font: 620 var(--step-2) var(--font-display);
   }
@@ -381,7 +392,7 @@ const links = [
       padding-inline: var(--s-3);
     }
     .nav__pill {
-      height: 58px;
+      height: 48px;
       padding: var(--s-2) var(--s-2) var(--s-2) var(--s-3);
       gap: 0;
     }
@@ -392,12 +403,12 @@ const links = [
       display: grid;
     }
     .nav__word {
-      font-size: 20px;
+      font-size: 18px;
     }
     .nav__dl {
       padding-inline: 14px;
       margin-left: 0;
-      height: 38px;
+      height: 34px;
     }
     .nav__dl :global(svg) {
       display: none;
@@ -427,11 +438,10 @@ const links = [
     --logo-ink: currentColor;
   }
   .nav--home .nav__brand :global(svg) {
-    transform: scale(1.5);
+    transform: scale(1.35);
   }
   .nav--home:not(.is-scrolled) .nav__pill {
-    max-width: none;
-    margin-inline: calc(var(--keys-margin) - var(--gutter));
+    max-width: min(var(--max), calc(100vw - 2 * var(--keys-margin)));
     padding-inline: 0;
     background: transparent;
     box-shadow: none;
@@ -450,10 +460,10 @@ const links = [
     font-size: var(--step--1);
     padding-inline: var(--s-2);
   }
-  .nav--home .nav__stars :global(svg) { width: 22px; height: 22px; }
-  .nav--home .nav__link { font-size: 0.9rem; font-weight: 500; }
+  .nav--home .nav__stars :global(svg) { width: 18px; height: 18px; }
+  .nav--home .nav__link { font-size: 0.8125rem; font-weight: 500; }
   @media (min-width: 821px) {
-    .nav--home:not(.is-scrolled) .nav__word { font-size: 1.625rem; }
+    .nav--home:not(.is-scrolled) .nav__word { font-size: 1.3125rem; }
     .nav--home:not(.is-scrolled) .nav__links {
       position: absolute;
       left: 50%;

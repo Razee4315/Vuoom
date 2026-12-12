@@ -2,19 +2,49 @@ export function initNav() {
   const nav = document.querySelector<HTMLElement>('[data-nav]');
   if (!nav) return;
 
-  const onScroll = () => {
-    const y = window.scrollY;
-    const compact = nav.classList.contains('is-scrolled');
-    nav.classList.toggle('is-scrolled', y > (compact ? 16 : 48));
-  };
-  onScroll();
-  window.addEventListener('scroll', onScroll, { passive: true });
-  window.addEventListener('pageshow', onScroll);
-
   const btn = nav.querySelector<HTMLButtonElement>('[data-menu-toggle]');
   const sheet = nav.querySelector<HTMLElement>('[data-menu]');
   if (!btn || !sheet) return;
   const html = document.documentElement;
+  const events = new AbortController();
+  const options = { signal: events.signal };
+  const topZone = 32;
+  let lastY = 0;
+  let frame = 0;
+
+  const reveal = () => {
+    lastY = Math.max(0, window.scrollY);
+    nav.classList.toggle('is-scrolled', lastY > topZone);
+    nav.classList.remove('is-hidden');
+  };
+  const update = () => {
+    frame = 0;
+    const y = Math.max(0, window.scrollY);
+    // Ignore tiny reversals from trackpads and touch scrolling.
+    if (y > topZone && Math.abs(y - lastY) < 8) return;
+    const hide = y > topZone && y > lastY && sheet.hidden && !nav.querySelector(':focus-visible');
+    lastY = y;
+    nav.classList.toggle('is-hidden', hide);
+    if (!hide) nav.classList.toggle('is-scrolled', y > topZone);
+  };
+  const cancelFrame = () => {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  };
+  reveal();
+  window.addEventListener('scroll', () => {
+    if (!frame && !document.hidden) frame = requestAnimationFrame(update);
+  }, { passive: true, ...options });
+  nav.addEventListener('focusin', reveal, options);
+  window.addEventListener('pageshow', reveal, options);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) cancelFrame();
+    else reveal();
+  }, options);
+  window.addEventListener('pagehide', (event) => {
+    cancelFrame();
+    if (!event.persisted) events.abort();
+  }, options);
 
   const focusables = () =>
     [...nav.querySelectorAll<HTMLElement>('a, button')].filter(
@@ -32,7 +62,7 @@ export function initNav() {
     else btn.focus();
   };
 
-  btn.addEventListener('click', () => setOpen(btn.getAttribute('aria-expanded') !== 'true'));
+  btn.addEventListener('click', () => setOpen(btn.getAttribute('aria-expanded') !== 'true'), options);
   document.addEventListener('keydown', (e) => {
     if (sheet.hidden) return;
     if (e.key === 'Escape') setOpen(false);
@@ -48,11 +78,11 @@ export function initNav() {
         first.focus();
       }
     }
-  });
+  }, options);
   sheet.addEventListener('click', (e) => {
     if ((e.target as HTMLElement).closest('a')) setOpen(false);
-  });
+  }, options);
   window.matchMedia('(min-width: 821px)').addEventListener('change', (e) => {
     if (e.matches && !sheet.hidden) setOpen(false);
-  });
+  }, options);
 }

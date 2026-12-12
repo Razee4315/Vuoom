@@ -35,11 +35,11 @@ import dark from '../assets/studio/keys-dark.webp';
     text-align: center;
     isolation: isolate;
     display: grid;
-    grid-template-rows: 1fr min(27vw, 48svh);
-    min-height: min(100svh, 74vw);
+    grid-template-rows: 1fr min(24vw, 40svh, 350px);
+    min-height: min(82svh, 60vw, 800px);
   }
   .statement {
-    padding: calc(var(--nav-h) + var(--s-8)) var(--gutter) var(--s-7);
+    padding: calc(var(--nav-h) + var(--s-7)) var(--gutter) var(--s-6);
     align-self: center;
   }
   h1 {
@@ -52,9 +52,9 @@ import dark from '../assets/studio/keys-dark.webp';
   }
   .statement p {
     color: var(--ink-2);
-    margin: var(--s-5) auto 0;
+    margin: var(--s-4) auto 0;
     max-width: 50ch;
-    font-size: clamp(1.0625rem, 1.45vw, 1.375rem);
+    font-size: var(--keys-copy);
     line-height: 1.48;
     letter-spacing: var(--track-heading);
     text-wrap: balance;
@@ -62,23 +62,25 @@ import dark from '../assets/studio/keys-dark.webp';
   .actions {
     display: flex;
     flex-wrap: wrap;
-    gap: var(--s-4);
+    gap: var(--s-3);
     align-items: center;
     justify-content: center;
-    margin-top: var(--s-6);
+    margin-top: var(--s-5);
   }
   .statement :global(.btn--ghost) { color: var(--ink); }
   .statement :global(.btn--ghost svg) { fill: currentColor; }
   .keyboard {
     position: absolute;
     z-index: -1;
-    width: 100%;
+    width: min(92%, 1340px);
     aspect-ratio: 1983 / 793;
     left: 50%;
     transform: translateX(-50%);
-    bottom: min(0px, calc(48svh - 27vw));
+    bottom: min(0px, calc(40svh - min(24vw, 350px)));
     background: var(--keys-dark) center / cover no-repeat;
-    mask-image: linear-gradient(to bottom, transparent 6%, black 38%);
+    mask-image: linear-gradient(to bottom, transparent 6%, black 38%),
+      linear-gradient(to right, transparent, black 12%, black 88%, transparent);
+    mask-composite: intersect;
     pointer-events: none;
   }
   :global([data-theme="light"]) .keyboard { background-image: var(--keys-light); }
@@ -90,18 +92,18 @@ import dark from '../assets/studio/keys-dark.webp';
   }
   .record-key:focus-visible { outline-color: var(--ink); }
   @media (max-width: 850px) {
-    .intro { min-height: min(100svh, 920px); grid-template-rows: 1fr 38vw; }
-    h1 { font-size: 9vw; }
-    .keyboard { width: 140%; bottom: 0; }
+    .intro { min-height: min(79svh, 720px); grid-template-rows: 1fr 32vw; }
+    h1 { font-size: 7.5vw; }
+    .keyboard { width: 118%; bottom: 0; mask-image: linear-gradient(to bottom, transparent 6%, black 38%); }
     .statement { padding-block: calc(var(--nav-h) + var(--s-6)) var(--s-6); }
   }
   @media (max-width: 650px) {
-    h1 { font-size: clamp(3.45rem, 17.6vw, 5.75rem); max-width: 9ch; margin-inline: auto; }
-    .statement p { max-width: 35ch; font-size: clamp(1rem, 4.7vw, 1.25rem); }
+    h1 { font-size: clamp(2.625rem, 13vw, 4rem); max-width: 9ch; margin-inline: auto; }
+    .statement p { max-width: 34ch; font-size: var(--step-0); }
     .actions { gap: var(--s-2); }
-    .actions :global(.btn) { padding-inline: var(--s-4); gap: var(--s-2); font-size: 0.875rem; }
-    .keyboard { width: 151%; }
-    .intro { grid-template-rows: 1fr 42vw; min-height: 100svh; }
+    .actions :global(.btn) { padding-inline: var(--s-4); gap: var(--s-2); font-size: 0.8125rem; }
+    .keyboard { width: 128%; }
+    .intro { grid-template-rows: 1fr 35vw; min-height: min(76svh, 600px); }
   }
   @media (max-width: 370px) {
     .actions :global(.btn) { padding-inline: var(--s-3); gap: var(--s-1); }

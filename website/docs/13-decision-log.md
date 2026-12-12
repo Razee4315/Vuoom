@@ -153,3 +153,7 @@ All three homepage designs open the same 42-second demo. The player selects a po
 ## 2026-12-12 · ADR-023 · One homepage
 
 The Minimal keyboard hero now leads directly into the interactive sections and footer from Astronaut. The page renders as static HTML with a single layout. Old design links and saved artwork preferences no longer change the page. The header still remembers the lighting choice. This supersedes ADR-019 through ADR-021.
+
+## 2026-12-12 · ADR-024 · Compact layout and navigation
+
+Smaller type, buttons and section spacing bring the feature links closer to the keyboard hero. The shared header hides on downward scroll and returns on upward scroll or keyboard focus. It stays visible while the mobile menu is open. Reduced motion disables the slide.

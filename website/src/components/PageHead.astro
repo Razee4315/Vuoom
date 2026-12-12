@@ -19,12 +19,11 @@ const { eyebrow, title, sub, align = 'center' } = Astro.props;
 
 <style>
   .ph {
-    padding-top: clamp(4rem, 8vw, 7rem);
-    padding-bottom: clamp(4rem, 8vw, 7rem);
+    padding-block: clamp(2.5rem, 5vw, 4.5rem);
   }
   .ph__inner {
     display: grid;
-    gap: var(--s-5);
+    gap: var(--s-4);
   }
   .ph--center .ph__inner {
     justify-items: center;
@@ -35,7 +34,7 @@ const { eyebrow, title, sub, align = 'center' } = Astro.props;
     color: var(--rec-ink);
   }
   .ph__h {
-    font-size: clamp(2.25rem, 1rem + 3.6vw, 4.5rem);
+    font-size: clamp(2rem, 1rem + 2.8vw, 3.625rem);
     max-width: 18ch;
   }
   .ph__sub {

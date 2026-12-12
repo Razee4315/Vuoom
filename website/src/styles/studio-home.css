@@ -16,7 +16,7 @@
 .craft-head h2,
 .faq-intro h2 {
   font-family: var(--font-display);
-  font-size: clamp(2.125rem, 3.8vw, 3.35rem);
+  font-size: var(--step-4);
   font-weight: 660;
   letter-spacing: var(--track-heading);
   line-height: var(--lh-heading);
@@ -93,7 +93,7 @@
    2. CAPABILITY RIBBON
    ========================================================================== */
 .rib-sec {
-  padding-block: var(--s-5);
+  padding-block: var(--s-4);
   background: var(--ground-sunk);
   border-bottom: var(--hair) solid var(--rule);
   overflow: hidden;
@@ -102,20 +102,22 @@
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: var(--s-3);
+  gap: var(--s-2);
+  max-width: calc(49rem + 2 * var(--gutter));
   padding-inline: var(--gutter);
+  margin-inline: auto;
 }
 .rib-pill {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  padding: 9px 18px;
+  gap: var(--s-2);
+  padding: 6px 13px;
   border-radius: var(--r-pill);
   background: var(--ground-glass);
   border: var(--hair) solid var(--rule);
   box-shadow: inset 0 1px 0 var(--rim);
-  font-size: 13px;
+  font-size: 0.75rem;
   font-weight: 540;
   color: var(--ink);
   transition:
@@ -137,6 +139,12 @@
 .rib-pill--crimson .rib-card__dot { background: var(--rec); }
 .rib-pill--tungsten .rib-card__dot { background: var(--tungsten); }
 .rib-pill--emerald .rib-card__dot { background: var(--emerald); }
+@media (max-width: 360px) {
+  .rib-pill {
+    gap: var(--s-1);
+    padding-inline: var(--s-2);
+  }
+}
 
 /* ==========================================================================
    3. DARK CINEMA SCREENING ROOM
@@ -166,12 +174,12 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 18px;
-  min-height: 38px;
+  padding: 6px 13px;
+  min-height: 34px;
   border-radius: var(--r-pill);
   background: var(--ground-well);
   border: var(--hair) solid var(--rule);
-  font-size: 13px;
+  font-size: 0.75rem;
   font-weight: 540;
   color: var(--ink-2);
   transition:
@@ -191,7 +199,7 @@
   box-shadow: inset 0 1px 0 var(--rim);
 }
 .sr-cinema {
-  max-width: 940px;
+  max-width: 800px;
   margin-inline: auto;
 }
 .sr-foot {
@@ -231,7 +239,7 @@
 .sf-head {
   display: grid;
   grid-template-columns: 1.25fr 0.75fr;
-  gap: var(--s-6);
+  gap: var(--s-5);
   align-items: center;
   margin-bottom: var(--s-6);
 }
@@ -239,7 +247,7 @@
   margin-top: var(--s-4);
 }
 .sf-head-art {
-  width: clamp(170px, 22vw, 240px);
+  width: clamp(144px, 17vw, 200px);
   justify-self: end;
   filter: drop-shadow(0 20px 40px rgb(0 0 0 / 0.35));
 }
@@ -393,13 +401,13 @@
   padding-block: var(--section);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--s-6);
+  gap: var(--s-5);
   align-items: stretch;
 }
 .ap-card,
 .ee-card {
   position: relative;
-  padding: var(--s-6);
+  padding: var(--s-5);
   display: flex;
   flex-direction: column;
   gap: var(--s-5);
@@ -414,7 +422,7 @@
 }
 .ap-art,
 .ee-art {
-  width: 120px;
+  width: 96px;
   aspect-ratio: 1;
   display: grid;
   place-items: center;
@@ -424,7 +432,7 @@
   pointer-events: none;
 }
 .ee-art {
-  width: 136px;
+  width: 108px;
 }
 .ap-art img,
 .ee-art img {
@@ -649,7 +657,7 @@
   gap: var(--s-5);
 }
 .craft-metrics {
-  margin-top: var(--s-7);
+  margin-top: var(--s-6);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   border-top: var(--hair) solid var(--rule);
@@ -671,7 +679,7 @@
 .craft-stat strong {
   display: block;
   font-family: var(--font-display);
-  font-size: clamp(1.35rem, 2.2vw, 1.75rem);
+  font-size: clamp(1.25rem, 1.8vw, 1.5rem);
   font-weight: 660;
   color: var(--ink);
 }
@@ -687,7 +695,7 @@
   padding-bottom: var(--section);
   display: grid;
   grid-template-columns: 0.85fr 1.15fr;
-  gap: var(--s-8);
+  gap: var(--s-7);
   align-items: start;
 }
 .faq-intro .text-link {
@@ -697,7 +705,7 @@
 .close-sec {
   position: relative;
   isolation: isolate;
-  padding-block: clamp(5rem, 9vw, 8rem);
+  padding-block: var(--section);
   border-top: var(--hair) solid var(--rule);
   overflow: hidden;
 }
@@ -731,12 +739,12 @@
   background: linear-gradient(90deg, var(--ground) 0%, color-mix(in srgb, var(--ground) 88%, transparent) 55%, color-mix(in srgb, var(--ground) 45%, transparent) 100%);
 }
 .close-card {
-  max-width: 680px;
-  padding: clamp(28px, 4vw, 44px);
+  max-width: 600px;
+  padding: clamp(20px, 3vw, 36px);
 }
 .close-card h2 {
   font-family: var(--font-display);
-  font-size: clamp(2.25rem, 4.4vw, 3.6rem);
+  font-size: var(--step-4);
   font-weight: 700;
   letter-spacing: var(--track-display);
   line-height: 1.02;
@@ -795,7 +803,7 @@
 
 @media (max-width: 720px) {
   .sf-head-art {
-    width: clamp(132px, 42vw, 180px);
+    width: clamp(110px, 32vw, 150px);
   }
   .sf-stage[data-frame='studio'] {
     padding: 14px;
@@ -809,7 +817,7 @@
   }
   .ap-art,
   .ee-art {
-    width: 112px;
+    width: 92px;
     justify-self: start;
   }
   .craft-metrics {

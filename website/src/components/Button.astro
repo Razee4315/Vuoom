@@ -24,7 +24,7 @@ const target = href ? url(href) : undefined;
     {...rest}
   >
     {variant === 'primary' && <span class="btn__light" aria-hidden="true" />}
-    {icon && <Icon name={icon} size={18} class="btn__icon" />}
+    {icon && <Icon name={icon} size={16} class="btn__icon" />}
     <span class="btn__roll">
       <span class="btn__label"><slot /></span>
       <span class="btn__label btn__label--dup" aria-hidden="true"><slot /></span>
@@ -37,7 +37,7 @@ const target = href ? url(href) : undefined;
     {...rest}
   >
     {variant === 'primary' && <span class="btn__light" aria-hidden="true" />}
-    {icon && <Icon name={icon} size={18} class="btn__icon" />}
+    {icon && <Icon name={icon} size={16} class="btn__icon" />}
     <span class="btn__roll">
       <span class="btn__label"><slot /></span>
       <span class="btn__label btn__label--dup" aria-hidden="true"><slot /></span>
@@ -47,25 +47,25 @@ const target = href ? url(href) : undefined;
 
 <style>
   .btn {
-    --h: 46px;
+    --h: 40px;
     position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: var(--s-3);
+    gap: var(--s-2);
     height: var(--h);
-    padding-inline: var(--s-5);
+    padding-inline: var(--s-4);
     border-radius: var(--r-pill);
     font-weight: 560;
-    font-size: 0.9375rem;
+    font-size: 0.8125rem;
     letter-spacing: var(--track-sub);
     white-space: nowrap;
     -webkit-tap-highlight-color: transparent;
   }
   .btn--lg {
-    --h: 52px;
-    padding-inline: 26px;
-    font-size: 1rem;
+    --h: 44px;
+    padding-inline: 20px;
+    font-size: 0.875rem;
   }
   .btn:active {
     transform: translateY(1px) scale(0.985);

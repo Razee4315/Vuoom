@@ -200,6 +200,7 @@ export default function CropEditor(props: { lock: number | null; sourcePx: { w: 
       <div
         class="crop-rect"
         role="group"
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: the crop frame takes arrow keys, so it must be focusable
         tabindex={0}
         aria-label={t("Crop area")}
         style={{ left: pct(r().x), top: pct(r().y), width: pct(r().w), height: pct(r().h) }}

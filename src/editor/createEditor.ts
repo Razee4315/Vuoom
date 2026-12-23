@@ -5,7 +5,7 @@
 // This is the logic that used to live inline in App.tsx, moved verbatim where possible;
 // DOM refs are now registered through the `refs` setters at the bottom.
 import { batch, createMemo, createSelector, createSignal, createEffect, onMount, onCleanup, untrack } from "solid-js";
-import { invoke, isMock, open, openUrl, ask, check, markCleanExit, relaunch, type Update } from "../bridge";
+import { invoke, isMock, open, openUrl, ask, askToSave, check, markCleanExit, relaunch, type Update } from "../bridge";
 import { locale, t } from "../i18n";
 import { pickSavePath } from "../saveDir";
 import {
@@ -28,12 +28,14 @@ import { pushCameraChoice } from "../components/CameraControls";
 import { pushTakeDefaults } from "../takeDefaults";
 import { pushCursorMode } from "../cursorMode";
 import { pushHotkeys, RECORD_KEYS } from "../hotkeys";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { PickableWindow } from "../components/WindowPicker";
 import { IDLE, PENDING, ownsScreen, type RecordFlow, type RecordTarget, type WindowPick } from "./recordFlow";
 import { ensureScreenAccess } from "../permissions";
 import { toast } from "../ui";
-import { createSyncSlot, createPointerFrame } from "../sync";
-import { clamp01, distToSeg, rangeOpacity, timelineMap, v2, zoomFrame } from "../geometry";
+import { createSyncSlot, createPointerFrame, syncSlotsDrained } from "../sync";
+import { arrowCtrl } from "../EditorPrimitives";
+import { clamp01, distToCurve, rangeOpacity, timelineMap, v2, zoomFrame } from "../geometry";
 import { baseName, fmt, fmtBytes, friendlyError, hexRgb } from "../format";
 import { CROP_KEY, TOOL_KEYS } from "../shortcuts";
 import { layout, prefs } from "../prefs";
@@ -101,6 +103,37 @@ function constrained(mode: string, start: Vec2, cur: Vec2, shift: boolean, aspec
 }
 
 const LIST = { text: "texts", arrow: "arrows", box: "highlights", stroke: "strokes" } as const;
+
+/** An annotation's geometry moved by (`dx`, `dy`), kept on the canvas. An arrow moves as one
+ *  piece: clamping its ends one by one would squash it against the edge. */
+function movedGeom(kind: Kind, g: number[], dx: number, dy: number): number[] {
+  if (kind === "arrow") {
+    const x = Math.min(Math.max(dx, -Math.min(g[0], g[2])), 1 - Math.max(g[0], g[2]));
+    const y = Math.min(Math.max(dy, -Math.min(g[1], g[3])), 1 - Math.max(g[1], g[3]));
+    return [g[0] + x, g[1] + y, g[2] + x, g[3] + y];
+  }
+  return [clamp01(g[0] + dx), clamp01(g[1] + dy), ...g.slice(2)];
+}
+
+/** Where the segment now spanning `start`..`end` sits in `list` (engine lists re-sort and may
+ *  nudge what they were given), or null when there is none. */
+function segmentAt(list: Trim[], start: number, end: number): number | null {
+  let best: number | null = null;
+  let off = 0.5;
+  list.forEach((s, i) => {
+    const d = Math.abs(s.start - Math.min(start, end)) + Math.abs(s.end - Math.max(start, end));
+    if (d < off) {
+      best = i;
+      off = d;
+    }
+  });
+  return best;
+}
+/** The segment `next` has and `prev` hadn't: the one just added, wherever there was room. */
+function addedSegment(prev: Trim[], next: Trim[]): number | null {
+  const i = next.findIndex((s) => !prev.some((p) => p.start === s.start && p.end === s.end));
+  return i >= 0 ? i : null;
+}
 
 export function createEditor() {
   const [tool, setTool] = createSignal<Tool>("select");
@@ -174,14 +207,23 @@ export function createEditor() {
     }
     setDirtyRaw(v);
   };
-  const markExported = () => {
-    exportedVersion = editVersion;
+  /** What an export starting now will contain: this clip, with the edits made so far. */
+  const exportRevision = () => ({ clip: clipId(), version: editVersion });
+  /** An export finished: those edits are in a file. Anything changed since is still unsaved. */
+  const markExported = (rev: { clip: number; version: number }) => {
+    if (rev.clip === clipId()) exportedVersion = rev.version;
   };
+  // An export is being written (the dialog says so): closing the window would cut it off.
+  const [exporting, setExporting] = createSignal(false);
   /** Ask before an action replaces a clip whose edits are neither saved nor exported.
    *  Resolves true when there is nothing to lose or the user chose to go on. */
   const confirmDiscard = async (message: string, okLabel: string): Promise<boolean> => {
     if (!hasClip() || !dirty() || editVersion === exportedVersion) return true;
-    return ask(message, { title: t("Discard edits?"), kind: "warning", okLabel, cancelLabel: t("Cancel") });
+    return (
+      (await oneDialog(() =>
+        ask(message, { title: t("Discard edits?"), kind: "warning", okLabel, cancelLabel: t("Cancel") }),
+      )) ?? false
+    );
   };
   const [duration, setDuration] = createSignal(0);
   const [playhead, setPlayhead] = createSignal(0);
@@ -340,11 +382,15 @@ export function createEditor() {
   };
   const updating = () => updateFlow().step === "installing";
   const checkingUpdate = () => updateFlow().step === "checking";
+  /** 0..1 while an update downloads, null otherwise (or while its size is unknown). */
+  const [updateProgress, setUpdateProgress] = createSignal<number | null>(null);
   // The outcome of the last manual "Check for updates", shown under the button.
   const [updateNote, setUpdateNote] = createSignal<{ text: string; error?: boolean } | null>(null);
   // The GPU compositor failed at boot: preview and export are dead (recording to disk
   // still works). Drives a persistent, dismissible warning strip under the top bar.
   const [gpuLost, setGpuLost] = createSignal(false);
+  /** Why the engine couldn't start: nothing can be recorded until Vuoom is restarted. */
+  const [engineError, setEngineError] = createSignal<string | null>(null);
   // First-run onboarding: a one-time welcome card and a shortcut hint in the status bar.
   const [showWelcome, setShowWelcome] = createSignal(false);
   // Keyboard cheat-sheet modal (opened with "?").
@@ -360,7 +406,11 @@ export function createEditor() {
   const [showPalette, setShowPalette] = createSignal(false);
   // Any dialog that owns the keyboard: editor accelerators stand down behind it.
   const isModal = () =>
-    showExport() || showWelcome() || settingsTab() !== null || showPalette() || showSource();
+    showExport() || showWelcome() || settingsTab() !== null || showPalette() || showSource() || busy() !== null;
+  /** The keyboard belongs to something other than the editor: a dialog, the record flow, a
+   *  loading veil, or a hotkey being typed in Settings. */
+  const keysTaken = () =>
+    isModal() || recordStep() !== "idle" || "hotkeyCapture" in document.documentElement.dataset;
   // Recovery-store disk usage, shown in the shortcuts panel. `null` until first probed.
   const [recoveryBytes, setRecoveryBytes] = createSignal<number | null>(null);
   const [clearingStorage, setClearingStorage] = createSignal(false);
@@ -436,21 +486,26 @@ export function createEditor() {
       return undefined;
     }
   };
-  const rememberRecent = (dir: string, thumb?: string, displayName?: string) => {
+  const rememberRecent = (
+    dir: string,
+    thumb?: string,
+    displayName?: string,
+    clip = { duration: duration(), size: outSize() },
+  ) => {
     const prev = recents().find((r) => r.dir === dir);
     const name =
       (displayName ?? "").trim() ||
       prev?.name ||
       baseName(dir).replace(/\.vuoom$/i, "") ||
       t("Untitled");
-    const sz = outSize();
+    const sz = clip.size;
     const next = [
       {
         dir,
         name,
         ts: Date.now(),
         thumb: thumb ?? prev?.thumb,
-        duration: duration() > 0 ? duration() : prev?.duration,
+        duration: clip.duration > 0 ? clip.duration : prev?.duration,
         width: sz?.w ?? prev?.width,
         height: sz?.h ?? prev?.height,
       },
@@ -473,7 +528,8 @@ export function createEditor() {
     if (trimmed === prev) return true;
     setProjectName(trimmed);
     setDirty(true);
-    const p = invoke<string | null>("set_project_name", { name: trimmed })
+    const p = renameChain
+      .then(() => invoke<string | null>("set_project_name", { name: trimmed }))
       .then(() => {
         const dir = projectDir();
         if (dir) {
@@ -481,7 +537,7 @@ export function createEditor() {
         }
       })
       .catch((e) => {
-        setProjectName(prev);
+        if (projectName() === trimmed) setProjectName(prev);
         fail(t("Rename failed"), e);
         throw e;
       });
@@ -512,14 +568,27 @@ export function createEditor() {
   const [recentSearch, setRecentSearch] = createSignal("");
   // A slow job the whole app waits on (opening a project), for the screen to say so.
   const [busy, setBusy] = createSignal<string | null>(null);
+  // One file dialog at a time: a double click would open two, one behind the other.
+  let dialogOpen = false;
+  const oneDialog = async <T,>(show: () => Promise<T | null>): Promise<T | null> => {
+    if (dialogOpen) return null;
+    dialogOpen = true;
+    try {
+      return await show();
+    } finally {
+      dialogOpen = false;
+    }
+  };
 
   // Open a project folder. A failed open leaves the current clip as it was; a folder that
   // is gone (moved or deleted) can be dropped from the recents grid.
   const openProjectAt = async (dir: string) => {
+    if (busy() !== null) return;
     stopPlayback();
     setStatus(t("Opening project…"), "busy");
     setBusy(t("Opening project…"));
     try {
+      await flushEdits();
       const summary = await invoke<RecordingSummary>("open_project_bundle", { dir });
       const fallbackName = baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled");
       setProjectName(fallbackName);
@@ -557,7 +626,7 @@ export function createEditor() {
     const hrs = Math.round(mins / 60);
     if (hrs < 24) return t("{hrs} hr ago", { hrs });
     const days = Math.round(hrs / 24);
-    return days === 1 ? "yesterday" : t("{days} days ago", { days });
+    return days === 1 ? t("yesterday") : t("{days} days ago", { days });
   };
 
   // ── timeline hover affordances ───────────────────────────────────────────────
@@ -629,7 +698,7 @@ export function createEditor() {
     const inField = e.target instanceof Element ? e.target.closest("input, textarea") : null;
     // While a modal owns the screen, skip the editor accelerators (undo/save/export/…) so
     // they can't mutate the clip behind it, but still swallow browser chords further down.
-    const modalOpen = isModal();
+    const modalOpen = keysTaken();
     // Undo / redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y), inputs keep their native undo.
     if (!modalOpen && mod(e) && !e.altKey && !inField && e.code === "KeyZ") {
       e.preventDefault();
@@ -703,12 +772,11 @@ export function createEditor() {
     const browserChord =
       (mod(e) && !e.shiftKey && !e.altKey && BROWSER_CODES.has(e.code)) ||
       (mod(e) && !e.shiftKey && e.code === "KeyR") ||
-      (mod(e) && e.shiftKey && e.code === "KeyR" && (modalOpen || recordStep() !== "idle")) ||
+      (mod(e) && e.shiftKey && e.code === "KeyR" && modalOpen) ||
       (mod(e) && e.shiftKey && (e.code === "KeyI" || e.code === "KeyJ" || e.code === "KeyC") && !inField) ||
       (e.altKey && (e.code === "ArrowLeft" || e.code === "ArrowRight") && !inField) ||
-      (e.code === "F12" && !document.querySelector(".hotkey-btn.on")) ||
-      e.code === "F3" || e.code === "F5" || e.code === "F7" || e.code === "F11";
-    if (browserChord) {
+      e.code === "F12" || e.code === "F3" || e.code === "F5" || e.code === "F7" || e.code === "F11";
+    if (browserChord && !("hotkeyCapture" in document.documentElement.dataset)) {
       e.preventDefault();
       e.stopPropagation();
     }
@@ -727,6 +795,9 @@ export function createEditor() {
     window.addEventListener("keydown", onKey);
     unwatchFocus = watchWindowFocus();
     preview.onAspectChange((a) => setFrameAspect(a));
+    preview.onCanvasReplaced?.((el) => {
+      canvasEl = el;
+    });
     preview.onReconnect?.(() => {
       if (hasClip() && !document.hidden) void pushSeek(playhead(), !playing());
     });
@@ -806,6 +877,7 @@ export function createEditor() {
         const msg = String(e);
         if (!msg.includes("engine-starting")) {
           setStatus(t("Engine error: {why}", { why: friendlyError(msg) }), "error");
+          setEngineError(friendlyError(msg));
           hideSplash();
           return;
         }
@@ -813,6 +885,7 @@ export function createEditor() {
       }
     }
     setStatus(t("The engine did not start. Try restarting Vuoom."), "error");
+    setEngineError(t("The engine did not start. Try restarting Vuoom."));
     hideSplash();
   };
 
@@ -870,7 +943,10 @@ export function createEditor() {
     const f = updateFlow();
     if (f.step !== "ready") return;
     const u = f.update;
+    // Installing ends Vuoom, so unsaved work comes first, as when closing the window.
+    if (recordStep() !== "idle" || busy() !== null || !(await readyToLeave())) return;
     setUpdateFlow({ step: "installing", update: u });
+    setUpdateProgress(null);
     setStatus(t("Downloading update v{version}…", { version: u.version }), "busy");
     try {
       // Mark clean exit BEFORE launching the installer: on Windows the MSI/NSIS updater
@@ -884,6 +960,7 @@ export function createEditor() {
           total = ev.data.contentLength ?? 0;
         } else if (ev.event === "Progress") {
           got += ev.data.chunkLength;
+          if (total > 0) setUpdateProgress(Math.min(1, got / total));
           setStatus(
             total > 0
               ? t("Downloading update… {percent}%", { percent: Math.round((got / total) * 100) })
@@ -899,6 +976,8 @@ export function createEditor() {
     } catch (e) {
       setUpdateFlow({ step: "ready", update: u });
       fail(t("Update failed"), e);
+    } finally {
+      setUpdateProgress(null);
     }
   };
 
@@ -1184,10 +1263,12 @@ export function createEditor() {
   const playbackMap = createMemo(() => timelineMap(duration(), trim(), speed(), cuts()));
 
   // Recorded audio follows the playhead (see editor/audio.ts); any stop silences it.
-  const audio = createAudio({ onEdit: () => setDirty(true) });
+  const audio = createAudio({ onEdit: () => setDirty(true), onError: (e) => fail(t("Sound change failed"), e) });
   // Captions: made from the narration, drawn by the engine in the preview and export.
   const captions = createCaptions({
     hasClip,
+    clipId,
+    fileName: () => safeName(),
     onEdit: async () => {
       setDirty(true);
       await pushSeek(playhead());
@@ -1305,16 +1386,7 @@ export function createEditor() {
   const nudgeSelected = async (dx: number, dy: number) => {
     const s = selected();
     if (!s) return;
-    const g = geomOf(s.kind, s.id).slice();
-    if (s.kind === "arrow") {
-      g[0] = clamp01(g[0] + dx);
-      g[1] = clamp01(g[1] + dy);
-      g[2] = clamp01(g[2] + dx);
-      g[3] = clamp01(g[3] + dy);
-    } else {
-      g[0] = clamp01(g[0] + dx);
-      g[1] = clamp01(g[1] + dy);
-    }
+    const g = movedGeom(s.kind, geomOf(s.kind, s.id), dx, dy);
     patchAnn(s.kind, s.id, (a) => {
       if (s.kind === "arrow") {
         (a as ArrowAnn).from = [g[0], g[1]];
@@ -1338,16 +1410,21 @@ export function createEditor() {
   };
 
   const onKey = (e: KeyboardEvent) => {
-    const el = e.target as HTMLElement;
-    if (el.closest("input, textarea")) return;
+    // Whatever has the focus answers first: a field, a list, a control that used the key.
+    if (e.defaultPrevented || e.isComposing) return;
+    const el = e.target instanceof HTMLElement ? e.target : document.body;
+    if (el.closest("input, textarea, select, [contenteditable=true]")) return;
+    // Space and Enter press a button reached with Tab. One that was only clicked doesn't
+    // count: after a click on a tool, Space still plays.
+    if ((e.code === "Space" || e.key === "Enter") && el.closest("button, a, [role=button]")?.matches(":focus-visible")) return;
     // "?" toggles the keyboard cheat-sheet (Shift+/), available any time except behind another modal.
-    if (e.key === "?" && !showExport() && !showWelcome() && !showPalette()) {
+    if (e.key === "?" && (settingsTab() !== null || !keysTaken())) {
       e.preventDefault();
       setShowShortcuts((v) => !v);
       return;
     }
-    // A modal owns the screen, its own handler deals with Esc/Tab; don't drive the editor behind it.
-    if (isModal()) return;
+    // Something else owns the keyboard; don't drive the editor behind it.
+    if (keysTaken()) return;
     // The crop editor owns the keyboard: Enter applies, Esc cancels.
     if (cropEdit()) {
       if (e.key === "Enter" || e.key === "Escape") {
@@ -1419,10 +1496,10 @@ export function createEditor() {
       const dir = e.key === "ArrowDown" ? 1 : -1;
       void nudgeSelected(0, dir * (e.shiftKey ? 0.02 : 0.005));
     } else if ((e.code === "Comma" || e.code === "Period") && hasClip() && !mod(e) && !e.altKey) {
-      // Frame step (1/30 s; Shift = 10 frames), pausing playback like any precise seek.
+      // Frame step (one recorded frame; Shift = 10), pausing playback like any precise seek.
       e.preventDefault();
       if (playing()) togglePlay();
-      const step = (e.shiftKey ? 10 : 1) / 30;
+      const step = (e.shiftKey ? 10 : 1) / (sourceFps() || 30);
       scrub(Math.min(Math.max(playhead() + (e.code === "Period" ? step : -step), tStart()), tEnd()));
     } else if (e.key === "Home" && hasClip()) {
       e.preventDefault();
@@ -1529,22 +1606,38 @@ export function createEditor() {
   //   4. A failed command re-syncs from the engine (which still holds the old value) and
   //      surfaces a toast; later commands for other keys proceed untouched.
   const editQueues = new Map<string, () => Promise<void>>();
+  /** How to put back what the engine has when the edit under that key is refused. */
+  const failedEdit = new Map<string, () => Promise<void>>();
   let editsBusy = false;
-  const pushEdit = (key: string, patch: () => void, command: () => Promise<void>) => {
+  /** Resolves once the queued edits have reached the engine. */
+  let editsDrained: Promise<void> = Promise.resolve();
+  /** Wait until everything the user changed has reached the engine: before a save, an export,
+   *  an undo or another clip, which would otherwise miss the last drag or keystroke. */
+  const flushEdits = async () => {
+    await editsDrained;
+    await syncSlotsDrained();
+  };
+  const pushEdit = (
+    key: string,
+    patch: () => void,
+    command: () => Promise<void>,
+    onFail: () => Promise<void> = refresh,
+  ) => {
+    failedEdit.set(key, onFail);
     patch();
     setDirty(true); // live property / geometry / text edits flow through here
     editQueues.set(key, command);
     if (editsBusy) return;
     editsBusy = true;
-    void (async () => {
+    editsDrained = (async () => {
       while (editQueues.size > 0) {
-        const entries = [...editQueues.values()];
+        const entries = [...editQueues];
         editQueues.clear();
-        for (const cmd of entries) {
+        for (const [k, cmd] of entries) {
           try {
             await cmd();
           } catch (e) {
-            await refresh(); // engine truth undoes the optimistic patch
+            await (failedEdit.get(k) ?? refresh)(); // engine truth undoes the optimistic patch
             toast(t("Edit failed: {why}", { why: friendlyError(e) }), "error");
           }
         }
@@ -1701,7 +1794,9 @@ export function createEditor() {
     }
     for (const a of [...anns().arrows].reverse()) {
       if (!inView(a.range, false)) continue;
-      if (distToSeg(p, v2(a.from), v2(a.to)) <= TOL() * 1.5) return { kind: "arrow", id: a.id };
+      // In pixels, and along the bow: that is the line the user sees.
+      const [from, to] = [px(v2(a.from)), px(v2(a.to))];
+      if (distToCurve(px(p), from, arrowCtrl(from, to, a.curve ?? 0), to) <= 16) return { kind: "arrow", id: a.id };
     }
     for (const st of [...anns().strokes].reverse()) {
       if (!inView(st.range, false)) continue;
@@ -1785,7 +1880,8 @@ export function createEditor() {
   let canvasDownX = 0;
   let canvasDownY = 0;
   const onPointerDown = async (e: PointerEvent) => {
-    if (!hasClip()) return;
+    // The right button opens the context menu; only the left one draws and drags.
+    if (!hasClip() || e.button !== 0) return;
     frameCanvas.cancel();
     canvasMoved = false;
     canvasDownX = e.clientX;
@@ -1845,7 +1941,7 @@ export function createEditor() {
       );
       if (!toolLock()) setTool("select");
       const creation = (async () => {
-        const realId = await invoke<number>("add_text", { text: "Text", x: p.x, y: p.y, t: t0 });
+        const realId = await invoke<number>("add_text", { text: temp.text, x: p.x, y: p.y, t: t0 });
         resolvedId = realId;
         const cs = anns();
         const activeTool = cs.texts.find((x) => x.id === tempId);
@@ -1863,6 +1959,9 @@ export function createEditor() {
       void creation
         .then(async () => {
           pendingTemp.delete(tempId);
+          // Words typed while the label was being made come first, or the refresh would put
+          // "Text" back over them.
+          await editsDrained;
           await refresh();
           await pushSeek(playhead());
         })
@@ -1886,7 +1985,7 @@ export function createEditor() {
           const id = await invoke<number>("add_step", { x: p.x, y: p.y, t: playhead() });
           await refresh();
           await pushSeek(playhead());
-          setSelected({ kind: "text", id });
+          selectAnnotation("text", id);
           if (!toolLock()) setTool("select");
         } catch (err) {
           fail(t("Could not add the step"), err);
@@ -2063,27 +2162,14 @@ export function createEditor() {
       const og = d.orig;
       const dx = p.x - d.grab.x;
       const dy = p.y - d.grab.y;
-      let g: number[];
-      if (d.kind === "box" || d.kind === "stroke") g = [clamp01(og[0] + dx), clamp01(og[1] + dy), og[2], og[3]];
-      else if (d.kind === "arrow")
-        g = [clamp01(og[0] + dx), clamp01(og[1] + dy), clamp01(og[2] + dx), clamp01(og[3] + dy)];
-      else g = [clamp01(og[0] + dx), clamp01(og[1] + dy)];
-      g = snapMoveGeom(d.kind, g);
+      const g = snapMoveGeom(d.kind, movedGeom(d.kind, og, dx, dy));
       // Translate the rest of the multi-selection by the SAME net delta the primary took
       // (post-snap), so the group moves rigidly and snapping keys off the primary alone.
       let group = d.group;
       if (group?.length) {
         const ndx = g[0] - og[0];
         const ndy = g[1] - og[1];
-        group = group.map((m) => {
-          const mo = m.orig;
-          let mg: number[];
-          if (m.kind === "box" || m.kind === "stroke") mg = [clamp01(mo[0] + ndx), clamp01(mo[1] + ndy), mo[2], mo[3]];
-          else if (m.kind === "arrow")
-            mg = [clamp01(mo[0] + ndx), clamp01(mo[1] + ndy), clamp01(mo[2] + ndx), clamp01(mo[3] + ndy)];
-          else mg = [clamp01(mo[0] + ndx), clamp01(mo[1] + ndy)];
-          return { ...m, geom: mg };
-        });
+        group = group.map((m) => ({ ...m, geom: movedGeom(m.kind, m.orig, ndx, ndy) }));
       }
       setDrag({ ...d, geom: g, group });
     } else if (d.mode === "resize") {
@@ -2243,6 +2329,7 @@ export function createEditor() {
     } else if (d.mode === "scale-text") {
       const f = d.cur;
       setDrag(null);
+      if (f === d.startFont) return;
       try {
         await invoke("update_text", { id: d.id, fontSize: f });
       } catch (err) {
@@ -2251,6 +2338,12 @@ export function createEditor() {
       await refresh();
       await pushSeek(playhead());
     } else {
+      // A plain click moved nothing: writing the same place back would mark the project
+      // edited and throw away Redo.
+      if (d.geom.every((v, i) => v === d.orig[i])) {
+        setDrag(null);
+        return;
+      }
       // Commit the moved/resized geometry and refresh the source of truth BEFORE clearing
       // the drag, so the overlay never flashes back to the pre-drag position for a frame.
       // A rejected commit still clears the drag: the refresh puts back the engine's truth.
@@ -2265,6 +2358,8 @@ export function createEditor() {
       }
       await refresh();
       setDrag(null);
+      // Hidden areas are drawn by the engine, so the picture has to follow them.
+      await pushSeek(playhead());
     }
   };
 
@@ -2329,7 +2424,8 @@ export function createEditor() {
       setArrowLook((look) => ({ ...look, thickness }));
     }
     pushEdit(
-      `sty:${id}`,
+      // One key per property: a thickness still waiting must not be dropped for a curve.
+      `sty:${id}:${Object.keys(patch).join()}`,
       () =>
         patchAnn(kind, id, (a) => {
           if (patch.thickness !== undefined) (a as ArrowAnn).thickness = patch.thickness;
@@ -2338,7 +2434,7 @@ export function createEditor() {
           if (patch.radius !== undefined && kind === "box") (a as BoxAnn).radius = patch.radius;
         }),
       async () => {
-        await invoke("set_annotation_style", { id, ...patch });
+        await invoke("set_annotation_style", { id: await ensureRealId(id), ...patch });
         await refresh();
       },
     );
@@ -2408,7 +2504,7 @@ export function createEditor() {
           (ann as TextAnn).color = { ...c, a };
         }),
       async () => {
-        await invoke("set_annotation_opacity", { id, a });
+        await invoke("set_annotation_opacity", { id: await ensureRealId(id), a });
         await refresh();
       },
     );
@@ -2447,7 +2543,7 @@ export function createEditor() {
           (ann as TextAnn).color = { ...(ann as TextAnn).color, ...c };
         }),
       async () => {
-        await invoke("set_annotation_color", { id, r: c.r, g: c.g, b: c.b });
+        await invoke("set_annotation_color", { id: await ensureRealId(id), r: c.r, g: c.g, b: c.b });
         await refresh();
       },
     );
@@ -2460,7 +2556,7 @@ export function createEditor() {
       `text:${id}`,
       () => patchAnn("text", id, (a) => (a as TextAnn).text = text),
       async () => {
-        await invoke("update_text", { id, text });
+        await invoke("update_text", { id: await ensureRealId(id), text });
         await refresh();
       },
     );
@@ -2473,7 +2569,7 @@ export function createEditor() {
       `fs:${id}`,
       () => patchAnn("text", id, (a) => (a as TextAnn).font_size = size),
       async () => {
-        await invoke("update_text", { id, fontSize: size });
+        await invoke("update_text", { id: await ensureRealId(id), fontSize: size });
         await refresh();
       },
     );
@@ -2492,7 +2588,7 @@ export function createEditor() {
       `tstyle:${id}:${field}`,
       () => patchAnn("text", id, (a) => Object.assign(a, patch)),
       async () => {
-        await invoke("update_text", { id, ...patch });
+        await invoke("update_text", { id: await ensureRealId(id), ...patch });
         await refresh();
         await pushSeek(playhead());
       },
@@ -2516,7 +2612,7 @@ export function createEditor() {
           (a as TextAnn).range = { ...r, start, end };
         }),
       async () => {
-        await invoke("update_annotation_range", { id, start, end });
+        await invoke("update_annotation_range", { id: await ensureRealId(id), start, end });
         await refresh();
         await pushSeek(playhead());
       },
@@ -2534,7 +2630,7 @@ export function createEditor() {
           (a as TextAnn).range = { ...r, fade_in: fadeIn, fade_out: fadeOut };
         }),
       async () => {
-        await invoke("set_annotation_fades", { id, fadeIn, fadeOut });
+        await invoke("set_annotation_fades", { id: await ensureRealId(id), fadeIn, fadeOut });
         await refresh();
         await pushSeek(playhead());
       },
@@ -2560,9 +2656,9 @@ export function createEditor() {
     } catch (e) {
       fail(t("Delete failed"), e);
     }
-      setSelected(null);
-      await refresh();
-      await pushSeek(playhead());
+    setSelected(null);
+    await refresh();
+    await pushSeek(playhead());
   };
   /** All currently selected annotations, resolved against the live annotation sets. */
   const selectedAnns = (): { kind: Kind; ann: AnyAnn }[] =>
@@ -2698,7 +2794,7 @@ export function createEditor() {
     }
     try {
       if (which === "text") {
-        const id = await invoke<number>("add_text", { text: "Text", x: 0.44, y: 0.47, t: t0 });
+        const id = await invoke<number>("add_text", { text: t("Text"), x: 0.44, y: 0.47, t: t0 });
         await refresh();
         await pushSeek(t0);
         selectAnnotation("text", id);
@@ -2766,14 +2862,19 @@ export function createEditor() {
     setSelZoom(null);
     setSelSpeed(null);
     setSelCut(null);
+    setSelCaption(null);
     setEditingText(null);
     await refresh();
     await refreshClip();
     await pushSeek(playhead());
   };
+  // One step at a time: two at once would each count from the same place.
+  let historyBusy = false;
   const doUndo = async () => {
-    if (!hasClip()) return;
+    if (!hasClip() || historyBusy) return;
+    historyBusy = true;
     try {
+      await flushEdits();
       if (!(await invoke<boolean>("undo"))) {
         setUndoDepth(0);
         setStatus(t("Nothing to undo"));
@@ -2789,11 +2890,15 @@ export function createEditor() {
       setStatus(t("Undone"));
     } catch (e) {
       fail(t("Undo failed"), e);
+    } finally {
+      historyBusy = false;
     }
   };
   const doRedo = async () => {
-    if (!hasClip()) return;
+    if (!hasClip() || historyBusy) return;
+    historyBusy = true;
     try {
+      await flushEdits();
       if (!(await invoke<boolean>("redo"))) {
         setRedoDepth(0);
         setStatus(t("Nothing to redo"));
@@ -2807,6 +2912,8 @@ export function createEditor() {
       setStatus(t("Redone"));
     } catch (e) {
       fail(t("Redo failed"), e);
+    } finally {
+      historyBusy = false;
     }
   };
 
@@ -2927,7 +3034,7 @@ export function createEditor() {
       `text:${id}`,
       () => patchAnn("text", id, (a) => (a as TextAnn).text = text),
       async () => {
-        await invoke("update_text", { id, text });
+        await invoke("update_text", { id: await ensureRealId(id), text });
       },
     );
   };
@@ -2947,16 +3054,24 @@ export function createEditor() {
     const origin = editOrigin?.id === picked ? editOrigin : null;
     editOrigin = null;
     const id = await ensureRealId(picked);
-    if (cancel && origin && !origin.isNew) {
-      patchAnn("text", id, (a) => ((a as TextAnn).text = origin.text));
-      await invoke("update_text", { id, text: origin.text });
-    }
-    await refresh(); // sync the live-typed value before deciding
-    const ann = anns().texts.find((t) => t.id === id);
-    if (ann && (ann.text.trim() === "" || (cancel && origin?.isNew))) {
-      await invoke("delete_annotation", { id });
-      setSelected(null);
-      await refresh();
+    // Let the typing still on its way land first: a late keystroke would undo the Escape
+    // below, or leave the label showing older words than the export.
+    if (cancel) editQueues.delete(`text:${picked}`);
+    await editsDrained;
+    try {
+      if (cancel && origin && !origin.isNew) {
+        patchAnn("text", id, (a) => ((a as TextAnn).text = origin.text));
+        await invoke("update_text", { id, text: origin.text });
+      }
+      await refresh(); // sync the live-typed value before deciding
+      const ann = anns().texts.find((t) => t.id === id);
+      if (ann && (ann.text.trim() === "" || (cancel && origin?.isNew))) {
+        await invoke("delete_annotation", { id });
+        setSelected(null);
+        await refresh();
+      }
+    } catch (e) {
+      fail(t("Edit failed"), e);
     }
     await pushSeek(playhead());
   };
@@ -2988,13 +3103,16 @@ export function createEditor() {
   };
   const setRecordMode = (m: RecordMode) => prefs.recordMode.set(m);
   const [sourceTab, setSourceTab] = createSignal<"display" | "window">("display");
+  /** The project the take being recorded is added to; `null` for a take of its own. */
+  let addingTo: { name: string; dir: string | null } | null = null;
 
   const startRecord = async (mode: RecordMode = recordMode(), add = false) => {
     // One flow at a time: a double click, a held shortcut or a second menu pick is ignored.
-    if (recordStep() !== "idle") return;
+    if (recordStep() !== "idle" || updating() || busy() !== null) return;
     stopPlayback();
     setRecordFlow(PENDING);
     try {
+      await flushEdits();
       // macOS: without Screen Recording there is nothing to record. Take the user through
       // turning it on (or the restart that finishes it) instead of failing later.
       if (!(await ensureScreenAccess())) {
@@ -3038,6 +3156,7 @@ export function createEditor() {
       }
     }
     setRecordMode(mode);
+    addingTo = add && hasClip() ? { name: projectName(), dir: projectDir() } : null;
     await invoke("set_append_take", { on: add }).catch(() => undefined);
     let displays: DisplayInfo[] = [];
     try {
@@ -3167,9 +3286,15 @@ export function createEditor() {
 
   /** Open the built-in sample clip, to try everything without recording anything first. */
   const trySample = async () => {
+    const ok = await confirmDiscard(
+      t("Open the sample? Unsaved edits to the current clip will be discarded."),
+      t("Discard & open"),
+    );
+    if (!ok || busy() !== null) return;
     stopPlayback();
     setBusy(t("Getting the sample ready…"));
     try {
+      await flushEdits();
       const summary = await invoke<RecordingSummary>("load_sample");
       setProjectName(t("Sample clip"));
       await loadFinishedClip(summary);
@@ -3186,10 +3311,29 @@ export function createEditor() {
     const time = now.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
     return t("Recording {date} {time}", { date, time });
   };
+  /** Something went wrong during a take that still gave a clip (the disk filled up, the
+   *  microphone dropped out): say it where it can't be missed. */
+  const warnAboutTake = (summary: RecordingSummary) => {
+    if (summary.warning) toast(friendlyError(summary.warning), "error", 12000);
+  };
   const onRecordFinished = async (summary: RecordingSummary) => {
     const flow = recordFlow();
     const prevTarget = flow.step === "framing" ? flow.target : null;
     setRecordFlow(IDLE);
+    warnAboutTake(summary);
+    if (addingTo) {
+      // Another take on the end of this clip: it is still the same project, and its folder
+      // doesn't hold the new footage until it is saved again.
+      const project = addingTo;
+      addingTo = null;
+      await loadFinishedClip(summary);
+      setProjectName(project.name);
+      setProjectDir(project.dir);
+      setDirty(true);
+      setUndoDepth(0);
+      void refreshRecoverable();
+      return;
+    }
     const suggested =
       prevTarget?.kind === "window" && prevTarget.label.trim()
         ? prevTarget.label.trim()
@@ -3205,12 +3349,14 @@ export function createEditor() {
   /** Record another take onto the end of this clip, at the same size. */
   const addTake = () => startRecord(recordMode(), true);
   const onRecordCancel = () => {
+    addingTo = null;
     void invoke("set_append_take", { on: false }).catch(() => undefined);
     setRecordFlow(IDLE);
     setStatus(t("Recording cancelled"));
     if (hasClip()) queueMicrotask(() => void pushSeek(playhead(), true));
   };
   const onRecordFailed = async (message: string) => {
+    addingTo = null;
     void invoke("set_append_take", { on: false }).catch(() => undefined);
     setRecordFlow(IDLE);
     fail(t("Recording failed"), message, 9000);
@@ -3234,6 +3380,19 @@ export function createEditor() {
       setSourceFps(null);
       setProjectDir(null);
       setProjectName(t("Untitled"));
+      audio.unload();
+      captions.adopt([], undefined);
+      setAnns({ texts: [], arrows: [], highlights: [], strokes: [] });
+      setZooms([]);
+      setSpeed([]);
+      setCuts([]);
+      setSelected(null);
+      setSelZoom(null);
+      setSelSpeed(null);
+      setSelCut(null);
+      setSelCaption(null);
+      setEditingText(null);
+      setCropEdit(null);
       setDirtyRaw(false);
       setUndoDepth(0);
       setRedoDepth(0);
@@ -3285,12 +3444,13 @@ export function createEditor() {
     setSelZoom(null);
     setSelSpeed(null);
     setSelCut(null);
-    setStatus(
-      summary.warning ??
-        summary.zooms === 1
-          ? t("Recorded {duration}s · 1 zoom", { duration: summary.duration.toFixed(1) })
-          : t("Recorded {duration}s · {zooms} zooms", { duration: summary.duration.toFixed(1), zooms: summary.zooms }),
-    );
+    setSelCaption(null);
+    const duration = summary.duration.toFixed(1);
+    const recorded =
+      summary.zooms === 1
+        ? t("Recorded {duration}s · 1 zoom", { duration })
+        : t("Recorded {duration}s · {zooms} zooms", { duration, zooms: summary.zooms });
+    setStatus(summary.warning ? friendlyError(summary.warning) : recorded);
     await refresh();
     await refreshClip();
     scrub(trim()?.start ?? 0);
@@ -3315,7 +3475,8 @@ export function createEditor() {
     const start = Math.max(0, Math.min(time, duration() - 0.5));
     const end = Math.min(duration(), start + 1.6);
     const inserted: ZoomSeg = { start, end, amount: zoomAmount(), mode: "Auto", style: "Smooth" };
-    const local = [...zooms(), inserted].sort((a, b) => a.start - b.start);
+    const before = zooms();
+    const local = [...before, inserted].sort((a, b) => a.start - b.start);
     const localIdx = local.indexOf(inserted);
     setZooms(local);
     setDirty(true);
@@ -3335,8 +3496,7 @@ export function createEditor() {
     try {
       const list = await invoke<ZoomSeg[]>("add_zoom", { t: time });
       setZooms(list);
-      const idx = list.findIndex((z) => time >= z.start - 1e-6 && time <= z.end + 1e-6);
-      setSelZoom(idx >= 0 ? idx : null);
+      setSelZoom(addedSegment(before, list));
       await pushSeek(playhead());
     } catch (e) {
       setZooms(zooms().filter((z) => z !== inserted));
@@ -3350,41 +3510,46 @@ export function createEditor() {
     if (!hasClip()) return;
     const time = playhead();
     try {
+      const before = zooms();
       const list = await invoke<ZoomSeg[]>("add_zoom_aimed", { t: time, x: f.x, y: f.y, amount: f.amount });
       setZooms(list);
       setDirty(true);
       setSelected(null);
       setSelSpeed(null);
       setSelCut(null);
-      const idx = list.findIndex((z) => time >= z.start - 1e-6 && time <= z.end + 1e-6);
-      setSelZoom(idx >= 0 ? idx : null);
+      setSelZoom(addedSegment(before, list));
       setStatus(t("Zoom {amount}× added. Drag its ends on the timeline to retime it.", { amount: f.amount.toFixed(1) }));
       await pushSeek(time);
     } catch (e) {
       toast(t("Could not add zoom: {why}", { why: friendlyError(e) }), "error");
     }
   };
+  // The strength slider fires on every step, and each change re-plans the whole camera: only
+  // the latest value is worth sending, and an older answer must not undo a newer drag.
   const applyZoomEdit = async (index: number, start: number, end: number, amount: number) => {
-    try {
-      const list = await invoke<ZoomSeg[]>("update_zoom", { index, start, end, amount });
-      setZooms(list);
-      setDirty(true);
-      // Re-find the edited segment (the list re-sorts by start).
-      const idx = list.findIndex((z) => Math.abs(z.start - Math.min(start, end)) < 0.25);
-      if (idx >= 0) setSelZoom(idx);
-      await pushSeek(playhead());
-    } catch (e) {
-      await refreshClip(); // the drag already moved the local block; restore engine truth
-      toast(t("Zoom edit failed: {why}", { why: friendlyError(e) }), "error");
-    }
+    const key = `zoom:${index}`;
+    pushEdit(
+      key,
+      () => setZooms(zooms().map((z, i) => (i === index ? { ...z, start: Math.min(start, end), end: Math.max(start, end), amount } : z))),
+      async () => {
+        const list = await invoke<ZoomSeg[]>("update_zoom", { index, start, end, amount });
+        if (editQueues.has(key)) return;
+        setZooms(list);
+        // Re-find the edited segment (the list re-sorts by start).
+        const idx = segmentAt(list, start, end);
+        if (idx !== null && selZoom() !== null) setSelZoom(idx);
+      },
+      refreshClip, // the drag already moved the local block; restore engine truth
+    );
   };
   const deleteSelectedZoom = async () => {
     const i = selZoom();
     if (i === null) return;
+    setSelZoom(null); // at once: a second press must not take the next one too
     try {
+      await flushEdits();
       setZooms(await invoke<ZoomSeg[]>("delete_zoom", { index: i }));
       setDirty(true);
-      setSelZoom(null);
       await pushSeek(playhead());
     } catch (e) {
       fail(t("Zoom delete failed"), e);
@@ -3501,9 +3666,9 @@ export function createEditor() {
         : await invoke<ClipState>("set_crop");
       setCrop(cs.crop);
       if (cs.out_width && cs.out_height) setOutSize({ w: cs.out_width, h: cs.out_height });
-      setDirty(true);
+      await refresh();
       await pushSeek(playhead());
-      setStatus(c ? t("Crop applied. Annotations kept their on-screen placement.") : t("Crop reset to full frame."));
+      setStatus(c ? t("Crop applied. Annotations stayed on what they point at.") : t("Crop reset to full frame."));
     } catch (e) {
       fail(t("Crop failed"), e);
     }
@@ -3626,6 +3791,7 @@ export function createEditor() {
     try {
       const start = Math.min(playhead(), Math.max(0, duration() - 0.5));
       const end = Math.min(start + 2, duration());
+      const before = speed();
       const list = await invoke<SpeedRegion[]>("add_speed", {
         start,
         end,
@@ -3633,36 +3799,39 @@ export function createEditor() {
       });
       setSpeed(list);
       setDirty(true);
-      const idx = list.findIndex((r) => Math.abs(r.start - start) < 0.01);
       setSelected(null);
       setSelZoom(null);
       setSelCut(null);
-      setSelSpeed(idx >= 0 ? idx : null);
+      setSelSpeed(addedSegment(before, list));
       setStatus(t("Speed region added. Drag it to retime."));
     } catch (e) {
       fail(t("Could not add speed region"), e);
     }
   };
   const applySpeedEdit = async (index: number, start: number, end: number, factor: number) => {
-    try {
-      const list = await invoke<SpeedRegion[]>("update_speed", { index, start, end, factor });
-      setSpeed(list);
-      setDirty(true);
-      // Re-find the edited region (the list re-sorts by start).
-      const idx = list.findIndex((r) => Math.abs(r.start - Math.min(start, end)) < 0.25);
-      if (idx >= 0) setSelSpeed(idx);
-    } catch (e) {
-      await refreshClip(); // the drag already moved the local band; restore engine truth
-      toast(t("Speed edit failed: {why}", { why: friendlyError(e) }), "error");
-    }
+    const key = `speed:${index}`;
+    pushEdit(
+      key,
+      () => setSpeed(speed().map((r, i) => (i === index ? { ...r, start: Math.min(start, end), end: Math.max(start, end), factor } : r))),
+      async () => {
+        const list = await invoke<SpeedRegion[]>("update_speed", { index, start, end, factor });
+        if (editQueues.has(key)) return;
+        setSpeed(list);
+        // Re-find the edited region (the list re-sorts by start).
+        const idx = segmentAt(list, start, end);
+        if (idx !== null && selSpeed() !== null) setSelSpeed(idx);
+      },
+      refreshClip, // the drag already moved the local band; restore engine truth
+    );
   };
   const deleteSelectedSpeed = async () => {
     const i = selSpeed();
     if (i === null) return;
+    setSelSpeed(null);
     try {
+      await flushEdits();
       setSpeed(await invoke<SpeedRegion[]>("delete_speed", { index: i }));
       setDirty(true);
-      setSelSpeed(null);
     } catch (e) {
       fail(t("Speed delete failed"), e);
     }
@@ -3678,13 +3847,14 @@ export function createEditor() {
     try {
       const start = Math.min(playhead(), Math.max(0, duration() - 0.2));
       const end = Math.min(start + 1, duration());
+      const before = cuts();
       const list = await invoke<Trim[]>("add_cut", { start, end });
       setCuts(list);
       setDirty(true);
-      const idx = list.findIndex((c) => Math.abs(c.start - start) < 0.01);
       setSelected(null);
       setSelZoom(null);
-      setSelCut(idx >= 0 ? idx : null);
+      setSelSpeed(null);
+      setSelCut(addedSegment(before, list) ?? segmentAt(list, start, end));
       setStatus(t("Section cut. Drag the band to adjust."));
     } catch (e) {
       fail(t("Could not cut"), e);
@@ -3696,8 +3866,8 @@ export function createEditor() {
       setCuts(list);
       setDirty(true);
       // Re-find the edited cut (the list re-sorts by start).
-      const idx = list.findIndex((c) => Math.abs(c.start - Math.min(start, end)) < 0.25);
-      if (idx >= 0) setSelCut(idx);
+      const idx = segmentAt(list, start, end);
+      if (idx !== null) setSelCut(idx);
     } catch (e) {
       await refreshClip(); // the drag already moved the local band; restore engine truth
       toast(t("Cut edit failed: {why}", { why: friendlyError(e) }), "error");
@@ -3706,10 +3876,10 @@ export function createEditor() {
   const deleteSelectedCut = async () => {
     const i = selCut();
     if (i === null) return;
+    setSelCut(null);
     try {
       setCuts(await invoke<Trim[]>("delete_cut", { index: i }));
       setDirty(true);
-      setSelCut(null);
       setStatus(t("Section restored"));
     } catch (e) {
       fail(t("Restore failed"), e);
@@ -3770,11 +3940,14 @@ export function createEditor() {
   // picture is refused with a clear message.
   const chooseBackdropPicture = async () => {
     if (!hasClip()) return;
-    const path = await open({
-      title: t("Choose a backdrop picture"),
-      filters: [{ name: t("Pictures"), extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"] }],
-    });
+    const path = await oneDialog(() =>
+      open({
+        title: t("Choose a backdrop picture"),
+        filters: [{ name: t("Pictures"), extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"] }],
+      }),
+    );
     if (!path) return;
+    setStatus(t("Reading the picture…"), "busy");
     try {
       await invoke("set_background_image", { path });
       setDirty(true);
@@ -3782,7 +3955,7 @@ export function createEditor() {
       await pushSeek(playhead());
       setStatus(t("Backdrop: your picture"));
     } catch (e) {
-      toast(t("Couldn't use that picture: {why}", { why: friendlyError(e) }), "error");
+      fail(t("Couldn't use that picture"), e);
     }
   };
   const bgSync = createSyncSlot<string>();
@@ -3899,7 +4072,7 @@ export function createEditor() {
       try {
         await invoke("set_show_clicks", { on: val });
         await pushSeek(playhead());
-        setStatus(val ? t("Mouse clicks will ripple in the GIF") : t("Click ripples off"));
+        setStatus(val ? t("Mouse clicks will show in the export") : t("Click ripples off"));
       } catch (e) {
         if (!superseded()) {
           setShowClicks(!val);
@@ -3925,7 +4098,10 @@ export function createEditor() {
         await invoke("set_click_style", { style: val });
         await pushSeek(playhead());
       } catch (e) {
-        if (!superseded()) toast(t("Click style change failed: {why}", { why: friendlyError(e) }), "error");
+        if (!superseded()) {
+          await refreshClip();
+          toast(t("Click style change failed: {why}", { why: friendlyError(e) }), "error");
+        }
       }
     });
   };
@@ -3958,7 +4134,10 @@ export function createEditor() {
         await invoke("set_camera_overlay", { overlay: val });
         await pushSeek(playhead());
       } catch (e) {
-        if (!superseded()) toast(t("Camera change failed: {why}", { why: friendlyError(e) }), "error");
+        if (!superseded()) {
+          await refreshClip();
+          toast(t("Camera change failed: {why}", { why: friendlyError(e) }), "error");
+        }
       }
     });
   };
@@ -3978,7 +4157,10 @@ export function createEditor() {
         await invoke("set_cursor_style", { style: val.style });
         await pushSeek(playhead());
       } catch (e) {
-        if (!superseded()) toast(t("Pointer change failed: {why}", { why: friendlyError(e) }), "error");
+        if (!superseded()) {
+          await refreshClip();
+          toast(t("Pointer change failed: {why}", { why: friendlyError(e) }), "error");
+        }
       }
     });
   };
@@ -4021,10 +4203,12 @@ export function createEditor() {
   /** Pick a picture file to use as the pointer. Its tip starts at the top-left corner. */
   const chooseCursorPicture = async () => {
     if (!hasClip()) return;
-    const path = await open({
-      title: t("Choose a pointer picture"),
-      filters: [{ name: t("Pictures"), extensions: ["png", "webp", "gif", "ico", "bmp", "jpg", "jpeg"] }],
-    });
+    const path = await oneDialog(() =>
+      open({
+        title: t("Choose a pointer picture"),
+        filters: [{ name: t("Pictures"), extensions: ["png", "webp", "gif", "ico", "bmp", "jpg", "jpeg"] }],
+      }),
+    );
     if (!path) return;
     try {
       // Read it first: a file that isn't a picture is refused before anything changes.
@@ -4999,8 +5183,7 @@ export function createEditor() {
     const id = selCaption();
     if (id === null) return;
     setSelCaption(null);
-    await captions.remove(id);
-    setStatus(t("Caption deleted"));
+    if (await captions.remove(id)) setStatus(t("Caption deleted"));
   };
   /** Add a caption at the playhead and select it, ready to type into. */
   const addCaptionAtPlayhead = async () => {
@@ -5091,7 +5274,11 @@ export function createEditor() {
     setStatus(t("Saving project…"), "busy");
     try {
       await renameChain;
+      await flushEdits();
       const savedVersion = editVersion;
+      const savedClip = clipId();
+      const clip = { duration: duration(), size: outSize() };
+      const thumb = captureThumb();
       const folderStem = baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled");
       const currentName = projectName().trim();
       const effectiveName = !currentName || currentName === t("Untitled") ? folderStem : currentName;
@@ -5100,9 +5287,13 @@ export function createEditor() {
         await invoke("set_project_name", { name: effectiveName }).catch(() => undefined);
       }
       await invoke("save_project_bundle", { dir });
-      if (editVersion === savedVersion) setDirty(false);
-      setProjectDir(dir);
-      rememberRecent(dir, captureThumb(), effectiveName);
+      // Another clip may have been opened while this one was being written: that one keeps
+      // its own folder and unsaved edits.
+      if (clipId() === savedClip) {
+        if (editVersion === savedVersion) setDirty(false);
+        setProjectDir(dir);
+      }
+      rememberRecent(dir, thumb, effectiveName, clip);
       setStatus(t("Saved {dir}", { dir }));
       toast(t("Project saved"), "success");
     } catch (e) {
@@ -5114,7 +5305,9 @@ export function createEditor() {
   /** Save as: a new project is always named by hand, in the save folder. */
   const onSaveProjectAs = async () => {
     if (!hasClip() || saving()) return;
-    const dir = await pickSavePath(safeName(), "vuoom", { name: t("Vuoom project"), extensions: ["vuoom"] }, true);
+    const dir = await oneDialog(() =>
+      pickSavePath(safeName(), "vuoom", { name: t("Vuoom project"), extensions: ["vuoom"] }, true),
+    );
     if (dir) await saveProjectTo(dir);
   };
   /** Save: straight back into the project's folder; a take never saved asks where first. */
@@ -5130,18 +5323,22 @@ export function createEditor() {
       t("Recover your last take? Unsaved edits to the current clip will be discarded."),
       t("Discard & recover"),
     );
-    if (!ok) return;
+    if (!ok || busy()) return;
     stopPlayback();
     setStatus(t("Recovering your last session…"), "busy");
+    setBusy(t("Recovering your last session…"));
     try {
       const summary = await invoke<RecordingSummary>("recover_session");
       setRecoverable(null);
       await loadFinishedClip(summary);
       setStatus(t("Recovered {duration}s. Don't forget to export.", { duration: summary.duration.toFixed(1) }));
-      toast(t("Last session recovered"), "success");
+      if (summary.warning) warnAboutTake(summary);
+      else toast(t("Last session recovered"), "success");
     } catch (e) {
       setRecoverable(null);
       fail(t("Recovery failed"), e);
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -5159,14 +5356,9 @@ export function createEditor() {
     if (showShortcuts()) void refreshStorage();
   });
 
-  // Delete recovery data from previous sessions. Destructive, confirm first, and the
+  // Delete recovery data from previous sessions. Settings asks first, in place; the
   // currently-loaded clip's store is always kept by the backend.
   const clearStorage = async () => {
-    const ok = await ask(
-      t("Delete saved recovery data? Unsaved takes from previous sessions can no longer be recovered."),
-      { title: t("Clear recovery storage?"), kind: "warning", okLabel: t("Delete"), cancelLabel: t("Cancel") },
-    );
-    if (!ok) return;
     setClearingStorage(true);
     try {
       const freed = await invoke<number>("clear_recovery_storage");
@@ -5180,8 +5372,8 @@ export function createEditor() {
   };
 
   const onOpenProject = async () => {
-    if (!(await confirmDiscard(openDiscard(), t("Discard & open")))) return;
-    const dir = await open({ directory: true, title: t("Open a .vuoom project folder") });
+    if (busy() !== null || !(await confirmDiscard(openDiscard(), t("Discard & open")))) return;
+    const dir = await oneDialog(() => open({ directory: true, title: t("Open a .vuoom project folder") }));
     if (!dir || Array.isArray(dir)) return;
     await openProjectAt(dir);
   };
@@ -5191,7 +5383,7 @@ export function createEditor() {
   // Press anywhere on the timeline scrubs; a plain click (not a drag) on the empty zoom
   // lane adds a zoom at that moment.
   const onTlDown = (e: PointerEvent) => {
-    if (!hasClip()) return;
+    if (!hasClip() || e.button !== 0) return;
     frameTl.cancel();
     try {
       (e.currentTarget as Element).setPointerCapture(e.pointerId);
@@ -5246,6 +5438,8 @@ export function createEditor() {
   // recording. Cheap (a JSON write) and skipped while recording.
   const AUTOSAVE_MS = 8000;
   let autosaveInFlight = false;
+  /** An autosave failed and the user has been told; said again only after one works. */
+  let autosaveWarned = false;
   const autosave = window.setInterval(() => {
     if (autosaveInFlight || !hasClip() || ownsScreen(recordFlow()) || editVersion === persistedVersion) return;
     const v = editVersion;
@@ -5253,13 +5447,86 @@ export function createEditor() {
     invoke("persist_edits")
       .then(() => {
         persistedVersion = v;
+        autosaveWarned = false;
       })
-      .catch(() => undefined)
+      .catch((e) => {
+        if (autosaveWarned) return;
+        autosaveWarned = true;
+        toast(t("Your edits aren't being backed up ({why}). Save the project to keep them.", { why: friendlyError(e) }), "error", 12000);
+      })
       .finally(() => {
         autosaveInFlight = false;
       });
   }, AUTOSAVE_MS);
   onCleanup(() => clearInterval(autosave));
+
+  // ── leaving ──────────────────────────────────────────────────────────────────────
+  /** Vuoom is about to end (the window closes, an update or a restart). A take keeps its edits
+   *  in its own folder and is offered again next time; a project's would be gone, so ask.
+   *  Resolves false when the user would rather stay. */
+  const readyToLeave = async (): Promise<boolean> => {
+    if (exporting()) {
+      const go = await ask(t("An export is still running. Leaving now stops it."), {
+        title: t("Stop the export?"),
+        kind: "warning",
+        okLabel: t("Stop and leave"),
+        cancelLabel: t("Keep exporting"),
+      });
+      if (!go) return false;
+      await invoke("cancel_export").catch(() => undefined);
+    }
+    if (!hasClip()) return true;
+    await flushEdits();
+    if (dirty() && projectDir() && editVersion !== exportedVersion) {
+      const answer = await askToSave(t('Save your changes to "{name}"?', { name: projectName() }), {
+        title: t("Unsaved changes"),
+        save: t("Save"),
+        discard: t("Don't save"),
+        cancel: t("Cancel"),
+      });
+      if (answer === "cancel") return false;
+      if (answer === "save") {
+        await onSaveProject();
+        // A failed save has said why; the edits are still here.
+        if (dirty()) return false;
+      }
+    } else if (editVersion !== persistedVersion) {
+      await invoke("persist_edits").catch(() => undefined);
+    }
+    return true;
+  };
+  if (!isMock) {
+    let leaving = false;
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    onCleanup(() => {
+      disposed = true;
+      unlisten?.();
+    });
+    void getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        // The record flow has its own way out (Stop, or Esc), and a second click on Close
+        // while the question is up changes nothing.
+        if (leaving || ownsScreen(recordFlow())) {
+          event.preventDefault();
+          return;
+        }
+        leaving = true;
+        try {
+          if (!(await readyToLeave())) event.preventDefault();
+        } catch (e) {
+          // Whatever went wrong here must never keep the window from closing.
+          console.error("close check failed:", e);
+        } finally {
+          leaving = false;
+        }
+      })
+      .then((un) => {
+        if (disposed) un();
+        else unlisten = un;
+      })
+      .catch(() => undefined);
+  }
 
   // ── DOM refs ─────────────────────────────────────────────────────────────────────
   // Components register the elements they own; size-tracking elements get a
@@ -5290,6 +5557,18 @@ export function createEditor() {
     for (const ro of observers.values()) ro.disconnect();
     observers.clear();
   });
+  /** The timeline's body went away (collapsed): let go of it, or its whole subtree stays. */
+  const detachTimeline = (el: HTMLElement) => {
+    if (tlEl !== el) return;
+    onTlCancel();
+    tlEl.removeEventListener("wheel", onTlWheel);
+    observers.get("timeline")?.disconnect();
+    observers.delete("timeline");
+    tlEl = undefined;
+    tlScrollEl = undefined;
+    tlTrackEl = undefined;
+    invalidateTlRect();
+  };
   const detachCanvas = () => {
     preview.detach?.();
     canvasEl = undefined;
@@ -5386,6 +5665,15 @@ export function createEditor() {
     captureStageRect,
     clearStageRect,
     detachCanvas,
+    detachTimeline,
+    keysTaken,
+    recordStep,
+    engineError,
+    updateProgress,
+    exportRevision,
+    setExporting,
+    exporting,
+    flushEdits,
     theme,
     resolvedTheme,
     setTheme,

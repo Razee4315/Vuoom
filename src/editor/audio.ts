@@ -37,8 +37,12 @@ interface Voice {
   rate: number;
 }
 
-/** Peak and RMS levels per bucket across all channels in a single pass. */
-export function computeWaveform(buf: AudioBuffer): { peaks: Float32Array; rms: Float32Array } {
+/** Samples scanned before the interface gets a turn: a few milliseconds of work. */
+const WAVEFORM_CHUNK = 1 << 20;
+
+/** Peak and RMS levels per bucket across all channels in a single pass. An hour of audio is
+ *  hundreds of millions of samples, so it is scanned in pieces that leave the app responsive. */
+export async function computeWaveform(buf: AudioBuffer): Promise<{ peaks: Float32Array; rms: Float32Array }> {
   const n = Math.max(1, Math.ceil(buf.duration * PEAK_RATE));
   const peaks = new Float32Array(n);
   const sumSq = new Float32Array(n);
@@ -47,6 +51,7 @@ export function computeWaveform(buf: AudioBuffer): { peaks: Float32Array; rms: F
   for (let c = 0; c < buf.numberOfChannels; c++) {
     const ch = buf.getChannelData(c);
     for (let i = 0; i < ch.length; i++) {
+      if (i > 0 && i % WAVEFORM_CHUNK === 0) await new Promise((r) => setTimeout(r));
       const b = Math.min(n - 1, Math.floor(i / per));
       const v = Math.abs(ch[i]);
       if (v > peaks[b]) peaks[b] = v;
@@ -61,17 +66,12 @@ export function computeWaveform(buf: AudioBuffer): { peaks: Float32Array; rms: F
   return { peaks, rms };
 }
 
-/** Peak level per bucket across all channels. */
-export function computePeaks(buf: AudioBuffer): Float32Array {
-  return computeWaveform(buf).peaks;
-}
-
 export const trackLabel = (k: AudioKind) => (k === "mic" ? t("Microphone") : t("System sound"));
 export const effectiveGain = (t: AudioTrack) => (t.muted ? 0 : Math.max(0, Math.min(4, t.gain)));
 /** Which processed version of a track plays (older engines send no clean-up fields). */
 const version = (t: AudioTrack) => `${t.denoise ? "d" : ""}${t.level ? "l" : ""}`;
 
-export function createAudio(opts: { onEdit: () => void }) {
+export function createAudio(opts: { onEdit: () => void; onError: (e: unknown) => void }) {
   const [tracks, setTracks] = createSignal<AudioTrack[]>([]);
   const [data, setData] = createSignal<Partial<Record<AudioKind, TrackData>>>({});
   /** Tracks being re-processed after a clean-up change. */
@@ -127,7 +127,7 @@ export function createAudio(opts: { onEdit: () => void }) {
     try {
       const bytes = await invoke<ArrayBuffer>("audio_track", { kind });
       const buffer = await c.decodeAudioData(bytes);
-      const { peaks, rms } = computeWaveform(buffer);
+      const { peaks, rms } = await computeWaveform(buffer);
       return { buffer, peaks, rms };
     } catch {
       return null;
@@ -144,12 +144,16 @@ export function createAudio(opts: { onEdit: () => void }) {
     setCleaning({});
     const c = context();
     if (!c) return;
-    for (const t of list) {
-      const d = await fetchTrack(c, t.kind);
-      if (g !== gen) return;
-      // An unreadable track's lane stays empty and it plays nothing.
-      if (d) setData((m) => ({ ...m, [t.kind]: d }));
-    }
+    await Promise.all(
+      list.map(async (t) => {
+        const before = refetches.get(t.kind) ?? 0;
+        const d = await fetchTrack(c, t.kind);
+        if (g !== gen) return;
+        // An unreadable track's lane stays empty and it plays nothing. One whose clean-up was
+        // switched while this loaded is being fetched again: that is the one to keep.
+        if (d && (refetches.get(t.kind) ?? 0) === before) setData((m) => ({ ...m, [t.kind]: d }));
+      }),
+    );
   };
 
   /** Re-fetch one track after its clean-up changed. The current audio keeps playing until
@@ -164,7 +168,10 @@ export function createAudio(opts: { onEdit: () => void }) {
     const d = await fetchTrack(c, kind);
     if (g !== gen || refetches.get(kind) !== mine) return;
     setCleaning((m) => ({ ...m, [kind]: false }));
-    if (!d) return;
+    if (!d) {
+      opts.onError(t("Vuoom couldn't process that track. It plays as it was recorded."));
+      return;
+    }
     // Restart the voice on the next sync, from the new buffer.
     const v = voices.get(kind);
     if (v) stopVoice(v);
@@ -264,8 +271,13 @@ export function createAudio(opts: { onEdit: () => void }) {
     opts.onEdit();
     try {
       await invoke("set_audio_track", { kind, gain: next.gain, muted: next.muted });
-    } catch {
-      /* engine unavailable: the local change still plays */
+    } catch (e) {
+      // The export would keep the old setting, so the switch and the sound go back to it too,
+      // unless it has been changed again since.
+      if (tracks().find((t) => t.kind === kind) !== next) return;
+      setTracks(tracks().map((t) => (t.kind === kind ? cur : t)));
+      if (v) v.gain.gain.value = effectiveGain(cur);
+      opts.onError(e);
     }
   };
 
@@ -277,9 +289,10 @@ export function createAudio(opts: { onEdit: () => void }) {
     setTracks(tracks().map((t) => (t.kind === kind ? next : t)));
     try {
       await invoke("set_audio_cleanup", { kind, denoise: !!next.denoise, level: !!next.level });
-    } catch {
+    } catch (e) {
       // Without the engine the audio can't change, so neither does the switch.
       setTracks(tracks().map((t) => (t.kind === kind ? cur : t)));
+      opts.onError(e);
       return;
     }
     opts.onEdit();

@@ -72,7 +72,7 @@ fn place(src: &[u8], from: (u32, u32), out: &mut Vec<u8>, to: (u32, u32)) {
     let (row, out_row) = (from.0 as usize * 4, to.0 as usize * 4);
     out.clear();
     out.resize(out_row * to.1 as usize, 0);
-    for px in out.chunks_exact_mut(4) {
+    for px in out.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
     let shared = row.min(out_row);

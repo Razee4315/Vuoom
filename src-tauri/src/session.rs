@@ -8023,7 +8023,7 @@ mod tests {
                      filename: &str,
                      frames_approx: f64,
                      check: &dyn Fn(&[u8]) -> bool,
-                     run: &dyn Fn(String) -> Result<(), String>| {
+                     run: &dyn Fn(String) -> Result<String, String>| {
             let out = dir.join(filename);
             let at = Instant::now();
             run(out.to_string_lossy().into_owned())

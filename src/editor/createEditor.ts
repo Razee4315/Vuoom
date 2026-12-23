@@ -3622,19 +3622,19 @@ export function createEditor() {
     setSelSpeed(null);
     setSelCut(null);
     setSelZoom(localIdx >= 0 ? localIdx : null);
-    setStatus(t("Zoom added. Drag its edges to retime."));
-    try {
-      if (!localStorage.getItem("vuoom-hint-zoom-undo")) {
-        localStorage.setItem("vuoom-hint-zoom-undo", "1");
-        toast(t("Zoom added. Ctrl+Z undoes it."), "info");
-      }
-    } catch {
-      /* hint is best-effort */
-    }
     try {
       const list = await invoke<ZoomSeg[]>("add_zoom", { t: time });
       setZooms(list);
       setSelZoom(addedSegment(before, list));
+      setStatus(t("Zoom added. Drag its edges to retime."));
+      try {
+        if (!localStorage.getItem("vuoom-hint-zoom-undo")) {
+          localStorage.setItem("vuoom-hint-zoom-undo", "1");
+          toast(t("Zoom added. Ctrl+Z undoes it."), "info");
+        }
+      } catch {
+        /* hint is best-effort */
+      }
       await pushSeek(playhead());
     } catch (e) {
       setZooms(zooms().filter((z) => z !== inserted));

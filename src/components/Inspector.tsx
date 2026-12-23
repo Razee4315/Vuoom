@@ -1739,7 +1739,7 @@ function ClipPanel(props: {
               type="button"
               class="btn ghost"
               ref={back}
-              aria-label={t("Back to all edits")}
+              aria-label={t("{title}, back to all edits", { title: group()?.title ?? titles().info })}
               data-tip={t("Back to all edits")}
               onClick={() => navigate(null)}
             >

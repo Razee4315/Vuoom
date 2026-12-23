@@ -48,6 +48,8 @@ const CLICK_TIMES = [1.3, 2.9, 5.1, 5.25, 7.6, 10.0, 12.2];
 /** Mirrors vuoom_project::ClickStyle::default. */
 const DEFAULT_CLICK: ClickStyle = { effect: "ripple", color: null, size: 1, duration: 0.45, opacity: 0.9 };
 const unit = (v: number) => Math.max(0, Math.min(1, v));
+/** The engine keeps every point of a pen stroke on the picture. */
+const inFrame = ([x, y]: [number, number]): [number, number] => [unit(x), unit(y)];
 
 /** What a new take starts with (mirrors session::TakeDefaults). */
 interface TakeDefaults {
@@ -713,6 +715,7 @@ class MockEngine {
   }
   recoverSession(): RecordingSummary {
     this.loadDemo();
+    this.projectDisplayName = null; // the demo take was never named
     return this.summary();
   }
   openProject(): RecordingSummary {
@@ -834,7 +837,7 @@ class MockEngine {
     this.mutate(undefined, () => {
       this.anns.strokes.push({
         id,
-        points: a.points,
+        points: a.points.map(inFrame),
         color: { ...a.color },
         thickness: a.thickness,
         range: range(Math.max(0, a.t - 0.2), Math.min(this.duration, a.t + 2.8)),
@@ -845,7 +848,7 @@ class MockEngine {
   updateStroke(id: number, points: [number, number][]) {
     this.mutate(`stroke:${id}`, () => {
       const s = this.anns.strokes.find((x) => x.id === id);
-      if (s) s.points = points;
+      if (s) s.points = points.map(inFrame);
     });
   }
   private findAnn(kind: string, id: number): TextAnn | ArrowAnn | BoxAnn | StrokeAnn | undefined {

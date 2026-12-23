@@ -35,7 +35,9 @@ import { ensureScreenAccess } from "../permissions";
 import { toast } from "../ui";
 import { createSyncSlot, createPointerFrame, syncSlotsDrained } from "../sync";
 import { arrowCtrl } from "../EditorPrimitives";
-import { clamp01, distToCurve, rangeOpacity, timelineMap, v2, zoomFrame } from "../geometry";
+import { clamp01, distToCurve, keepWithin, rangeOpacity, timelineMap, v2, zoomFrame } from "../geometry";
+import { fileStem } from "../fileName";
+import { controlTakesKey, inTextField, shortcutCode } from "../keys";
 import { baseName, fmt, fmtBytes, friendlyError, hexRgb } from "../format";
 import { CROP_KEY, TOOL_KEYS } from "../shortcuts";
 import { layout, prefs } from "../prefs";
@@ -104,13 +106,17 @@ function constrained(mode: string, start: Vec2, cur: Vec2, shift: boolean, aspec
 
 const LIST = { text: "texts", arrow: "arrows", box: "highlights", stroke: "strokes" } as const;
 
-/** An annotation's geometry moved by (`dx`, `dy`), kept on the canvas. An arrow moves as one
- *  piece: clamping its ends one by one would squash it against the edge. */
+/** An annotation's geometry moved by (`dx`, `dy`), kept on the canvas. An arrow and a pen
+ *  stroke move as one piece: clamping their points one by one would squash them against the
+ *  edge. */
 function movedGeom(kind: Kind, g: number[], dx: number, dy: number): number[] {
   if (kind === "arrow") {
-    const x = Math.min(Math.max(dx, -Math.min(g[0], g[2])), 1 - Math.max(g[0], g[2]));
-    const y = Math.min(Math.max(dy, -Math.min(g[1], g[3])), 1 - Math.max(g[1], g[3]));
+    const x = keepWithin(dx, Math.min(g[0], g[2]), Math.max(g[0], g[2]));
+    const y = keepWithin(dy, Math.min(g[1], g[3]), Math.max(g[1], g[3]));
     return [g[0] + x, g[1] + y, g[2] + x, g[3] + y];
+  }
+  if (kind === "stroke") {
+    return [g[0] + keepWithin(dx, g[0], g[0] + g[2]), g[1] + keepWithin(dy, g[1], g[1] + g[3]), g[2], g[3]];
   }
   return [clamp01(g[0] + dx), clamp01(g[1] + dy), ...g.slice(2)];
 }
@@ -341,10 +347,12 @@ export function createEditor() {
   // anything that must act on a REAL engine id (empty-text delete, duplicate, copy)
   // awaits this first.
   const pendingTemp = new Map<number, Promise<number>>();
+  // What a temp id became: an edit queued under it can still be on its way afterwards.
+  const realIds = new Map<number, number>();
   const ensureRealId = async (id: number): Promise<number> => {
     if (id >= 0) return id;
     const p = pendingTemp.get(id);
-    return p ? await p.catch(() => id) : id;
+    return realIds.get(id) ?? (p ? await p.catch(() => id) : id);
   };
   const [stage, setStage] = createSignal({ w: 1, h: 1 });
   const [frameAspect, setFrameAspect] = createSignal(16 / 9);
@@ -599,6 +607,7 @@ export function createEditor() {
       await loadFinishedClip(summary);
       setProjectDir(dir);
       rememberRecent(dir, undefined, projectName());
+      void refreshRecoverable(); // the take that was open can be brought back now
       if (summary.warning) {
         setStatus(t("Project opened. {warning}", { warning: friendlyError(summary.warning) }));
         toast(t("Project opened. {warning}", { warning: friendlyError(summary.warning) }), "error", 9000);
@@ -699,44 +708,45 @@ export function createEditor() {
     "KeyP", "KeyU", "KeyD", "KeyW", "Equal", "Minus", "Digit0",
   ]);
   const onGlobalKey = (e: KeyboardEvent) => {
-    const inField = e.target instanceof Element ? e.target.closest("input, textarea") : null;
+    const inField = inTextField(e.target);
+    const code = shortcutCode(e);
     // While a modal owns the screen, skip the editor accelerators (undo/save/export/…) so
     // they can't mutate the clip behind it, but still swallow browser chords further down.
     const modalOpen = keysTaken();
     // Undo / redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y), inputs keep their native undo.
-    if (!modalOpen && mod(e) && !e.altKey && !inField && e.code === "KeyZ") {
+    if (!modalOpen && mod(e) && !e.altKey && !inField && code === "KeyZ") {
       e.preventDefault();
       void (e.shiftKey ? doRedo() : doUndo());
       return;
     }
-    if (!modalOpen && mod(e) && !e.shiftKey && !e.altKey && !inField && e.code === "KeyY") {
+    if (!modalOpen && mod(e) && !e.shiftKey && !e.altKey && !inField && code === "KeyY") {
       e.preventDefault();
       void doRedo();
       return;
     }
-    if (!modalOpen && mod(e) && e.shiftKey && !e.altKey && e.code === "KeyS") {
+    if (!modalOpen && mod(e) && e.shiftKey && !e.altKey && code === "KeyS") {
       e.preventDefault();
       void onSaveProjectAs();
       return;
     }
     if (!modalOpen && mod(e) && !e.shiftKey && !e.altKey) {
-      if (e.code === "KeyS") {
+      if (code === "KeyS") {
         e.preventDefault();
         if (hasClip()) void onSaveProject();
         return;
       }
-      if (e.code === "KeyO") {
+      if (code === "KeyO") {
         e.preventDefault();
         void onOpenProject();
         return;
       }
-      if (e.code === "KeyE") {
+      if (code === "KeyE") {
         e.preventDefault();
         if (hasClip()) setShowExport(true);
         return;
       }
       // Ctrl+D would otherwise be swallowed below as a browser-bookmark chord.
-      if (e.code === "KeyD" && !inField) {
+      if (code === "KeyD" && !inField) {
         e.preventDefault();
         if (hasClip() && selected()) void duplicateSelected();
         return;
@@ -746,13 +756,13 @@ export function createEditor() {
       // zoom/speed/cut selection leaves selected() null) and Ctrl+V with an empty clipboard
       // both fall through WITHOUT preventDefault, so they never steal native copy/paste in a
       // text field (guarded by !inField) or hijack the event from a non-annotation selection.
-      if (e.code === "KeyC" && !inField && hasClip() && selected()) {
+      if (code === "KeyC" && !inField && hasClip() && selected()) {
         if (copySelected()) {
           e.preventDefault();
           return;
         }
       }
-      if (e.code === "KeyV" && !inField && hasClip() && clipboard().length > 0) {
+      if (code === "KeyV" && !inField && hasClip() && clipboard().length > 0) {
         e.preventDefault();
         void pasteClipboard();
         return;
@@ -762,22 +772,22 @@ export function createEditor() {
     // Ctrl+Shift+] / Ctrl+Shift+[ jump to front / back. Guarded like the other editor
     // accelerators (no modal, not in a field, an annotation selected).
     if (!modalOpen && mod(e) && !e.altKey && !inField && hasClip() && selected()) {
-      if (e.code === "BracketRight") {
+      if (code === "BracketRight") {
         e.preventDefault();
         void reorderSelected(e.shiftKey ? "front" : "forward");
         return;
       }
-      if (e.code === "BracketLeft") {
+      if (code === "BracketLeft") {
         e.preventDefault();
         void reorderSelected(e.shiftKey ? "back" : "backward");
         return;
       }
     }
     const browserChord =
-      (mod(e) && !e.shiftKey && !e.altKey && BROWSER_CODES.has(e.code)) ||
-      (mod(e) && !e.shiftKey && e.code === "KeyR") ||
-      (mod(e) && e.shiftKey && e.code === "KeyR" && modalOpen) ||
-      (mod(e) && e.shiftKey && (e.code === "KeyI" || e.code === "KeyJ" || e.code === "KeyC") && !inField) ||
+      (mod(e) && !e.shiftKey && !e.altKey && BROWSER_CODES.has(code)) ||
+      (mod(e) && !e.shiftKey && code === "KeyR") ||
+      (mod(e) && e.shiftKey && code === "KeyR" && modalOpen) ||
+      (mod(e) && e.shiftKey && (code === "KeyI" || code === "KeyJ" || code === "KeyC") && !inField) ||
       (e.altKey && (e.code === "ArrowLeft" || e.code === "ArrowRight") && !inField) ||
       e.code === "F12" || e.code === "F3" || e.code === "F5" || e.code === "F7" || e.code === "F11";
     if (browserChord && !("hotkeyCapture" in document.documentElement.dataset)) {
@@ -943,41 +953,54 @@ export function createEditor() {
       setUpdateFlow(found ? { step: "ready", update: found } : { step: "idle" });
     }
   };
+  /** The release that has been downloaded already, for when installing it was put off. */
+  let downloaded: Update | null = null;
+  /** The installer is about to end Vuoom: too late to start anything. */
+  let restarting = false;
   const runUpdate = async () => {
     const f = updateFlow();
     if (f.step !== "ready") return;
     const u = f.update;
-    // Installing ends Vuoom, so unsaved work comes first, as when closing the window.
-    if (recordStep() !== "idle" || busy() !== null || !(await readyToLeave())) return;
     setUpdateFlow({ step: "installing", update: u });
     setUpdateProgress(null);
-    setStatus(t("Downloading update v{version}…", { version: u.version }), "busy");
     try {
+      if (downloaded !== u) {
+        setStatus(t("Downloading update v{version}…", { version: u.version }), "busy");
+        let total = 0;
+        let got = 0;
+        await u.download((ev) => {
+          if (ev.event === "Started") {
+            total = ev.data.contentLength ?? 0;
+          } else if (ev.event === "Progress") {
+            got += ev.data.chunkLength;
+            if (total > 0) setUpdateProgress(Math.min(1, got / total));
+            setStatus(
+              total > 0
+                ? t("Downloading update… {percent}%", { percent: Math.round((got / total) * 100) })
+                : t("Downloading update…"),
+              "busy",
+            );
+          }
+        });
+        downloaded = u;
+      }
+      // Installing ends Vuoom on the spot, and everything went on working while the update
+      // came down: only now is it known what would be lost (edits, an export, a recording).
+      restarting = recordStep() === "idle" && busy() === null && (await readyToLeave());
+      if (!restarting) {
+        setUpdateFlow({ step: "ready", update: u });
+        setStatus(t("The update is ready. Press Update when you want to install it."));
+        return;
+      }
+      setStatus(t("Update downloaded. Restarting…"), "busy");
       // Mark clean exit BEFORE launching the installer: on Windows the MSI/NSIS updater
-      // terminates vuoom.exe immediately on Finish, before an unawaited IPC can flush,
-      // which otherwise triggers a false "Vuoom didn't close normally" toast on relaunch.
+      // terminates vuoom.exe immediately, before an unawaited IPC can flush, which otherwise
+      // triggers a false "Vuoom didn't close normally" toast on relaunch.
       await markCleanExit().catch(() => undefined);
-      let total = 0;
-      let got = 0;
-      await u.downloadAndInstall((ev) => {
-        if (ev.event === "Started") {
-          total = ev.data.contentLength ?? 0;
-        } else if (ev.event === "Progress") {
-          got += ev.data.chunkLength;
-          if (total > 0) setUpdateProgress(Math.min(1, got / total));
-          setStatus(
-            total > 0
-              ? t("Downloading update… {percent}%", { percent: Math.round((got / total) * 100) })
-              : t("Downloading update…"),
-            "busy",
-          );
-        } else if (ev.event === "Finished") {
-          setStatus(t("Update downloaded. Restarting…"), "busy");
-          void markCleanExit();
-        }
-      });
+      await u.install();
       await relaunch();
     } catch (e) {
+      restarting = false;
       setUpdateFlow({ step: "ready", update: u });
       fail(t("Update failed"), e);
     } finally {
@@ -1163,6 +1186,14 @@ export function createEditor() {
     }
     setPlayhead(t);
     void pushSeek(t, !rapid && !playing());
+  };
+  /** When something added now starts: at the playhead. Playback leaves that at the very end,
+   *  where nothing is shown any more, so from there it goes back a second first. */
+  const addMoment = (): number => {
+    const end = tEnd();
+    const back = Math.max(tStart(), end - 1);
+    if (Math.abs(end - playhead()) < 0.05 && back < playhead()) scrub(back);
+    return playhead();
   };
   // Whenever the stage grows OR shrinks (panel resize, window resize, Fit <-> 100%, DPR swap)
   // or playback stops, render a pixel-exact settled preview frame. Debounced briefly during
@@ -1401,26 +1432,31 @@ export function createEditor() {
     scrub(tStart());
   };
 
-  // Move the selected annotation by a normalized delta (arrow-key nudging).
+  /** Put an annotation (`a`, with id `id`) at `g`, its geometry on screen. */
+  const placeAt = (kind: Kind, id: number, a: AnyAnn, g: number[]) => {
+    if (kind === "arrow") {
+      (a as ArrowAnn).from = [g[0], g[1]];
+      (a as ArrowAnn).to = [g[2], g[3]];
+    } else if (kind === "box") {
+      const [x, y, w, h] = keptGeom(kind, id, g);
+      (a as BoxAnn).rect = { x, y, w, h };
+    } else if (kind === "stroke") {
+      (a as StrokeAnn).points = mapStroke((a as StrokeAnn).points, g);
+    } else {
+      (a as TextAnn).pos = [g[0], g[1]];
+    }
+  };
+  // Move everything selected by a normalized delta (arrow-key nudging).
   const nudgeSelected = async (dx: number, dy: number) => {
-    const s = selected();
-    if (!s) return;
-    const g = moveItem(s.kind, s.id, geomOf(s.kind, s.id), dx, dy);
-    patchAnn(s.kind, s.id, (a) => {
-      if (s.kind === "arrow") {
-        (a as ArrowAnn).from = [g[0], g[1]];
-        (a as ArrowAnn).to = [g[2], g[3]];
-      } else if (s.kind === "box") {
-        const [x, y, w, h] = keptGeom(s.kind, s.id, g);
-        (a as BoxAnn).rect = { x, y, w, h };
-      } else if (s.kind === "stroke") {
-        (a as StrokeAnn).points = mapStroke((a as StrokeAnn).points, g);
-      } else {
-        (a as TextAnn).pos = [g[0], g[1]];
-      }
-    });
+    const items = selectionAll().map((s) => ({ ...s, orig: geomOf(s.kind, s.id) }));
+    if (items.length === 0) return;
+    const [mx, my] = sharedMove(items, dx, dy);
+    const moved = items.map((it) => ({ ...it, geom: moveItem(it.kind, it.id, it.orig, mx, my) }));
+    for (const m of moved) patchAnn(m.kind, m.id, (a) => placeAt(m.kind, m.id, a, m.geom));
+    // A run of presses on the same items is one undo step.
+    const tag = moved.length > 1 ? `nudge:${moved.map((m) => m.id).join()}` : undefined;
     try {
-      await applyGeom(s.kind, s.id, g);
+      for (const m of moved) await applyGeom(m.kind, m.id, m.geom, tag);
       await refresh();
       await pushSeek(playhead());
     } catch (e) {
@@ -1433,7 +1469,8 @@ export function createEditor() {
     // Whatever has the focus answers first: a field, a list, a control that used the key.
     if (e.defaultPrevented || e.isComposing) return;
     const el = e.target instanceof HTMLElement ? e.target : document.body;
-    if (el.closest("input, textarea, select, [contenteditable=true]")) return;
+    if (inTextField(el) || controlTakesKey(e)) return;
+    const code = shortcutCode(e);
     // Space and Enter press a button reached with Tab. One that was only clicked doesn't
     // count: after a click on a tool, Space still plays.
     if ((e.code === "Space" || e.key === "Enter") && el.closest("button, a, [role=button]")?.matches(":focus-visible")) return;
@@ -1453,7 +1490,7 @@ export function createEditor() {
       }
       return;
     }
-    if (mod(e) && e.shiftKey && e.code === "KeyR" && recordStep() === "idle") {
+    if (mod(e) && e.shiftKey && code === "KeyR" && recordStep() === "idle") {
       e.preventDefault();
       void startRecord();
     } else if ((e.key === "Delete" || e.key === "Backspace") && selZoom() !== null) {
@@ -1515,19 +1552,19 @@ export function createEditor() {
       e.preventDefault();
       const dir = e.key === "ArrowDown" ? 1 : -1;
       void nudgeSelected(0, dir * (e.shiftKey ? 0.02 : 0.005));
-    } else if ((e.code === "Comma" || e.code === "Period") && hasClip() && !mod(e) && !e.altKey) {
+    } else if ((code === "Comma" || code === "Period") && hasClip() && !mod(e) && !e.altKey) {
       // Frame step (one recorded frame; Shift = 10), pausing playback like any precise seek.
       e.preventDefault();
       if (playing()) togglePlay();
       const step = (e.shiftKey ? 10 : 1) / (sourceFps() || 30);
-      scrub(Math.min(Math.max(playhead() + (e.code === "Period" ? step : -step), tStart()), tEnd()));
+      scrub(Math.min(Math.max(playhead() + (code === "Period" ? step : -step), tStart()), tEnd()));
     } else if (e.key === "Home" && hasClip()) {
       e.preventDefault();
       scrub(tStart());
     } else if (e.key === "End" && hasClip()) {
       e.preventDefault();
       scrub(tEnd());
-    } else if (hasClip() && !mod(e) && !e.altKey && !e.metaKey && e.code === "KeyG" && editingText() === null) {
+    } else if (hasClip() && !mod(e) && !e.altKey && !e.metaKey && code === "KeyG" && editingText() === null) {
       // G toggles the composition guides over the stage.
       e.preventDefault();
       layout.guides.set(!layout.guides());
@@ -1537,11 +1574,11 @@ export function createEditor() {
       !e.altKey &&
       !e.metaKey &&
       editingText() === null &&
-      (e.code === "KeyI" || e.code === "KeyO")
+      (code === "KeyI" || code === "KeyO")
     ) {
       // I / O set the trim in / out point at the playhead (Shift clears that side).
       e.preventDefault();
-      if (e.code === "KeyI") void commitTrim(e.shiftKey ? 0 : playhead(), tEnd());
+      if (code === "KeyI") void commitTrim(e.shiftKey ? 0 : playhead(), tEnd());
       else void commitTrim(tStart(), e.shiftKey ? duration() : playhead());
     } else if (
       hasClip() &&
@@ -1550,11 +1587,11 @@ export function createEditor() {
       !e.metaKey &&
       !e.shiftKey &&
       editingText() === null &&
-      (e.code === "KeyX" || e.code === "KeyC")
+      (code === "KeyX" || code === "KeyC")
     ) {
       // Insert a segment at the playhead: X speeds up, C cuts (Z arms the zoom tool).
       e.preventDefault();
-      if (e.code === "KeyX") void addSpeedAtPlayhead();
+      if (code === "KeyX") void addSpeedAtPlayhead();
       else void addCutAtPlayhead();
     } else if (
       hasClip() &&
@@ -1563,7 +1600,7 @@ export function createEditor() {
       !e.metaKey &&
       !e.shiftKey &&
       editingText() === null &&
-      e.code === CROP_KEY.code
+      code === CROP_KEY.code
     ) {
       e.preventDefault();
       void beginCropEdit();
@@ -1573,12 +1610,12 @@ export function createEditor() {
       !e.altKey &&
       !e.metaKey &&
       !e.shiftKey &&
-      TOOL_KEYS[e.code] &&
+      TOOL_KEYS[code] &&
       editingText() === null
     ) {
       // Single-key tool switching (V/Z/T/A/P/S/H/M), matches the badges on the tool rail.
       e.preventDefault();
-      setTool(TOOL_KEYS[e.code]);
+      setTool(TOOL_KEYS[code]);
     }
   };
 
@@ -1711,6 +1748,18 @@ export function createEditor() {
     return shownMask(movedGeom(kind, keptMask(g), dx / sx, dy / sy));
   };
 
+  /** The part of a move by (`dx`, `dy`) that every item can make: a group stops as one at the
+   *  edge of the picture instead of being pushed together there. */
+  const sharedMove = (items: { kind: Kind; id: number; orig: number[] }[], dx: number, dy: number): [number, number] => {
+    let [mx, my] = [dx, dy];
+    for (const { kind, id, orig } of items) {
+      const g = moveItem(kind, id, orig, mx, my);
+      if (Math.abs(g[0] - orig[0]) < Math.abs(mx)) mx = g[0] - orig[0];
+      if (Math.abs(g[1] - orig[1]) < Math.abs(my)) my = g[1] - orig[1];
+    }
+    return [mx, my];
+  };
+
   // Geometry of an annotation as a flat number[] (for the drag override + live updates).
   const geomOf = (kind: Kind, id: number): number[] => {
     if (kind === "box") return boxGeom(anns().highlights.find((a) => a.id === id)!);
@@ -1767,16 +1816,20 @@ export function createEditor() {
     }
     return fallback ?? geomOf(kind, id);
   };
-  const applyGeom = async (kind: Kind, id: number, shown: number[]) => {
+  /** Edits sent with the same `tag` right after each other are one undo step. */
+  const applyGeom = async (kind: Kind, id: number, shown: number[], tag?: string) => {
     const g = keptGeom(kind, id, shown);
-    if (kind === "box") await invoke("update_box", { id, x: g[0], y: g[1], w: g[2], h: g[3] });
+    if (kind === "box") await invoke("update_box", { id, x: g[0], y: g[1], w: g[2], h: g[3], tag });
     else if (kind === "arrow")
-      await invoke("update_arrow", { id, fx: g[0], fy: g[1], tx: g[2], ty: g[3] });
+      await invoke("update_arrow", { id, fx: g[0], fy: g[1], tx: g[2], ty: g[3], tag });
     else if (kind === "stroke") {
       const st = anns().strokes.find((x) => x.id === id);
-      if (st) await invoke("update_stroke", { id, points: mapStroke(st.points, g) });
-    } else await invoke("update_text", { id, x: g[0], y: g[1] });
+      if (st) await invoke("update_stroke", { id, points: mapStroke(st.points, g), tag });
+    } else await invoke("update_text", { id, x: g[0], y: g[1], tag });
   };
+  /** A tag of its own for one gesture that edits several things. */
+  let gestures = 0;
+  const gestureTag = (what: string) => `${what}:${++gestures}`;
   // Approximate width of a text label in normalized-X space (glyph width is in height-
   // fraction units; convert to width fraction). Shared by hit-testing and resize handles.
   // A label's measured size (normalized): its widest line, and all its lines.
@@ -1945,7 +1998,7 @@ export function createEditor() {
       // the temp id is remapped to the real one when it resolves. Any action that needs
       // the real id (empty-text delete, duplicate, copy) awaits `ensureRealId` first.
       const tempId = -Date.now() - Math.floor(Math.random() * 1e6);
-      const t0 = playhead();
+      const t0 = addMoment();
       const cur = anns();
       const temp: TextAnn = {
         id: tempId,
@@ -1990,6 +2043,7 @@ export function createEditor() {
       const creation = (async () => {
         const realId = await invoke<number>("add_text", { text: temp.text, x: p.x, y: p.y, t: t0 });
         resolvedId = realId;
+        realIds.set(tempId, realId);
         const cs = anns();
         const activeTool = cs.texts.find((x) => x.id === tempId);
         if (activeTool) activeTool.id = realId;
@@ -2029,7 +2083,7 @@ export function createEditor() {
     if (activeTool === "step") {
       void (async () => {
         try {
-          const id = await invoke<number>("add_step", { x: p.x, y: p.y, t: playhead() });
+          const id = await invoke<number>("add_step", { x: p.x, y: p.y, t: addMoment() });
           await refresh();
           await pushSeek(playhead());
           selectAnnotation("text", id);
@@ -2207,15 +2261,22 @@ export function createEditor() {
     }
     if (d.mode === "move") {
       const og = d.orig;
-      const dx = p.x - d.grab.x;
-      const dy = p.y - d.grab.y;
-      const g = snapMoveGeom(d.kind, moveItem(d.kind, d.id, og, dx, dy));
+      const all = [{ kind: d.kind, id: d.id, orig: og }, ...(d.group ?? [])];
+      const [dx, dy] = sharedMove(all, p.x - d.grab.x, p.y - d.grab.y);
+      let g = snapMoveGeom(d.kind, moveItem(d.kind, d.id, og, dx, dy));
       // Translate the rest of the multi-selection by the SAME net delta the primary took
       // (post-snap), so the group moves rigidly and snapping keys off the primary alone.
       let group = d.group;
       if (group?.length) {
-        const ndx = g[0] - og[0];
-        const ndy = g[1] - og[1];
+        let [ndx, ndy] = [g[0] - og[0], g[1] - og[1]];
+        const [sx, sy] = sharedMove(all, ndx, ndy);
+        if (Math.abs(sx - ndx) > 1e-9 || Math.abs(sy - ndy) > 1e-9) {
+          // The snap would push another item over the edge: the group stays where it fits.
+          [ndx, ndy] = [dx, dy];
+          g = moveItem(d.kind, d.id, og, dx, dy);
+          setSnapX(null);
+          setSnapY(null);
+        }
         group = group.map((m) => ({ ...m, geom: moveItem(m.kind, m.id, m.orig, ndx, ndy) }));
       }
       setDrag({ ...d, geom: g, group });
@@ -2291,18 +2352,16 @@ export function createEditor() {
       setDrag(null);
       if (Math.hypot(p.x - d.start.x, p.y - d.start.y) > 0.01) {
         try {
+          // The next arrow looks like the last one.
           const id = await invoke<number>("add_arrow", {
             fx: d.start.x,
             fy: d.start.y,
             tx: p.x,
             ty: p.y,
-            t: playhead(),
+            t: addMoment(),
+            color: arrowLook().color,
+            thickness: arrowLook().thickness,
           });
-          // The next arrow looks like the last one.
-          const look = arrowLook();
-          const { r, g, b } = look.color;
-          await invoke("set_annotation_color", { id, r, g, b });
-          await invoke("set_annotation_style", { id, thickness: look.thickness });
           await refresh();
           await pushSeek(playhead());
           setSelZoom(null);
@@ -2339,7 +2398,7 @@ export function createEditor() {
       if (drawn[2] > 0.01 && drawn[3] > 0.01) {
         const [x, y, w, h] = d.mode === "create-mask" ? keptMask(drawn) : drawn;
         try {
-          const id = await invoke<number>(cmd, { x, y, w, h, t: playhead() });
+          const id = await invoke<number>(cmd, { x, y, w, h, t: addMoment() });
           await refresh();
           await pushSeek(playhead());
           setSelZoom(null);
@@ -2362,7 +2421,7 @@ export function createEditor() {
           points: pts.map((q) => [clamp01(q.x), clamp01(q.y)]),
           color: look.color,
           thickness: look.width,
-          t: playhead(),
+          t: addMoment(),
         });
         await refresh();
         await pushSeek(playhead());
@@ -2398,10 +2457,11 @@ export function createEditor() {
       // the drag, so the overlay never flashes back to the pre-drag position for a frame.
       // A rejected commit still clears the drag: the refresh puts back the engine's truth.
       try {
-        await applyGeom(d.kind, d.id, d.geom);
-        // Commit every other group member (per-item backend commands → per-item geo: undo tags).
+        // The whole group is one undo step.
+        const tag = gestureTag(d.mode);
+        await applyGeom(d.kind, d.id, d.geom, tag);
         if (d.mode === "move" && d.group) {
-          for (const m of d.group) await applyGeom(m.kind, m.id, m.geom);
+          for (const m of d.group) await applyGeom(m.kind, m.id, m.geom, tag);
         }
       } catch (err) {
         fail(d.mode === "move" ? t("Move failed") : t("Resize failed"), err);
@@ -2443,9 +2503,10 @@ export function createEditor() {
     void (async () => {
       try {
         const { r, g, b, a } = look.color;
-        await invoke("set_annotation_color", { id, r, g, b });
-        await invoke("set_annotation_opacity", { id, a });
-        await invoke("set_annotation_style", { id, thickness: look.width });
+        const tag = gestureTag("look");
+        await invoke("set_annotation_color", { id, r, g, b, tag });
+        await invoke("set_annotation_opacity", { id, a, tag });
+        await invoke("set_annotation_style", { id, thickness: look.width, tag });
         await refresh();
       } catch (e) {
         await refresh();
@@ -2453,13 +2514,19 @@ export function createEditor() {
       }
     })();
   };
-  // The inspector "Content" field is seeded from the model only while it is NOT focused, so
-  // the async edit→refresh round-trip can't reset the caret to the end mid-typing.
+  // The inspector "Content" field is seeded from the model while it is NOT focused, so the
+  // async edit→refresh round-trip can't reset the caret to the end mid-typing. Another label
+  // being picked seeds it either way: a press on the canvas selects before the field loses
+  // the focus, and it would go on showing (and then overwrite the new label with) the old one's
+  // words.
   let contentInput: HTMLTextAreaElement | undefined;
+  let contentOf: number | undefined;
   createEffect(() => {
     const t = selectedText();
     const el = contentInput;
-    if (el && t && document.activeElement !== el) el.value = t.text;
+    if (!el || !t) return;
+    if ((document.activeElement !== el || contentOf !== t.id) && el.value !== t.text) el.value = t.text;
+    contentOf = t.id;
   });
   // Scrub-driven inspector edits (thickness / opacity / colour / font size / text) fire on
   // every pointer-move or keystroke, so they run through pushEdit, the same edit throttle
@@ -2689,7 +2756,6 @@ export function createEditor() {
   // Delete the whole selection (primary + extras). A lone delete keeps today's behaviour
   // (empty, non-coalescing undo tag). A group delete passes ONE shared non-empty tag for the
   // run so the backend's snapshot() coalesces every removal into a single undo step.
-  let delGesture = 0;
   const deleteSelection = async () => {
     const all = selectionAll();
     if (all.length === 0) return;
@@ -2700,7 +2766,7 @@ export function createEditor() {
       if (resolved.length === 1) {
         await invoke("delete_annotation", { id: resolved[0].id });
       } else {
-        const tag = `multidel:${++delGesture}`;
+        const tag = gestureTag("multidel");
         for (const it of resolved) await invoke("delete_annotation", { id: it.id, tag });
       }
     } catch (e) {
@@ -2721,6 +2787,8 @@ export function createEditor() {
     const items = selectedAnns().filter((x) => !(x.kind === "box" && (x.ann as BoxAnn).shape === "Mask"));
     if (items.length === 0) return;
     const c = hexRgb(hex);
+    // The same items again while the picker is dragged: one undo step.
+    const tag = `color:${items.map((x) => x.ann.id).join()}`;
     pushEdit(
       "col:multi",
       () => {
@@ -2733,7 +2801,7 @@ export function createEditor() {
       async () => {
         for (const it of items) {
           const id = await ensureRealId(it.ann.id);
-          await invoke("set_annotation_color", { id, r: c.r, g: c.g, b: c.b });
+          await invoke("set_annotation_color", { id, r: c.r, g: c.g, b: c.b, tag });
         }
         await refresh();
       },
@@ -2743,6 +2811,7 @@ export function createEditor() {
   const setOpacityMulti = (a: number) => {
     const items = selectedAnns().filter((x) => !(x.kind === "box" && (x.ann as BoxAnn).shape === "Mask"));
     if (items.length === 0) return;
+    const tag = `opacity:${items.map((x) => x.ann.id).join()}`;
     pushEdit(
       "opa:multi",
       () => {
@@ -2756,7 +2825,7 @@ export function createEditor() {
       async () => {
         for (const it of items) {
           const id = await ensureRealId(it.ann.id);
-          await invoke("set_annotation_opacity", { id, a });
+          await invoke("set_annotation_opacity", { id, a, tag });
         }
         await refresh();
       },
@@ -2787,9 +2856,10 @@ export function createEditor() {
         }
       },
       async () => {
+        const tag = gestureTag("range");
         for (const u of updates) {
           const id = await ensureRealId(u.id);
-          await invoke("update_annotation_range", { id, start: u.start, end: u.end });
+          await invoke("update_annotation_range", { id, start: u.start, end: u.end, tag });
         }
         await refresh();
         await pushSeek(playhead());
@@ -2823,9 +2893,10 @@ export function createEditor() {
         }
       },
       async () => {
+        const tag = gestureTag("range");
         for (const u of updates) {
           const id = await ensureRealId(u.id);
-          await invoke("update_annotation_range", { id, start: u.start, end: u.end });
+          await invoke("update_annotation_range", { id, start: u.start, end: u.end, tag });
         }
         await refresh();
         await pushSeek(playhead());
@@ -2836,7 +2907,7 @@ export function createEditor() {
    *  at the playhead and center of the frame through the normal creation & undo path. */
   const placeDefaultForTool = async (which: Tool = tool()) => {
     if (!hasClip() || which === "select") return;
-    const t0 = playhead();
+    const t0 = addMoment();
     if (which === "zoom") {
       await addZoomAimed({ x: 0.5, y: 0.5, amount: zoomStrength() });
       if (!toolLock()) setTool("select");
@@ -2852,11 +2923,8 @@ export function createEditor() {
         return;
       }
       if (which === "arrow") {
-        const id = await invoke<number>("add_arrow", { fx: 0.36, fy: 0.56, tx: 0.64, ty: 0.42, t: t0 });
-        const look = arrowLook();
-        const { r, g, b } = look.color;
-        await invoke("set_annotation_color", { id, r, g, b });
-        await invoke("set_annotation_style", { id, thickness: look.thickness });
+        const { color, thickness } = arrowLook();
+        const id = await invoke<number>("add_arrow", { fx: 0.36, fy: 0.56, tx: 0.64, ty: 0.42, t: t0, color, thickness });
         await refresh();
         await pushSeek(t0);
         selectAnnotation("arrow", id);
@@ -2960,20 +3028,27 @@ export function createEditor() {
     }
   };
 
+  /** Copy everything selected, beside the originals and at the same moments, and select the
+   *  copies. One undo step. */
   const duplicateSelected = async () => {
-    const s = selected();
-    if (!s) return;
-    const realId = await ensureRealId(s.id);
-    if (realId !== s.id) setSelected({ kind: s.kind, id: realId });
-    try {
-      const id = await invoke<number>("duplicate_annotation", { id: realId });
-      await refresh();
-      await pushSeek(playhead());
-      clearExtra();
-      setSelected({ kind: s.kind, id });
-      setStatus(t("Duplicated. Drag the copy into place."));
-    } catch (e) {
-      fail(t("Duplicate failed"), e);
+    // A label just made has to exist in the engine before it can be copied.
+    for (const s of selectionAll()) await ensureRealId(s.id);
+    const all = selectionAll().filter((s) => s.id >= 0);
+    if (all.length === 0) return;
+    const items = all.map((s) => ({ ...s, orig: geomOf(s.kind, s.id) }));
+    // Down and to the right, or the other way where there is no room for that.
+    const step = 0.03;
+    const [right, down] = sharedMove(items, step, step);
+    const [left, up] = sharedMove(items, -step, -step);
+    const [dx, dy] = [right > step / 2 ? right : left, down > step / 2 ? down : up];
+    const copies = snapshotSelection();
+    for (const c of copies) placeAt(c.kind, c.id, c, moveItem(c.kind, c.id, geomOf(c.kind, c.id), dx, dy));
+    if (await pasteItems(copies, Math.min(...copies.map((c) => c.range.start)), t("Duplicate failed"))) {
+      setStatus(
+        copies.length > 1
+          ? t("Duplicated {n} annotations. Drag the copies into place.", { n: copies.length })
+          : t("Duplicated. Drag the copy into place."),
+      );
     }
   };
 
@@ -3010,13 +3085,10 @@ export function createEditor() {
     | ({ kind: "box" } & BoxAnn)
     | ({ kind: "stroke" } & StrokeAnn);
   const [clipboard, setClipboard] = createSignal<ClipItem[]>([]);
-  // Snapshot the current annotation selection into the clipboard. Returns whether anything was
-  // captured so the caller only swallows Ctrl+C when there was a selection to copy.
-  const copySelected = (): boolean => {
-    const all = selectionAll();
-    if (all.length === 0 || all.some((x) => x.id < 0)) return false;
+  /** Copies of everything selected. */
+  const snapshotSelection = (): ClipItem[] => {
     const items: ClipItem[] = [];
-    for (const sel of all) {
+    for (const sel of selectionAll()) {
       if (sel.kind === "text") {
         const a = anns().texts.find((t) => t.id === sel.id);
         if (a) items.push({ kind: "text", ...structuredClone(a) });
@@ -3031,6 +3103,13 @@ export function createEditor() {
         if (a) items.push({ kind: "box", ...structuredClone(a) });
       }
     }
+    return items;
+  };
+  // Snapshot the current annotation selection into the clipboard. Returns whether anything was
+  // captured so the caller only swallows Ctrl+C when there was a selection to copy.
+  const copySelected = (): boolean => {
+    if (selectionAll().some((x) => x.id < 0)) return false;
+    const items = snapshotSelection();
     if (items.length === 0) return false;
     setClipboard(items);
     setStatus(items.length > 1 ? t("Copied {n} annotations", { n: items.length }) : t("Copied 1 annotation"));
@@ -3040,13 +3119,16 @@ export function createEditor() {
   // starts at the playhead (relative offsets + durations preserved), assigns fresh ids in one
   // undo step, and hands back the new (kind,id) refs so we can select them (primary = first).
   const pasteClipboard = async () => {
-    const items = clipboard();
-    if (items.length === 0) return;
+    const n = clipboard().length;
+    if (n > 0 && (await pasteItems(clipboard(), addMoment(), t("Paste failed")))) {
+      setStatus(n > 1 ? t("Pasted {n} annotations", { n }) : t("Pasted 1 annotation"));
+    }
+  };
+  /** Add copies of `items`, the earliest one starting at `at`, and select them. `false` when
+   *  it failed, which has been said then (`failed` says what). */
+  const pasteItems = async (items: ClipItem[], at: number, failed: string): Promise<boolean> => {
     try {
-      const refs = await invoke<{ kind: Kind; id: number }[]>("paste_annotations", {
-        items,
-        at: playhead(),
-      });
+      const refs = await invoke<{ kind: Kind; id: number }[]>("paste_annotations", { items, at });
       await refresh();
       await pushSeek(playhead());
       setSelZoom(null);
@@ -3059,9 +3141,10 @@ export function createEditor() {
         for (let i = 1; i < refs.length; i++) extras.add(selKey(refs[i].kind, refs[i].id));
         setSelExtra(extras);
       }
-      setStatus(refs.length > 1 ? t("Pasted {n} annotations", { n: refs.length }) : t("Pasted 1 annotation"));
+      return true;
     } catch (e) {
-      fail(t("Paste failed"), e);
+      fail(failed, e);
+      return false;
     }
   };
 
@@ -3073,6 +3156,7 @@ export function createEditor() {
   const editTextLive = (text: string) => {
     const id = editingText();
     if (id === null) return;
+    if (editOrigin) editOrigin.typed = true;
     pushEdit(
       `text:${id}`,
       () => patchAnn("text", id, (a) => (a as TextAnn).text = text),
@@ -3083,10 +3167,10 @@ export function createEditor() {
   };
   // What a label said when its editing began, so Escape can put it back (and a label just
   // made with the Text tool can be taken away again).
-  let editOrigin: { id: number; text: string; isNew: boolean } | null = null;
+  let editOrigin: { id: number; text: string; isNew: boolean; typed: boolean } | null = null;
   const beginTextEdit = (id: number, isNew = false) => {
     const t = anns().texts.find((x) => x.id === id);
-    editOrigin = { id, text: t?.text ?? "", isNew };
+    editOrigin = { id, text: t?.text ?? "", isNew, typed: false };
     setEditingText(id);
   };
   /** End inline editing: keep the words, or with `cancel` (Escape) put back what was there. */
@@ -3096,6 +3180,9 @@ export function createEditor() {
     if (picked === null) return;
     const origin = editOrigin?.id === picked ? editOrigin : null;
     editOrigin = null;
+    // Opened and closed again without typing: nothing changed, so it is no edit (and Redo
+    // stays). A new label that is cancelled still has to go.
+    if (origin && !origin.typed && !(cancel && origin.isNew)) return;
     const id = await ensureRealId(picked);
     // Let the typing still on its way land first: a late keystroke would undo the Escape
     // below, or leave the label showing older words than the export.
@@ -3110,7 +3197,9 @@ export function createEditor() {
       const ann = anns().texts.find((t) => t.id === id);
       if (ann && (ann.text.trim() === "" || (cancel && origin?.isNew))) {
         await invoke("delete_annotation", { id });
-        setSelected(null);
+        // Ending the edit by picking something else keeps that picked.
+        const s = selected();
+        if (s?.kind === "text" && (s.id === id || s.id === picked)) setSelected(null);
         await refresh();
       }
     } catch (e) {
@@ -3151,7 +3240,7 @@ export function createEditor() {
 
   const startRecord = async (mode: RecordMode = recordMode(), add = false) => {
     // One flow at a time: a double click, a held shortcut or a second menu pick is ignored.
-    if (recordStep() !== "idle" || updating() || busy() !== null) return;
+    if (recordStep() !== "idle" || restarting || busy() !== null) return;
     stopPlayback();
     setRecordFlow(PENDING);
     try {
@@ -3341,6 +3430,7 @@ export function createEditor() {
       const summary = await invoke<RecordingSummary>("load_sample");
       setProjectName(t("Sample clip"));
       await loadFinishedClip(summary);
+      void refreshRecoverable();
       toast(t("This is a sample. Press Space to play it, then try the tools on the left."), "info", 9000);
     } catch (e) {
       fail(t("Could not open the sample"), e);
@@ -3384,7 +3474,10 @@ export function createEditor() {
     setProjectName(suggested);
     await loadFinishedClip(summary);
     if (!projectDir() && projectName() === suggested) {
-      void invoke("set_project_name", { name: suggested }).catch(() => undefined);
+      // Written down at once, so the take still has its name if it has to be recovered.
+      void invoke("set_project_name", { name: suggested })
+        .then(() => invoke("persist_edits"))
+        .catch(() => undefined);
     }
     // The take before this one is still on disk: keep Recover last session on offer.
     void refreshRecoverable();
@@ -3516,7 +3609,7 @@ export function createEditor() {
     const i = selZoom();
     return i === null ? undefined : zooms()[i];
   };
-  const addZoomAt = async (time: number = playhead()) => {
+  const addZoomAt = async (time: number = addMoment()) => {
     if (!hasClip()) return;
     // Optimistic: the block appears and is selected THIS frame; the engine call follows
     // and its result replaces the local insert. On failure the insert is rolled back.
@@ -3532,19 +3625,19 @@ export function createEditor() {
     setSelSpeed(null);
     setSelCut(null);
     setSelZoom(localIdx >= 0 ? localIdx : null);
-    setStatus(t("Zoom added. Drag its edges to retime."));
-    try {
-      if (!localStorage.getItem("vuoom-hint-zoom-undo")) {
-        localStorage.setItem("vuoom-hint-zoom-undo", "1");
-        toast(t("Zoom added. Ctrl+Z undoes it."), "info");
-      }
-    } catch {
-      /* hint is best-effort */
-    }
     try {
       const list = await invoke<ZoomSeg[]>("add_zoom", { t: time });
       setZooms(list);
       setSelZoom(addedSegment(before, list));
+      setStatus(t("Zoom added. Drag its edges to retime."));
+      try {
+        if (!localStorage.getItem("vuoom-hint-zoom-undo")) {
+          localStorage.setItem("vuoom-hint-zoom-undo", "1");
+          toast(t("Zoom added. Ctrl+Z undoes it."), "info");
+        }
+      } catch {
+        /* hint is best-effort */
+      }
       await pushSeek(playhead());
     } catch (e) {
       setZooms(zooms().filter((z) => z !== inserted));
@@ -3556,7 +3649,7 @@ export function createEditor() {
    *  undo step. */
   const addZoomAimed = async (f: { x: number; y: number; amount: number }) => {
     if (!hasClip()) return;
-    const time = playhead();
+    const time = addMoment();
     try {
       const before = zooms();
       const list = await invoke<ZoomSeg[]>("add_zoom_aimed", { t: time, x: f.x, y: f.y, amount: f.amount });
@@ -4327,22 +4420,30 @@ export function createEditor() {
     scrub(tlTime(e));
   };
 
+  // A press becomes a drag after a few pixels: a hand that isn't quite still picks a block
+  // instead of nudging it (on a long clip one pixel is a quarter of a second).
+  const DRAG_PX = 3;
+  const dragged = (d: { moved: boolean; downX: number }, e: PointerEvent) =>
+    d.moved || Math.abs(e.clientX - d.downX) >= DRAG_PX;
+
   // Trim handle dragging (local preview while dragging, committed on release).
   let trimDrag: "start" | "end" | null = null;
   let trimOrig: Trim | null = null;
-  let trimDownX = 0;
+  let trimPress = { downX: 0, moved: false };
   const onTrimDown = (which: "start" | "end") => (e: PointerEvent) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     frameTrim.cancel();
     try { (e.currentTarget as Element).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
     trimDrag = which;
     trimOrig = trim();
-    trimDownX = e.clientX;
+    trimPress = { downX: e.clientX, moved: false };
     beginSnapGesture(which === "start" ? "tS" : "tE");
     refreshTlRect();
   };
   const onTrimMove = (e: PointerEvent) => {
-    if (!trimDrag || !tlEl) return;
+    if (!trimDrag || !tlEl || !dragged(trimPress, e)) return;
+    trimPress.moved = true;
     const cur = trim() ?? { start: 0, end: duration() };
     let t = tlTime(e);
     const snap = snapProbes([t], trimDrag === "start" ? "tS" : "tE", e.altKey);
@@ -4366,7 +4467,7 @@ export function createEditor() {
       return;
     }
     if (e) {
-      if (frameTrim.pending() || e.clientX !== trimDownX) frameTrim.flush(e, onTrimMove);
+      if (frameTrim.pending() || e.clientX !== trimPress.downX) frameTrim.flush(e, onTrimMove);
       else frameTrim.cancel();
     } else {
       frameTrim.flush();
@@ -4376,7 +4477,7 @@ export function createEditor() {
     setSnapLine(null);
     endSnapGesture();
     const span = trim();
-    if (!span) return;
+    if (!span || !trimPress.moved) return;
     try {
       await invoke("set_trim", { start: span.start, end: span.end });
       await refreshClip(); // backend may normalize a full-range trim to null
@@ -4421,14 +4522,15 @@ export function createEditor() {
     orig: ZoomSeg;
     cur: { start: number; end: number };
     moved: boolean;
+    downX: number;
   } | null>(null);
   const zoomGeom = (idx: number, z: ZoomSeg) => {
     const d = zoomDrag();
     return d && d.idx === idx ? d.cur : { start: z.start, end: z.end };
   };
-  // `force` is set by the explicit edge handles ("l"/"r") and the body ("move"); a forced
-  // l/r counts as moved immediately so a small edge drag resizes instead of scrubbing.
+  // `force` is set by the explicit edge handles ("l"/"r") and the body ("move").
   const onZoomDown = (idx: number, z: ZoomSeg, force: "l" | "r" | "move") => (e: PointerEvent) => {
+    if (e.button !== 0) return; // the right one opens the menu
     e.stopPropagation();
     frameZoom.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
@@ -4440,7 +4542,8 @@ export function createEditor() {
       grabT: tlTime(e),
       orig: { ...z },
       cur: { start: z.start, end: z.end },
-      moved: force !== "move",
+      moved: false,
+      downX: e.clientX,
     });
   };
   // Clamp a dragged segment against its same-type neighbours so the timeline never shows
@@ -4616,13 +4719,13 @@ export function createEditor() {
 
   const onZoomMove = (e: PointerEvent) => {
     const d = zoomDrag();
-    if (!d) return;
+    if (!d || !dragged(d, e)) return;
     const dt = tlTime(e) - d.grabT;
     const arr = zooms();
     const prevEnd = Math.max(0, arr[d.idx - 1]?.end ?? 0);
     const nextStart = Math.min(duration(), arr[d.idx + 1]?.start ?? duration());
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, prevEnd, nextStart, `z${d.idx}`, e.altKey);
-    setZoomDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
+    setZoomDrag({ ...d, cur: { start, end }, moved: true });
   };
   const onZoomUp = async (e?: PointerEvent) => {
     let d = zoomDrag();
@@ -4648,6 +4751,7 @@ export function createEditor() {
       // override, so the block never flashes back to its pre-drag position during the
       // engine round-trip. A rejected commit re-syncs from the engine (applyZoomEdit).
       setZooms(zooms().map((z, i) => (i === d.idx ? { ...z, start: d.cur.start, end: d.cur.end } : z)));
+      setSelZoom(d.idx);
       setDirty(true);
       setZoomDrag(null);
       await applyZoomEdit(d.idx, d.cur.start, d.cur.end, zooms()[d.idx]?.amount ?? 1.8);
@@ -4672,12 +4776,14 @@ export function createEditor() {
     orig: SpeedRegion;
     cur: { start: number; end: number };
     moved: boolean;
+    downX: number;
   } | null>(null);
   const speedGeom = (idx: number, r: SpeedRegion) => {
     const d = speedDrag();
     return d && d.idx === idx ? d.cur : { start: r.start, end: r.end };
   };
   const onSpeedDown = (idx: number, r: SpeedRegion, force: "l" | "r" | "move") => (e: PointerEvent) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     frameSpeed.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
@@ -4689,18 +4795,19 @@ export function createEditor() {
       grabT: tlTime(e),
       orig: { ...r },
       cur: { start: r.start, end: r.end },
-      moved: force !== "move",
+      moved: false,
+      downX: e.clientX,
     });
   };
   const onSpeedMove = (e: PointerEvent) => {
     const d = speedDrag();
-    if (!d) return;
+    if (!d || !dragged(d, e)) return;
     const dt = tlTime(e) - d.grabT;
     const arr = speed();
     const prevEnd = Math.max(0, arr[d.idx - 1]?.end ?? 0);
     const nextStart = Math.min(duration(), arr[d.idx + 1]?.start ?? duration());
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, prevEnd, nextStart, `s${d.idx}`, e.altKey);
-    setSpeedDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
+    setSpeedDrag({ ...d, cur: { start, end }, moved: true });
   };
   const onSpeedUp = async (e?: PointerEvent) => {
     let d = speedDrag();
@@ -4725,6 +4832,7 @@ export function createEditor() {
       // Local-first commit (see onZoomUp): the band holds its dragged span until the
       // engine acknowledges, and refreshClip() reverts it if the commit is rejected.
       setSpeed(speed().map((r, i) => (i === d.idx ? { ...r, start: d.cur.start, end: d.cur.end } : r)));
+      setSelSpeed(d.idx);
       setDirty(true);
       setSpeedDrag(null);
       await applySpeedEdit(d.idx, d.cur.start, d.cur.end, speed()[d.idx]?.factor ?? skimFactor());
@@ -4750,12 +4858,14 @@ export function createEditor() {
     orig: Trim;
     cur: { start: number; end: number };
     moved: boolean;
+    downX: number;
   } | null>(null);
   const cutGeom = (idx: number, c: Trim) => {
     const d = cutDrag();
     return d && d.idx === idx ? d.cur : { start: c.start, end: c.end };
   };
   const onCutDown = (idx: number, c: Trim, force: "l" | "r" | "move") => (e: PointerEvent) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     frameCut.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
@@ -4767,18 +4877,19 @@ export function createEditor() {
       grabT: tlTime(e),
       orig: { ...c },
       cur: { start: c.start, end: c.end },
-      moved: force !== "move",
+      moved: false,
+      downX: e.clientX,
     });
   };
   const onCutMove = (e: PointerEvent) => {
     const d = cutDrag();
-    if (!d) return;
+    if (!d || !dragged(d, e)) return;
     const dt = tlTime(e) - d.grabT;
     const arr = cuts();
     const prevEnd = Math.max(0, arr[d.idx - 1]?.end ?? 0);
     const nextStart = Math.min(duration(), arr[d.idx + 1]?.start ?? duration());
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.1, prevEnd, nextStart, `c${d.idx}`, e.altKey);
-    setCutDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
+    setCutDrag({ ...d, cur: { start, end }, moved: true });
   };
   const onCutUp = async (e?: PointerEvent) => {
     let d = cutDrag();
@@ -4836,7 +4947,10 @@ export function createEditor() {
     void duration();
     invalidateTlRect();
   });
-  const TL_MAX_PPS = 200; // ~200 px/s ceiling; fitPps() is the floor
+  // The ceiling: ~200 px/s, or for a clip so short that it fills the view at more than that,
+  // eight times what fits. fitPps() is the floor.
+  const maxPps = () => Math.max(200, fitPps() * 8);
+  const tlZoomedIn = () => tlScale() !== null && tlScale()! >= maxPps() - 0.001;
   // CSS width for the inner track: 100% in fit mode (exact old layout), else duration*scale
   // (never below the viewport, so a barely-zoomed track can't leave a gap).
   const trackWidth = () => {
@@ -4859,7 +4973,7 @@ export function createEditor() {
       setTlScale(null);
       return;
     }
-    const n = Math.min(TL_MAX_PPS, next);
+    const n = Math.min(maxPps(), next);
     setTlScale(n);
     // Width updates reactively; set scrollLeft after the DOM reflows.
     if (scaleScrollRaf) cancelAnimationFrame(scaleScrollRaf);
@@ -5032,6 +5146,7 @@ export function createEditor() {
     orig: { start: number; end: number };
     cur: { start: number; end: number };
     moved: boolean;
+    downX: number;
     // A Shift/Ctrl-click on the bar toggles multi-selection instead of selecting/retiming.
     additive: boolean;
   } | null>(null);
@@ -5042,6 +5157,7 @@ export function createEditor() {
   const onAnnDown =
     (b: { kind: Kind; id: number; start: number; end: number }, force: "l" | "r" | "move") =>
     (e: PointerEvent) => {
+      if (e.button !== 0) return;
       e.stopPropagation();
       frameAnn.cancel();
       try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic/inactive pointer: drag still tracks via bubbling */ }
@@ -5054,16 +5170,17 @@ export function createEditor() {
         grabT: tlTime(e),
         orig: { start: b.start, end: b.end },
         cur: { start: b.start, end: b.end },
-        moved: force !== "move",
+        moved: false,
+        downX: e.clientX,
         additive: force === "move" && (e.shiftKey || e.ctrlKey || e.metaKey),
       });
     };
   const onAnnMove = (e: PointerEvent) => {
     const d = annDrag();
-    if (!d) return;
+    if (!d || !dragged(d, e)) return;
     const dt = tlTime(e) - d.grabT;
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, 0, duration(), `a${d.kind}${d.id}`, e.altKey);
-    setAnnDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
+    setAnnDrag({ ...d, cur: { start, end }, moved: true });
   };
   const onAnnUp = async (e?: PointerEvent) => {
     let d = annDrag();
@@ -5220,7 +5337,7 @@ export function createEditor() {
   /** Add a caption at the playhead and select it, ready to type into. */
   const addCaptionAtPlayhead = async () => {
     if (!hasClip()) return;
-    const id = await captions.add(playhead(), "");
+    const id = await captions.add(addMoment(), "");
     if (id !== null) selectCaption(id);
   };
 
@@ -5232,30 +5349,32 @@ export function createEditor() {
     orig: { start: number; end: number };
     cur: { start: number; end: number };
     moved: boolean;
+    downX: number;
   } | null>(null);
   const captionGeom = (c: Caption) => {
     const d = captionDrag();
     return d && d.id === c.id ? d.cur : { start: c.range.start, end: c.range.end };
   };
   const onCaptionDown = (c: Caption, force: "l" | "r" | "move") => (e: PointerEvent) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     frameCaption.cancel();
     try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
     beginSnapGesture(`cap${c.id}`);
     refreshTlRect();
     const orig = { start: c.range.start, end: c.range.end };
-    setCaptionDrag({ id: c.id, mode: force, grabT: tlTime(e), orig, cur: { ...orig }, moved: force !== "move" });
+    setCaptionDrag({ id: c.id, mode: force, grabT: tlTime(e), orig, cur: { ...orig }, moved: false, downX: e.clientX });
   };
   const onCaptionMove = (e: PointerEvent) => {
     const d = captionDrag();
-    if (!d) return;
+    if (!d || !dragged(d, e)) return;
     const dt = tlTime(e) - d.grabT;
     const all = captions.list();
     const i = all.findIndex((c) => c.id === d.id);
     const prevEnd = Math.max(0, all[i - 1]?.range.end ?? 0);
     const nextStart = Math.min(duration(), all[i + 1]?.range.start ?? duration());
     const { start, end } = snapSegDrag(d.mode, d.orig, dt, 0.2, prevEnd, nextStart, `cap${d.id}`, e.altKey);
-    setCaptionDrag({ ...d, cur: { start, end }, moved: d.moved || Math.abs(dt) > 0.02 });
+    setCaptionDrag({ ...d, cur: { start, end }, moved: true });
   };
   const onCaptionUp = async (e?: PointerEvent) => {
     let d = captionDrag();
@@ -5291,22 +5410,24 @@ export function createEditor() {
   // A drawing tool is armed (not Select). Used to swap the inspector into a tool-context card.
   const drawingToolActive = () => hasClip() && tool() !== "select";
 
-  const safeName = () =>
-    Array.from(projectName(), (ch) => (ch.charCodeAt(0) < 32 ? "-" : ch))
-      .join("")
-      .replace(/[<>:"/\\|?*]+/g, "-")
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/^[.-]+|[.-]+$/g, "") || "vuoom";
+  const safeName = () => fileStem(projectName());
 
   const [saving, setSaving] = createSignal(false);
   /** Resolves once no save is running. */
   let saveDone: Promise<void> = Promise.resolve();
-  const saveProjectTo = async (dir: string) => {
-    if (!saving()) saveDone = writeProject(dir);
+  const saveProjectTo = async (dir: string, named = false) => {
+    if (!saving()) saveDone = writeProject(dir, named);
     await saveDone;
   };
-  const writeProject = async (dir: string) => {
+  /** Write the project to `dir`. `named`: the user typed that folder's name, so it is the
+   *  project's name now too. */
+  const writeProject = async (dir: string, named: boolean) => {
+    const rename = (name: string) => {
+      setProjectName(name);
+      // Part of saving, not an edit to undo.
+      return invoke("set_project_name", { name, quiet: true }).catch(() => undefined);
+    };
+    let undoRename = () => {};
     setSaving(true);
     setStatus(t("Saving project…"), "busy");
     try {
@@ -5318,12 +5439,17 @@ export function createEditor() {
       const thumb = captureThumb();
       const folderStem = baseName(dir).replace(/\.vuoom$/i, "") || t("Untitled");
       const currentName = projectName().trim();
-      const effectiveName = !currentName || currentName === t("Untitled") ? folderStem : currentName;
+      const effectiveName = named || !currentName || currentName === t("Untitled") ? folderStem : currentName;
       if (effectiveName !== currentName) {
-        setProjectName(effectiveName);
-        await invoke("set_project_name", { name: effectiveName }).catch(() => undefined);
+        const before = projectName();
+        // Not over another clip opened meanwhile, or another name given to this one.
+        undoRename = () => {
+          if (clipId() === savedClip && projectName() === effectiveName) void rename(before);
+        };
+        await rename(effectiveName);
       }
       await invoke("save_project_bundle", { dir });
+      undoRename = () => {};
       // Another clip may have been opened while this one was being written: that one keeps
       // its own folder and unsaved edits.
       if (clipId() === savedClip) {
@@ -5334,6 +5460,8 @@ export function createEditor() {
       setStatus(t("Saved {dir}", { dir }));
       toast(t("Project saved"), "success");
     } catch (e) {
+      // Nothing was saved under the new name, so the project still has its old one.
+      undoRename();
       fail(t("Save failed"), e);
     } finally {
       setSaving(false);
@@ -5342,10 +5470,11 @@ export function createEditor() {
   /** Save as: a new project is always named by hand, in the save folder. */
   const onSaveProjectAs = async () => {
     if (!hasClip() || saving()) return;
+    const offered = safeName();
     const dir = await oneDialog(() =>
-      pickSavePath(safeName(), "vuoom", { name: t("Vuoom project"), extensions: ["vuoom"] }, true),
+      pickSavePath(offered, "vuoom", { name: t("Vuoom project"), extensions: ["vuoom"] }, true),
     );
-    if (dir) await saveProjectTo(dir);
+    if (dir) await saveProjectTo(dir, baseName(dir).replace(/\.vuoom$/i, "") !== offered);
   };
   /** Save: straight back into the project's folder; a take never saved asks where first. */
   const onSaveProject = async () => {
@@ -5366,8 +5495,9 @@ export function createEditor() {
     setBusy(t("Recovering your last session…"));
     try {
       const summary = await invoke<RecordingSummary>("recover_session");
-      setRecoverable(null);
+      setProjectName(t("Recovered take")); // its own name, if it has one, comes with the clip
       await loadFinishedClip(summary);
+      void refreshRecoverable();
       setStatus(t("Recovered {duration}s. Don't forget to export.", { duration: summary.duration.toFixed(1) }));
       if (summary.warning) warnAboutTake(summary);
       else toast(t("Last session recovered"), "success");
@@ -5400,6 +5530,7 @@ export function createEditor() {
     try {
       const freed = await invoke<number>("clear_recovery_storage");
       await refreshStorage();
+      await refreshRecoverable();
       setStatus(t("Cleared {freed} of recovery data", { freed: fmtBytes(freed) }));
     } catch (e) {
       fail(t("Couldn't clear storage"), e);
@@ -5543,6 +5674,9 @@ export function createEditor() {
         await onSaveProject();
         // A failed save has said why; the edits are still here.
         if (dirty()) return false;
+      } else {
+        // They were backed up as they were made, and would be offered at the next start.
+        await invoke("forget_edits").catch(() => undefined);
       }
     } else if (editVersion !== persistedVersion) {
       await invoke("persist_edits").catch(() => undefined);
@@ -5815,6 +5949,7 @@ export function createEditor() {
     frameAspect,
     tlWidth,
     tlScale,
+    tlZoomedIn,
     setTlScale,
     snapX,
     setSnapX,

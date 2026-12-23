@@ -191,6 +191,15 @@ pub fn recover(dir: &Path, project: &mut Project, first_frame_qpc: i64) {
     project.camera = Some(overlay);
 }
 
+/// When a recovered take's last camera frame appeared, in seconds from its start.
+pub fn recorded_until(dir: &Path, overlay: Option<&CameraOverlay>) -> f64 {
+    let Some(overlay) = overlay else { return 0.0 };
+    TrackReader::open(&dir.join(FILE_NAME))
+        .ok()
+        .and_then(|track| track.time(track.len().checked_sub(1)?))
+        .map_or(0.0, |t| t + overlay.offset)
+}
+
 /// Copy a take's camera track from one directory to another (bundle save and open).
 pub fn copy_track(from: &Path, to: &Path) -> Result<(), String> {
     let src = from.join(FILE_NAME);

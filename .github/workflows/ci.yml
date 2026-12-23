@@ -56,8 +56,8 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Type-check, lint, build
-        run: pnpm run typecheck && pnpm run lint && node scripts/check-i18n.mjs && node scripts/check-tokens.mjs && pnpm run build
+      - name: Type-check, lint, test, build
+        run: pnpm run typecheck && pnpm run lint && node scripts/check-i18n.mjs && node scripts/check-tokens.mjs && pnpm run test && pnpm run build
 
       - name: Report dist bundle sizes
         run: |

@@ -2,6 +2,7 @@ import { createEffect, createSignal, onMount, onCleanup, For, Show } from "solid
 import { invoke, listen } from "./bridge";
 import { dialogA11y, lockAppInert } from "./dialog";
 import { friendlyError } from "./format";
+import { lockedRect } from "./geometry";
 import { t } from "./i18n";
 import { Icon } from "./icons";
 import { stopKeys, zoomKeys } from "./hotkeys";
@@ -123,7 +124,10 @@ export default function RecordOverlay(props: {
     if (!fits || last.x + last.w > last.vw + 1 || last.y + last.h > last.vh + 1) return;
     const chip = PRESETS().find((p) => p.id === last.preset && p.ratio !== "full");
     if (!chip) return;
-    setPreset(chip);
+    // Up to 2.9.0 a 9:16 or square region could be saved out of shape: it is offered as the
+    // plain area it was, not under a name it doesn't live up to.
+    const shaped = typeof chip.ratio !== "number" || Math.abs(last.w / last.h / chip.ratio - 1) < 0.02;
+    setPreset(shaped ? chip : (PRESETS().find((p) => p.ratio === null) ?? chip));
     setSel({ x: last.x, y: last.y, w: last.w, h: last.h });
     setCursor("move");
   };
@@ -551,10 +555,7 @@ export default function RecordOverlay(props: {
       else w = Math.abs(cy - ay) * ratio;
       const mW = Math.max(minW, minH * ratio);
       if (w < mW) w = mW;
-      const h = w / ratio;
-      const x = hx === 1 ? ax : hx === -1 ? ax - w : ax - w / 2;
-      const y = hy === 1 ? ay : hy === -1 ? ay - h : ay - h / 2;
-      setSel(clampToView({ x, y, w, h }));
+      setSel(lockedRect(ax, ay, hx, hy, w, ratio, vw, vh));
       return;
     }
 
@@ -598,7 +599,7 @@ export default function RecordOverlay(props: {
   };
 
   const onDown = (e: PointerEvent) => {
-    if (phase() !== "select" || preset().ratio === "full" || props.target?.kind === "window") return;
+    if (e.button !== 0 || phase() !== "select" || preset().ratio === "full" || props.target?.kind === "window") return;
     touched = true;
     cancelMoveFrame();
     dragMoved = false;
@@ -885,11 +886,11 @@ export default function RecordOverlay(props: {
       setCursor(p.ratio === "full" || props.target?.kind === "window" ? "default" : "crosshair");
       return;
     }
-    // Seed a visible region in the chosen aspect.
+    // Seed a visible region in the chosen aspect, clear of the bar at the bottom.
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const w = Math.round(vw * 0.66);
-    const h = Math.round(w / p.ratio);
+    const w = Math.round(Math.min(vw * 0.66, vh * 0.8 * p.ratio));
+    const h = w / p.ratio;
     setSel(clampToView({ x: Math.round((vw - w) / 2), y: Math.round(Math.max(0, (vh - h) / 2 - 40)), w, h }));
     setCursor("move");
   };
@@ -1547,7 +1548,7 @@ export default function RecordOverlay(props: {
                   class="hud-options hud-camera"
                   classList={{ on: m.open, off: !prefs.recordCamera() }}
                   ref={m.ref}
-                  aria-label={prefs.recordCamera() ? t("Camera: {name}", { name: cameraName(cameras()) }) : t("Camera off")}
+                  aria-label={prefs.recordCamera() ? t("Camera: {name}", { name: cameraName(cameras()) }) : t("No camera")}
                   data-tip={prefs.recordCamera() ? cameraName(cameras()) : t("Add your webcam as a bubble")}
                   onClick={() => {
                     if (!m.open) void loadCameras(true);

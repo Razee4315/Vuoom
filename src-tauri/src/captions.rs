@@ -2,7 +2,8 @@
 //! it is kept. The speech recognition itself runs in the `vuoom-captions` crate (see
 //! `Session::generate_captions`).
 
-use std::io::Write as _;
+use std::future::Future;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -60,10 +61,8 @@ pub async fn download(
         tracing::warn!("model download failed: {e}");
         String::from(OFFLINE)
     };
-    let mut res = client
-        .get(MODEL.url)
-        .send()
-        .await
+    let mut res = unless_cancelled(client.get(MODEL.url).send(), cancel)
+        .await?
         .and_then(reqwest::Response::error_for_status)
         .map_err(offline)?;
 
@@ -76,13 +75,11 @@ pub async fn download(
     let mut done = 0_u64;
     let mut shown = u64::MAX;
     let result = loop {
-        if cancel.load(Ordering::Relaxed) {
-            break Err(CANCELLED.to_string());
-        }
-        let chunk = match res.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break Ok(()),
-            Err(e) => break Err(offline(e)),
+        let chunk = match unless_cancelled(res.chunk(), cancel).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break Ok(()),
+            Ok(Err(e)) => break Err(offline(e)),
+            Err(cancelled) => break Err(cancelled),
         };
         if too_large(done, chunk.len() as u64) {
             break Err(DAMAGED.into());
@@ -98,7 +95,8 @@ pub async fn download(
             progress(done, MODEL.bytes);
         }
     };
-    let result = result.and_then(|()| file.flush().map_err(save_err));
+    // On the disk for certain before it gets its name: that name is all `model_ready` goes by.
+    let result = result.and_then(|()| file.sync_all().map_err(save_err));
     drop(file);
     let checked = result.and_then(|()| {
         let hash = format!("{:x}", hasher.finalize());
@@ -116,6 +114,44 @@ pub async fn download(
     kept
 }
 
+/// Wait for `work`, but no longer than it takes to notice that `cancel` was set: a server that
+/// doesn't answer would otherwise hold the Cancel button up until the connection times out.
+async fn unless_cancelled<T>(
+    work: impl Future<Output = T>,
+    cancel: &AtomicBool,
+) -> Result<T, String> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.to_string());
+        }
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(200), work.as_mut()).await {
+            return Ok(done);
+        }
+    }
+}
+
+/// Remove the model if it isn't the file that was downloaded any more.
+pub fn discard_if_damaged(path: &Path) {
+    let intact = || -> std::io::Result<bool> {
+        let mut file = std::fs::File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0; 1 << 20];
+        loop {
+            match file.read(&mut buf)? {
+                0 => break,
+                n => hasher.update(&buf[..n]),
+            }
+        }
+        Ok(format!("{:x}", hasher.finalize()) == MODEL.sha256)
+    };
+    // One that can't be read right now says nothing about what is in it.
+    if matches!(intact(), Ok(false)) {
+        tracing::warn!("the speech model is damaged, removing it");
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn too_large(done: u64, next: u64) -> bool {
     next > MODEL.bytes.saturating_sub(done)
 }
@@ -130,5 +166,34 @@ mod tests {
         assert!(!too_large(MODEL.bytes - 1, 1));
         assert!(too_large(MODEL.bytes - 1, 2));
         assert!(too_large(1, u64::MAX));
+    }
+
+    #[test]
+    fn cancel_is_noticed_while_the_server_says_nothing() {
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            let silent = std::future::pending::<()>();
+            let got = tauri::async_runtime::block_on(unless_cancelled(silent, &cancel));
+            assert_eq!(got, Err(CANCELLED.to_string()));
+        });
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        cancel.store(false, Ordering::Relaxed);
+        let ready = tauri::async_runtime::block_on(unless_cancelled(async { 7 }, &cancel));
+        assert_eq!(ready, Ok(7));
+    }
+
+    #[test]
+    fn a_damaged_model_is_removed_and_fetched_again() {
+        let path = std::env::temp_dir().join(format!("vuoom-model-{}.bin", std::process::id()));
+        std::fs::write(&path, b"not the model").unwrap();
+        discard_if_damaged(&path);
+        assert!(!path.exists());
+        discard_if_damaged(&path); // gone already: nothing to do
     }
 }

@@ -19,6 +19,8 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 /// The error [`transcribe`] returns when it was cancelled.
 pub const CANCELLED: &str = "cancelled";
+/// How the error starts when the model file itself couldn't be loaded.
+pub const LOAD_FAILED: &str = "couldn't load the speech model: ";
 
 /// Words quieter than this RMS (full scale 1.0, about -50 dBFS) are taken as silence.
 const SILENCE_RMS: f32 = 0.003;
@@ -92,7 +94,7 @@ pub fn transcribe(
     }
     whisper_rs::install_logging_hooks();
     let ctx = WhisperContext::new_with_params(model, WhisperContextParameters::default())
-        .map_err(|e| format!("couldn't load the speech model: {e}"))?;
+        .map_err(|e| format!("{LOAD_FAILED}{e}"))?;
     let mut state = ctx.create_state().map_err(|e| e.to_string())?;
 
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });

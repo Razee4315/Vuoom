@@ -74,8 +74,11 @@ searches, and only exists inside `configure`.
 
 ### Auto-update: `createEditor.ts`
 
-`updateFlow()`: `idle ⇄ checking → ready ⇄ installing → (restart)`. A failed install goes
-back to `ready` so it can be retried. `update()`, `updating()` and `checkingUpdate()` are
+`updateFlow()`: `idle ⇄ checking → ready ⇄ installing → (restart)`. `installing` covers the
+download too, and everything else goes on working meanwhile. The question about unsaved work
+comes after the download, because the installer ends Vuoom on the spot; answering it with
+Cancel, or being in the middle of a recording, goes back to `ready` with the download kept. A
+failed install does too, so it can be retried. `update()`, `updating()` and `checkingUpdate()` are
 views of it for the title bar and Settings. `updateNote()` is separate: the answer to the
 last check the user asked for.
 
@@ -170,7 +173,8 @@ URL flags:
 | `&onedisplay` | one display: Record goes straight to the record overlay |
 | `&demo` | load the sample take; with it, `&export` opens the export dialog and `&record` starts the record flow |
 | `&slow=set_region:900,start_recording:1200` | delay those engine commands (milliseconds), to reproduce races in the front end. The mock delays each command's effect, so it doesn't reproduce the real engine's in-order sync commands |
-| `&update=1` / `&update=fail` | offer a mock release; its install succeeds / fails |
+| `&fail=save_project_bundle:os error 112,undo` | make those engine commands fail with that message (or "mock failure"), to see what the interface says. `window.__vuoomMockFail` is the same map, to change while it runs |
+| `&update=1` / `&update=fail` / `&update=slow` | offer a mock release; its install succeeds / its download fails / its download takes three seconds |
 
 Read `document.querySelector(".app").dataset.recordStep` for the record flow's step, and
 `window.__vuoomMockLog` for every engine command called, in order. For example, with

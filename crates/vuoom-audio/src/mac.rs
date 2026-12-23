@@ -218,7 +218,7 @@ pub fn run(
     }
     let failure = failure.or_else(|| (lost > 0).then(|| OVERRUN.into()));
     match writer {
-        Some(w) => Ok(super::outcome(source, w.finish()?, failure)),
+        Some(w) => Ok(super::finish_track(source, w, failure)),
         None => Ok(super::CaptureOutcome::default()),
     }
 }

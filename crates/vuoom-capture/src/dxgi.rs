@@ -25,16 +25,19 @@ use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11 as d3d;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_MODE_ROTATION_IDENTITY,
-    DXGI_MODE_ROTATION_UNSPECIFIED,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6, IDXGIOutputDuplication,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::System::StationsAndDesktops::{
+    CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+};
 use windows_capture::dxgi_duplication_api::{
-    DxgiDuplicationApi, DxgiDuplicationFrame, Error as DupError,
+    DxgiDuplicationApi, DxgiDuplicationFormat, DxgiDuplicationFrame, Error as DupError,
 };
 use windows_capture::monitor::Monitor;
 
@@ -46,6 +49,9 @@ const ACQUIRE_MS: u32 = 100;
 /// Pause before reopening a duplication that was lost (the secure desktop is up, a display
 /// mode is changing).
 const REOPEN_WAIT: Duration = Duration::from_millis(250);
+/// How often reopening is tried, with the user's desktop showing, before the display counts
+/// as gone (unplugged, or switched to a mode that can't be recorded this way).
+const REOPEN_TRIES: u32 = 20;
 /// The shortest pause (seconds) after the consumer's queue was found full.
 const BACKOFF_MIN: f64 = 1.0 / 120.0;
 
@@ -60,7 +66,10 @@ fn open(monitor: Monitor) -> Result<DxgiDuplicationApi, String> {
     if hdr_on(&monitor) {
         return Err("the display is in HDR mode".into());
     }
-    let dup = DxgiDuplicationApi::new(monitor).map_err(|e| e.to_string())?;
+    // Only 8-bit BGRA, which is what the frames are read as: with more formats on offer, a
+    // fullscreen game hands over its own (red and blue the other way round, or floats).
+    let dup = DxgiDuplicationApi::new_options(monitor, &[DxgiDuplicationFormat::Bgra8])
+        .map_err(|e| e.to_string())?;
     let rotation = dup.duplication_desc().Rotation;
     if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
         return Err("the display is rotated".into());
@@ -91,6 +100,25 @@ fn hdr_on(monitor: &Monitor) -> bool {
         }
     }
     false
+}
+
+/// The display called `name`, looked up afresh: after a display change the old handle may not
+/// stand for it any more.
+fn find(name: &str) -> Option<Monitor> {
+    let monitors = Monitor::enumerate().ok()?;
+    monitors
+        .into_iter()
+        .find(|m| m.device_name().is_ok_and(|n| n == name))
+}
+
+/// Whether the user's own desktop is showing, and not the lock screen or a "do you want to
+/// allow this app" prompt. Those can't be recorded by anyone, for as long as they are up.
+fn desktop_showing() -> bool {
+    // SAFETY: the handle is closed right away and used for nothing else.
+    unsafe {
+        OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+            .is_ok_and(|desktop| CloseDesktop(desktop).is_ok())
+    }
 }
 
 /// Whether Desktop Duplication can record `monitor` (opens a duplication and releases it).
@@ -147,9 +175,9 @@ enum Outcome {
     Frame(CapturedFrame),
     /// Nothing changed (or only the pointer moved while it isn't drawn).
     Nothing,
-    /// The duplication must be reopened (desktop switch, display mode change).
-    Lost,
-    Failed(String),
+    /// The duplication must be reopened: a desktop switch, a display mode change, or a
+    /// graphics driver that was reset (then with what went wrong).
+    Lost(Option<String>),
 }
 
 /// The CPU-readable copy of the recorded area: a staging texture the size of the crop, kept
@@ -195,6 +223,11 @@ impl Readback {
             width,
             height,
         })
+    }
+
+    /// The size of the picture it holds.
+    pub(super) fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     /// Whether this readback fits a crop of `width`×`height` on `frame`'s device.
@@ -436,12 +469,12 @@ impl Pacer {
         match api.acquire_next_frame(wait) {
             Ok(frame) => {
                 if let Err(e) = self.take(&frame) {
-                    return Outcome::Failed(e);
+                    return Outcome::Lost(Some(e));
                 }
             }
             Err(DupError::Timeout) => {}
-            Err(DupError::AccessLost) => return Outcome::Lost,
-            Err(e) => return Outcome::Failed(e.to_string()),
+            Err(DupError::AccessLost) => return Outcome::Lost(None),
+            Err(e) => return Outcome::Lost(Some(e.to_string())),
         }
         if self.pending() && self.due() {
             return self.emit(recycle);
@@ -506,6 +539,10 @@ impl Pacer {
         if info.LastPresentTime == 0 {
             return Ok(());
         }
+        let format = frame.texture_desc().Format;
+        if format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+            return Err(format!("unexpected pixel format {}", format.0));
+        }
         self.seen_image = true;
         self.presented = info.LastPresentTime;
         let (w, h) = (frame.width(), frame.height());
@@ -558,7 +595,7 @@ impl Pacer {
         let screen_rows = self.rows;
         if let Some(rows) = screen_rows {
             if let Err(e) = rb.read(rows, &mut self.clean) {
-                return Outcome::Failed(e);
+                return Outcome::Lost(Some(e));
             }
         }
         self.rows = None;
@@ -639,11 +676,13 @@ impl Pacer {
 /// Record `monitor` until `stop`, sending frames to `tx` (cropped to `crop`, paced to
 /// `opts.max_fps`, with the pointer drawn when `opts.cursor`). Fails, having sent nothing,
 /// when Duplication can't record this display; the caller then falls back to WGC. Once
-/// frames flow (`started` has been called) it rides out desktop switches by reopening, and
-/// returns when stopped or when the receiver is gone.
+/// frames flow (`started` has been called) it rides out desktop switches by reopening, for as
+/// long as the lock screen or a permission prompt is up, and returns when stopped or when the
+/// receiver is gone.
 ///
 /// # Errors
-/// Returns a message if the duplication can't be opened.
+/// Returns a message if the duplication can't be opened, or can't be opened again although
+/// the user's desktop is back.
 pub(crate) fn run(
     monitor: Monitor,
     out: &Output,
@@ -653,6 +692,7 @@ pub(crate) fn run(
     started: impl FnOnce(),
 ) -> Result<(), String> {
     let mut dup = Some(open(monitor)?);
+    let name = monitor.device_name().ok();
     started();
     let interval = if opts.max_fps == 0 {
         0.0
@@ -686,15 +726,25 @@ pub(crate) fn run(
     let mut retries = 0;
     while !stop.load(Ordering::Relaxed) {
         let Some(api) = dup.as_mut() else {
-            if retries >= 20 {
-                return Err("desktop duplication could not recover after 20 attempts".into());
+            if retries >= REOPEN_TRIES {
+                return Err(format!(
+                    "desktop duplication could not recover after {REOPEN_TRIES} attempts"
+                ));
             }
-            retries += 1;
             std::thread::park_timeout(REOPEN_WAIT);
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            dup = open(monitor).ok();
+            let now = match &name {
+                Some(name) => find(name),
+                None => Some(monitor),
+            };
+            dup = now.and_then(|m| open(m).ok());
+            // Behind the lock screen it can't work, however often it is tried. Ending the take
+            // there would cost everything recorded after the user is back.
+            if dup.is_some() || desktop_showing() {
+                retries += 1;
+            }
             continue;
         };
         match pacer.next(api, &out.recycle) {
@@ -712,7 +762,10 @@ pub(crate) fn run(
                 Err(TrySendError::Disconnected(_)) => break,
             },
             Outcome::Nothing => {}
-            Outcome::Lost => {
+            Outcome::Lost(why) => {
+                if let Some(why) = why {
+                    tracing::warn!("screen capture interrupted, opening it again: {why}");
+                }
                 dup = None;
                 pacer.readback = None;
                 pacer.seen_image = false;
@@ -720,9 +773,6 @@ pub(crate) fn run(
                 pacer.pointer = Pointer::default();
                 pacer.pointer_rows = None;
                 pacer.owed = Owed::Everything;
-            }
-            Outcome::Failed(e) => {
-                return Err(e);
             }
         }
     }

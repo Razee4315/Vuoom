@@ -1,413 +1,229 @@
 ---
-// The film player has a big play button on the poster, then a quiet
-// control bar (play, scrubber, time, sound, fullscreen) that hides while you watch.
-// Keyboard: Space or K plays, arrows seek 5 s, M mutes, F goes fullscreen.
+// The launch film. It closes the homepage, muted and in view, and any [data-open-film] control
+// plays it full screen with sound. From the poster it comes out of the record light.
+import Icon from './Icon.astro';
 import { url } from '../lib/site';
-
-interface Props {
-  class?: string;
-  promo?: boolean;
-}
-const { class: cls, promo = false } = Astro.props;
-const duration = promo ? 42 : 117;
-const clock = promo ? '0:42' : '1:57';
-const title = promo ? 'Vuoom demo, 42 seconds' : 'Vuoom launch film, 1 minute 57 seconds';
-const icon = {
-  play: '<path d="M7 4.6v10.8c0 .6.7 1 1.2.6l8.3-5.4a.7.7 0 0 0 0-1.2L8.2 4c-.5-.4-1.2 0-1.2.6z" fill="currentColor"/>',
-  pause: '<rect x="5.5" y="4" width="3" height="12" rx="1" fill="currentColor"/><rect x="11.5" y="4" width="3" height="12" rx="1" fill="currentColor"/>',
-  sound: '<path d="M3.5 7.5v5h3l4 3.5v-12l-4 3.5z" fill="currentColor"/><path d="M13.5 7a4 4 0 0 1 0 6M15.5 5a7 7 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
-  mute: '<path d="M3.5 7.5v5h3l4 3.5v-12l-4 3.5z" fill="currentColor"/><path d="m13.5 8 4 4m0-4-4 4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
-  full: '<path d="M4 8V4h4M16 8V4h-4M4 12v4h4M16 12v4h-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
-};
 ---
-<figure class:list={['film', cls]} data-film>
-  <video
-    width="1920"
-    height="1080"
-    playsinline
-    preload="none"
-    poster={promo ? undefined : url('/media/launch-poster.jpg')}
-    aria-label={title}
-  >
-    {!promo && <source src={url('/media/launch.mp4')} type="video/mp4" />}
+<section class="reel-sec" aria-label="The film">
+  <figure class="reel" data-video="auto">
+    <video width="1920" height="1080" muted loop playsinline preload="none" poster={url('/media/vuoom-film.jpg')} aria-label="The Vuoom launch film, 39 seconds, muted">
+      <source src={url('/media/vuoom-film-720.mp4')} type="video/mp4" media="(max-width: 820px)" />
+      <source src={url('/media/vuoom-film.mp4')} type="video/mp4" />
+    </video>
+    <button class="reel__hit" type="button" data-open-film aria-haspopup="dialog">
+      <span><Icon name="sound" size={20} /> Play with sound</span>
+    </button>
+    <button class="reel__toggle" type="button" data-video-toggle aria-pressed="false" aria-label="Play or pause the film">
+      <Icon name="play" size={18} class="reel__play" /><Icon name="pause" size={18} class="reel__pause" />
+    </button>
+  </figure>
+</section>
+
+<dialog class="cinema" data-cinema aria-label="The Vuoom launch film">
+  <video width="1920" height="1080" playsinline preload="none">
+    <source src={url('/media/vuoom-film-720.mp4')} type="video/mp4" media="(max-width: 820px)" />
+    <source src={url('/media/vuoom-film.mp4')} type="video/mp4" />
   </video>
-
-  <button class="film__big" type="button" data-film-big aria-label={`Play the ${title}`}>
-    <span class="film__circle" aria-hidden="true">
-      <svg width="30" height="30" viewBox="0 0 20 20" set:html={icon.play} />
-    </span>
-    <span class="film__cap" aria-hidden="true">Watch the film <span class="film__len">{clock}</span></span>
-  </button>
-
-  <div class="film__bar" data-film-bar>
-    <button class="film__btn" type="button" data-film-toggle aria-label="Play">
-      <svg class="i-play" width="20" height="20" viewBox="0 0 20 20" set:html={icon.play} />
-      <svg class="i-pause" width="20" height="20" viewBox="0 0 20 20" set:html={icon.pause} />
-    </button>
-    <span class="film__time" data-film-time>0:00</span>
-    <div class="film__track">
-      <div class="film__rail" aria-hidden="true">
-        <span class="film__buf" data-film-buf></span>
-        <span class="film__fill" data-film-fill></span>
-      </div>
-      <input class="film__seek" type="range" min="0" max={duration} step="0.1" value="0" aria-label="Seek" data-film-seek />
-    </div>
-    <span class="film__time film__time--dur" data-film-dur>{clock}</span>
-    <button class="film__btn" type="button" data-film-mute aria-label="Mute">
-      <svg class="i-sound" width="20" height="20" viewBox="0 0 20 20" set:html={icon.sound} />
-      <svg class="i-mute" width="20" height="20" viewBox="0 0 20 20" set:html={icon.mute} />
-    </button>
-    <button class="film__btn" type="button" data-film-full aria-label="Full screen">
-      <svg width="20" height="20" viewBox="0 0 20 20" set:html={icon.full} />
-    </button>
+  <div class="cinema__bar">
+    <button type="button" data-play aria-label="Pause"><Icon name="pause" class="i-pause" /><Icon name="play" class="i-play" /></button>
+    <input type="range" min="0" max="38.5" step="0.05" value="0" aria-label="Seek" data-seek />
+    <span data-time>0:00</span>
+    <button type="button" data-mute aria-pressed="false" aria-label="Mute"><Icon name="sound" /></button>
+    <button type="button" data-close aria-label="Close the film"><Icon name="close" /></button>
   </div>
-</figure>
-
-<style>
-  .film {
-    position: relative;
-    container-type: inline-size;
-    color: var(--ink);
-    border-radius: var(--r-frame);
-    overflow: hidden;
-    background: var(--film-ground);
-    box-shadow:
-      var(--shadow-stage),
-      0 0 0 var(--hair) var(--rule);
-  }
-  .film:fullscreen {
-    border-radius: 0;
-    display: grid;
-    place-items: center;
-  }
-  .film:fullscreen video {
-    max-height: 100dvh;
-    object-fit: contain;
-  }
-  video {
-    display: block;
-    width: 100%;
-    height: auto;
-    cursor: pointer;
-  }
-
-  /* big play: sits in the open right half of the poster */
-  .film__big {
-    position: absolute;
-    inset: 0;
-    display: grid;
-    align-content: center;
-    justify-items: center;
-    padding-left: 44%;
-    gap: var(--s-4);
-    background: radial-gradient(60% 70% at 72% 45%, rgb(0 0 0 / 0.18), transparent 70%);
-  }
-  .film__circle {
-    width: clamp(64px, 8vw, 96px);
-    aspect-ratio: 1;
-    display: grid;
-    place-items: center;
-    padding-left: 5px;
-    border-radius: var(--r-pill);
-    background: var(--rec);
-    color: var(--on-rec);
-    box-shadow:
-      0 0 0 10px rgb(229 72 77 / 0.18),
-      0 20px 50px -10px rgb(229 72 77 / 0.6);
-  }
-  .film__big:hover .film__circle,
-  .film__big:focus-visible .film__circle {
-    transform: scale(1.08);
-  }
-  .film__big:active .film__circle {
-    transform: scale(0.96);
-  }
-  .film__big:focus-visible {
-    outline: none;
-  }
-  .film__big:focus-visible .film__circle {
-    outline: 3px solid var(--ink);
-    outline-offset: 6px;
-  }
-  .film__cap {
-    padding: 8px 16px;
-    border-radius: var(--r-pill);
-    background: var(--ground-well);
-    color: var(--ink);
-    font-weight: 500;
-    font-size: 0.9375rem;
-  }
-  .film__len {
-    color: var(--ink-2);
-    margin-left: var(--s-2);
-    font-variant-numeric: tabular-nums;
-  }
-  :global(.film.is-started) .film__big {
-    display: none;
-  }
-
-  /* control bar */
-  .film__bar {
-    position: absolute;
-    left: var(--s-4);
-    right: var(--s-4);
-    bottom: var(--s-4);
-    display: flex;
-    align-items: center;
-    gap: var(--s-3);
-    padding: 6px 10px;
-    border-radius: var(--r-pill);
-    background: var(--ground-well);
-    box-shadow: var(--shadow-island);
-    opacity: 0;
-    transform: translateY(8px);
-    pointer-events: none;
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    :global(:root:not([data-motion="reduced"])) .film__bar {
-      transition: opacity var(--dur-fade) var(--ease-out), transform var(--dur-fade) var(--ease-out);
-    }
-  }
-  :global(.film.is-started.show-ui) .film__bar,
-  :global(.film.is-started.is-paused) .film__bar,
-  :global(.film.is-started:has(:focus-visible)) .film__bar {
-    opacity: 1;
-    transform: none;
-    pointer-events: auto;
-  }
-  :global(.film.is-started.hide-cursor) video {
-    cursor: none;
-  }
-  .film__btn {
-    flex: none;
-    width: 38px;
-    height: 38px;
-    display: grid;
-    place-items: center;
-    border-radius: var(--r-pill);
-    color: var(--ink);
-  }
-  .film__btn:hover {
-    background: var(--wash-strong);
-  }
-  .film__btn:focus-visible {
-    outline-offset: 0;
-  }
-  .i-pause,
-  .i-mute {
-    display: none;
-  }
-  :global(.film.is-playing) .i-play,
-  :global(.film.is-muted) .i-sound {
-    display: none;
-  }
-  :global(.film.is-playing) .i-pause,
-  :global(.film.is-muted) .i-mute {
-    display: block;
-  }
-  .film__time {
-    flex: none;
-    min-width: 2.8em;
-    font-size: 0.8125rem;
-    color: var(--ink-2);
-    font-variant-numeric: tabular-nums;
-  }
-  .film__time--dur {
-    text-align: right;
-  }
-  .film__track {
-    position: relative;
-    flex: 1;
-    min-width: 0;
-    height: 38px;
-    display: flex;
-    align-items: center;
-  }
-  .film__rail {
-    position: absolute;
-    left: 0;
-    right: 0;
-    height: 4px;
-    border-radius: var(--r-pill);
-    background: var(--film-edge);
-    overflow: hidden;
-  }
-  .film__track:hover .film__rail {
-    height: 6px;
-  }
-  .film__buf,
-  .film__fill {
-    position: absolute;
-    inset: 0;
-    transform-origin: left;
-    transform: scaleX(0);
-  }
-  .film__buf {
-    background: var(--wash-strong);
-  }
-  .film__fill {
-    background: var(--tungsten);
-  }
-  .film__seek {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    margin: 0;
-    opacity: 0;
-    cursor: pointer;
-  }
-  .film__track:has(.film__seek:focus-visible) .film__rail {
-    outline: 2px solid var(--focus-ring);
-    outline-offset: 4px;
-  }
-  @container (max-width: 640px) {
-    .film__big {
-      padding-left: 58%;
-    }
-    .film__circle {
-      width: 52px;
-      padding-left: 3px;
-      box-shadow: 0 0 0 6px rgb(229 72 77 / 0.18);
-    }
-    .film__circle svg {
-      width: 20px;
-      height: 20px;
-    }
-    .film__cap {
-      display: none;
-    }
-    .film__bar {
-      left: var(--s-2);
-      right: var(--s-2);
-      bottom: var(--s-2);
-      gap: var(--s-1);
-      padding: 4px 6px;
-    }
-    .film__time--dur {
-      display: none;
-    }
-  }
-</style>
+</dialog>
 
 <script>
-  const fmt = (s: number) => {
-    if (!Number.isFinite(s)) s = 0;
-    const m = Math.floor(s / 60);
-    return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  const dlg = document.querySelector<HTMLDialogElement>('[data-cinema]')!;
+  const video = dlg.querySelector('video')!;
+  const play = dlg.querySelector<HTMLButtonElement>('[data-play]')!;
+  const mute = dlg.querySelector<HTMLButtonElement>('[data-mute]')!;
+  const seek = dlg.querySelector<HTMLInputElement>('[data-seek]')!;
+  const time = dlg.querySelector<HTMLElement>('[data-time]')!;
+  const reel = document.querySelector<HTMLVideoElement>('.reel video');
+  let opener: HTMLElement | null = null;
+  let resume = false;
+  let idle = 0;
+
+  const light = (open: boolean, ready?: () => void) => {
+    // The homepage answers by growing the record light, then calls ready. Elsewhere, go at once.
+    const ev = new CustomEvent('vuoom:film', { detail: { open, ready } });
+    window.dispatchEvent(ev);
+    if (!document.querySelector('.take.is-live')) ready?.();
   };
+  const awake = () => {
+    dlg.classList.remove('is-idle');
+    clearTimeout(idle);
+    idle = window.setTimeout(() => {
+      if (!video.paused && !dlg.querySelector(':focus-visible')) dlg.classList.add('is-idle');
+    }, 2200);
+  };
+  const toggle = () => (video.paused ? video.play().catch(() => {}) : video.pause());
 
-  document.querySelectorAll<HTMLElement>('[data-film]').forEach((fig) => {
-    const v = fig.querySelector('video')!;
-    const big = fig.querySelector<HTMLButtonElement>('[data-film-big]')!;
-    const toggle = fig.querySelector<HTMLButtonElement>('[data-film-toggle]')!;
-    const mute = fig.querySelector<HTMLButtonElement>('[data-film-mute]')!;
-    const full = fig.querySelector<HTMLButtonElement>('[data-film-full]')!;
-    const seek = fig.querySelector<HTMLInputElement>('[data-film-seek]')!;
-    const fill = fig.querySelector<HTMLElement>('[data-film-fill]')!;
-    const buf = fig.querySelector<HTMLElement>('[data-film-buf]')!;
-    const time = fig.querySelector<HTMLElement>('[data-film-time]')!;
-    const dur = fig.querySelector<HTMLElement>('[data-film-dur]')!;
-    let hideTimer = 0;
-    let seeking = false;
-
-    const poke = () => {
-      fig.classList.add('show-ui');
-      fig.classList.remove('hide-cursor');
-      clearTimeout(hideTimer);
-      if (v.paused || document.hidden) return;
-      hideTimer = window.setTimeout(() => {
-        if (v.paused) return;
-        fig.classList.remove('show-ui');
-        fig.classList.add('hide-cursor');
-      }, 2200);
+  document.querySelectorAll<HTMLElement>('[data-open-film]').forEach((el) => {
+    // Start fetching when someone reaches for it, so it is ready by the time they press.
+    const warm = () => {
+      if (video.preload !== 'auto') video.preload = 'auto';
     };
-    const play = () => {
-      fig.classList.add('is-started');
-      v.preload = 'auto';
-      v.play().catch(() => {});
-    };
-    const togglePlay = () => (v.paused ? play() : v.pause());
-
-    big.addEventListener('click', () => {
-      play();
-      toggle.focus({ preventScroll: true });
+    el.addEventListener('pointerenter', warm, { once: true });
+    el.addEventListener('focus', warm, { once: true });
+    el.addEventListener('click', (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      if (dlg.open) return;
+      warm();
+      opener = el;
+      resume = !!reel && !reel.paused;
+      reel?.pause();
+      light(true, () => {
+        dlg.showModal();
+        document.documentElement.classList.add('menu-open');
+        video.currentTime = 0;
+        video.muted = false;
+        video.play().catch(() => {});
+        awake();
+      });
     });
-    v.addEventListener('click', () => {
-      if (fig.classList.contains('is-started')) togglePlay();
-      else play();
-    });
-    toggle.addEventListener('click', togglePlay);
-    mute.addEventListener('click', () => (v.muted = !v.muted));
-    full.addEventListener('click', () => {
-      if (document.fullscreenElement) document.exitFullscreen();
-      else fig.requestFullscreen?.().catch(() => {});
-    });
-
-    const syncPlay = () => {
-      const playing = !v.paused;
-      fig.classList.toggle('is-playing', playing);
-      fig.classList.toggle('is-paused', !playing);
-      toggle.setAttribute('aria-label', playing ? 'Pause' : 'Play');
-      poke();
-    };
-    v.addEventListener('play', syncPlay);
-    v.addEventListener('pause', syncPlay);
-    v.addEventListener('ended', syncPlay);
-    v.addEventListener('volumechange', () => {
-      fig.classList.toggle('is-muted', v.muted);
-      mute.setAttribute('aria-label', v.muted ? 'Unmute' : 'Mute');
-    });
-    v.addEventListener('loadedmetadata', () => {
-      seek.max = String(v.duration);
-      dur.textContent = fmt(v.duration);
-    });
-    v.addEventListener('timeupdate', () => {
-      if (seeking) return;
-      const p = v.duration ? v.currentTime / v.duration : 0;
-      fill.style.transform = `scaleX(${p})`;
-      seek.value = String(v.currentTime);
-      seek.setAttribute('aria-valuetext', `${fmt(v.currentTime)} of ${fmt(v.duration)}`);
-      time.textContent = fmt(v.currentTime);
-    });
-    v.addEventListener('progress', () => {
-      if (!v.duration || !v.buffered.length) return;
-      buf.style.transform = `scaleX(${v.buffered.end(v.buffered.length - 1) / v.duration})`;
-    });
-    seek.addEventListener('input', () => {
-      seeking = true;
-      const t = Number(seek.value);
-      fill.style.transform = `scaleX(${v.duration ? t / v.duration : 0})`;
-      time.textContent = fmt(t);
-      v.currentTime = t;
-    });
-    seek.addEventListener('change', () => (seeking = false));
-
-    fig.addEventListener('pointermove', poke);
-    fig.addEventListener('keydown', (e) => {
-      if (!fig.classList.contains('is-started')) return;
-      const k = e.key.toLowerCase();
-      const onButton = (e.target as HTMLElement).tagName === 'BUTTON';
-      if ((k === ' ' && !onButton) || k === 'k') {
-        e.preventDefault();
-        togglePlay();
-      } else if (k === 'arrowright' && e.target !== seek) {
-        v.currentTime = Math.min(v.duration, v.currentTime + 5);
-      } else if (k === 'arrowleft' && e.target !== seek) {
-        v.currentTime = Math.max(0, v.currentTime - 5);
-      } else if (k === 'm') {
-        v.muted = !v.muted;
-      } else if (k === 'f') {
-        full.click();
-      }
-      poke();
-    });
-
-    // Pause when scrolled well out of view.
-    new IntersectionObserver(
-      ([e]) => {
-        if (!e.isIntersecting && !v.paused) v.pause();
-      },
-      { threshold: 0.15 },
-    ).observe(fig);
+  });
+  const shut = () => dlg.close();
+  dlg.addEventListener('close', () => {
+    video.pause();
+    dlg.classList.remove('is-on');
+    document.documentElement.classList.remove('menu-open');
+    light(false);
+    opener?.focus({ preventScroll: true });
+    if (resume) reel?.play().catch(() => {});
+  });
+  dlg.querySelector('[data-close]')!.addEventListener('click', shut);
+  play.addEventListener('click', toggle);
+  video.addEventListener('click', toggle);
+  mute.addEventListener('click', () => {
+    video.muted = !video.muted;
+    mute.setAttribute('aria-pressed', String(video.muted));
+  });
+  seek.addEventListener('input', () => {
+    video.currentTime = Number(seek.value);
+  });
+  const sync = () => {
+    dlg.classList.toggle('is-paused', video.paused);
+    play.setAttribute('aria-label', video.paused ? 'Play' : 'Pause');
+    awake();
+  };
+  video.addEventListener('playing', () => dlg.classList.add('is-on'));
+  video.addEventListener('play', sync);
+  video.addEventListener('pause', sync);
+  video.addEventListener('ended', () => window.setTimeout(() => dlg.open && video.ended && shut(), 700));
+  video.addEventListener('timeupdate', () => {
+    if (video.duration) seek.max = String(video.duration);
+    seek.value = String(video.currentTime);
+    seek.style.setProperty('--p', `${(video.currentTime / (video.duration || 38.5)) * 100}%`);
+    time.textContent = `0:${String(Math.floor(video.currentTime)).padStart(2, '0')}`;
+  });
+  dlg.addEventListener('pointermove', awake);
+  dlg.addEventListener('keydown', (e) => {
+    awake();
+    const on = (e.target as HTMLElement).closest('button, input');
+    if ((e.key === ' ' && !on) || e.key === 'k') {
+      e.preventDefault();
+      toggle();
+    } else if (e.key === 'm') mute.click();
+    else if ((e.key === 'ArrowRight' || e.key === 'ArrowLeft') && !(on instanceof HTMLInputElement)) {
+      video.currentTime += e.key === 'ArrowRight' ? 5 : -5;
+    }
   });
 </script>
+
+<style>
+  .reel-sec { padding: clamp(20px, 3vw, 56px) clamp(20px, 3vw, 56px) clamp(40px, 6vw, 96px); background: var(--ground); position: relative; z-index: 1; }
+  .reel { position: relative; overflow: hidden; border-radius: clamp(16px, 2.4vw, 32px); background: #b3202f; aspect-ratio: 16 / 9; }
+  .reel video { display: block; width: 100%; height: 100%; object-fit: cover; }
+  .reel__hit { position: absolute; inset: 0; display: grid; place-items: end start; padding: clamp(14px, 2vw, 28px); }
+  .reel__hit:focus-visible { outline-offset: -6px; border-radius: inherit; }
+  .reel__hit span, .reel__toggle {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    min-height: clamp(44px, 4vw, 56px);
+    border-radius: 999px;
+    background: #111114;
+    color: #fff;
+    font-size: clamp(0.9375rem, 0.85rem + 0.3vw, 1.0625rem);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .reel__hit span { padding: 0 clamp(18px, 2vw, 28px) 0 clamp(14px, 1.6vw, 22px); }
+  .reel__hit:hover span, .reel__toggle:hover { background: var(--rec); }
+  .reel__toggle { position: absolute; right: clamp(14px, 2vw, 28px); bottom: clamp(14px, 2vw, 28px); aspect-ratio: 1; }
+  .reel__toggle :global(.reel__pause), .reel__toggle[aria-pressed='true'] :global(.reel__play) { display: none; }
+  .reel__toggle[aria-pressed='true'] :global(.reel__pause) { display: block; }
+
+  .cinema {
+    width: 100vw;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    overflow: hidden;
+    background: var(--rec);
+    color: #fff;
+  }
+  .cinema::backdrop { background: var(--rec); }
+  .cinema.is-on { background: #111114; }
+  .cinema video { width: 100%; height: 100%; object-fit: contain; opacity: 0; }
+  .cinema.is-on video { opacity: 1; }
+  .cinema__bar {
+    position: absolute;
+    left: 50%;
+    bottom: calc(clamp(16px, 4vh, 36px) + env(safe-area-inset-bottom));
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: min(680px, calc(100% - 32px));
+    padding: 6px 8px;
+    border-radius: 999px;
+    background: #111114;
+    font-size: 0.9375rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    transform: translateX(-50%);
+  }
+  .cinema__bar button { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 999px; }
+  .cinema__bar button:hover { background: #2a2a33; }
+  .cinema__bar :focus-visible { outline-color: #6ba8ff; }
+  .cinema__bar :global(.i-play), .cinema.is-paused .cinema__bar :global(.i-pause) { display: none; }
+  .cinema.is-paused .cinema__bar :global(.i-play) { display: block; }
+  .cinema__bar [data-mute][aria-pressed='true'] { color: #ff7484; }
+  .cinema__bar span { min-width: 2.6em; text-align: right; padding-right: 4px; }
+  .cinema input {
+    --p: 0%;
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    margin: 0 4px;
+    appearance: none;
+    background: none;
+    cursor: pointer;
+  }
+  .cinema input::-webkit-slider-runnable-track { height: 5px; border-radius: 5px; background: linear-gradient(90deg, var(--rec) var(--p), #4b4b57 var(--p)); }
+  .cinema input::-moz-range-track { height: 5px; border-radius: 5px; background: linear-gradient(90deg, var(--rec) var(--p), #4b4b57 var(--p)); }
+  .cinema input::-webkit-slider-thumb { appearance: none; width: 17px; height: 17px; margin-top: -6px; border-radius: 17px; background: var(--rec); }
+  .cinema input::-moz-range-thumb { width: 17px; height: 17px; border: 0; border-radius: 17px; background: var(--rec); }
+  .cinema.is-idle { cursor: none; }
+  .cinema.is-idle .cinema__bar { opacity: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    .cinema { transition: background-color 0.5s; }
+    .cinema video { transition: opacity 0.45s; }
+    .cinema__bar { transition: opacity 0.3s; }
+  }
+  @media (max-width: 560px) {
+    .reel-sec { padding-inline: 0; }
+    /* Too small to sit on: the controls go under the picture. */
+    .reel { overflow: visible; border-radius: 0; aspect-ratio: auto; padding-bottom: 64px; background: none; }
+    .reel video { height: auto; aspect-ratio: 16 / 9; }
+    .reel__hit { padding: 0 20px; }
+    .reel__toggle { right: 20px; bottom: 0; }
+  }
+</style>

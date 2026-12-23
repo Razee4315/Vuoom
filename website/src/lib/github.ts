@@ -22,26 +22,26 @@ export interface Release {
 }
 
 const FALLBACK: Release = {
-  tag: 'v2.2.0',
-  version: '2.2.0',
-  name: 'Vuoom 2.2.0',
-  date: '2026-11-23T18:00:00Z',
+  tag: 'v2.8.4',
+  version: '2.8.4',
+  name: 'Vuoom 2.8.4',
+  date: '2026-12-12T18:00:00Z',
   body: '',
   url: SITE.latestUrl,
   exe: {
-    name: 'Vuoom_2.2.0_x64-setup.exe',
-    size: 8150000,
-    url: `${SITE.releasesUrl}/download/v2.2.0/Vuoom_2.2.0_x64-setup.exe`,
+    name: 'Vuoom_2.8.4_x64-setup.exe',
+    size: 8598323,
+    url: `${SITE.releasesUrl}/download/v2.8.4/Vuoom_2.8.4_x64-setup.exe`,
   },
   msi: {
-    name: 'Vuoom_2.2.0_x64_en-US.msi',
-    size: 11100000,
-    url: `${SITE.releasesUrl}/download/v2.2.0/Vuoom_2.2.0_x64_en-US.msi`,
+    name: 'Vuoom_2.8.4_x64_en-US.msi',
+    size: 11848909,
+    url: `${SITE.releasesUrl}/download/v2.8.4/Vuoom_2.8.4_x64_en-US.msi`,
   },
   dmg: {
-    name: 'Vuoom_2.2.0_aarch64.dmg',
-    size: 10900000,
-    url: `${SITE.releasesUrl}/download/v2.2.0/Vuoom_2.2.0_aarch64.dmg`,
+    name: 'Vuoom_2.8.4_aarch64.dmg',
+    size: 9751757,
+    url: `${SITE.releasesUrl}/download/v2.8.4/Vuoom_2.8.4_aarch64.dmg`,
   },
 };
 

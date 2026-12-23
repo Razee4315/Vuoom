@@ -1,0 +1,16 @@
+---
+// The wordmark as a static drawing: the poster before the canvas takes over, and the footer.
+import { layoutWord } from '../take/word';
+
+interface Props {
+  width?: number;
+  height?: number;
+  class?: string;
+}
+const { width = 1360, height = 460, class: cls } = Astro.props;
+const w = layoutWord(width * 2, height, { x0: 2, y0: 2, x1: width - 2, y1: height - 2 }, [1, 1, 1, 1, 1]);
+---
+<svg class={cls} viewBox={`0 0 ${width} ${height}`} aria-hidden="true" focusable="false" style="overflow:visible">
+  <path d={w.d} fill="none" stroke="currentColor" stroke-width={w.stroke} stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx={w.dot.x} cy={w.dot.y} r={w.dot.r} fill="var(--rec)" />
+</svg>

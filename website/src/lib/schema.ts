@@ -23,7 +23,7 @@ export async function softwareApp() {
     isAccessibleForFree: true,
     url: absolute('/'),
     image: absolute('/og/home.png'),
-    screenshot: absolute('/media/demo-poster.jpg'),
+    screenshot: absolute('/media/vuoom-film.jpg'),
     codeRepository: SITE.repoUrl,
     author: { '@type': 'Person', name: SITE.author, url: SITE.authorUrl },
     publisher: { '@id': `${absolute('/')}#org` },

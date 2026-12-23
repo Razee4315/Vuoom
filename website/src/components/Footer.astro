@@ -1,185 +1,159 @@
 ---
-// Studio footer: compact 4-column sitemap, platform links, and the signature VUOOM● display mark.
+// The last card. It closes every page the way the homepage scenes hand over to each other:
+// a dark sheet with round shoulders, one line, the links, and the wordmark standing up.
 import { FOOTER, MORE_BY, SITE, url } from '../lib/site';
+import { layoutWord } from '../take/word';
+import * as P from '../take/palette';
 import type { Release } from '../lib/github';
 
 interface Props {
   release: Release;
-  compact?: boolean;
 }
-const { release, compact = false } = Astro.props;
+const { release } = Astro.props;
 const year = new Date().getFullYear();
 const cols = FOOTER.filter((c) => c.title !== 'Legal');
 const legal = FOOTER.find((c) => c.title === 'Legal')?.links ?? [];
+const out = (href: string) => (/^https?:/.test(href) ? { rel: 'noopener' } : {});
+
+// First drawing, for before the script runs. src/scripts/footword.ts fits it to the page.
+const W = 1360;
+const H = 330;
+const word = layoutWord(1440, 900, { x0: 1, y0: H * 0.12, x1: W - 1, y1: H - 1 }, [1, 1, 1, 1, 1]);
+const chips: Record<string, { fill: string; href: string }> = {
+  zoom: { fill: P.BLUE, href: '/features/auto-zoom/' },
+  pointer: { fill: '#8d8d9c', href: '/features/auto-zoom/' },
+  voice: { fill: P.MINT, href: '/features/captions/' },
+  cut: { fill: P.YELLOW, href: '/features/editor/' },
+  export: { fill: P.CORAL, href: '/features/gif-export/' },
+};
 ---
-{compact ? (
-  <footer class="foot foot--compact">
-    <nav class="wrap" aria-label="Footer">
-      <span>© {year} Vuoom</span>
-      <a href={url('/faq/')}>FAQ</a>
-      <a href={url('/press/')}>Press kit</a>
-      <a href={SITE.repoUrl} rel="noopener">GitHub</a>
-      {legal.map((l) => <a href={url(l.href)}>{l.label}</a>)}
-    </nav>
-  </footer>
-) : (
 <footer class="foot">
-  <div class="foot__rule" aria-hidden="true"></div>
-  <div class="wrap">
+  <div class="foot__top">
+    <div class="foot__say">
+      <p>Now make<br />yours.</p>
+      <a class="foot__dl" href={url('/download/')}>Download free</a>
+    </div>
     <nav class="foot__cols" aria-label="Footer">
       {cols.map((col) => (
         <div>
-          <h2 class="foot__title mono">{col.title}</h2>
+          <h2>{col.title}</h2>
           <ul role="list">
-            {col.links.map((l) => (
-              <li>
-                <a class="foot__link" href={url(l.href)} {...(/^https?:/.test(l.href) ? { rel: 'noopener' } : {})}>
-                  {l.label}
-                </a>
-              </li>
-            ))}
+            {col.links.map((l) => <li><a href={url(l.href)} {...out(l.href)}>{l.label}</a></li>)}
           </ul>
         </div>
       ))}
     </nav>
   </div>
 
-  <div class="wrap foot__more">
-    <span>More by {SITE.author}:</span>
-    {MORE_BY.map((l) => (
-      <a class="foot__link" href={l.href} rel="noopener">{l.label}</a>
+  <svg class="foot__word" viewBox={`0 0 ${W} ${H}`} aria-hidden="true" focusable="false" data-footword>
+    <path d={word.d} fill="none" stroke="currentColor" stroke-width={word.stroke} stroke-linecap="round" stroke-linejoin="round" />
+    {word.slots.filter((s) => !s.r).map((s) => (
+      <a href={url(chips[s.id].href)} tabindex="-1"><rect data-chip={s.id} x={s.x - word.stroke * 0.31} y={s.y - word.stroke * 0.2} width={word.stroke * 0.62} height={word.stroke * 0.4} rx={word.stroke * 0.08} fill={chips[s.id].fill} /></a>
     ))}
-  </div>
+    <circle cx={word.dot.x} cy={word.dot.y} r={word.dot.r} fill={P.RED} />
+  </svg>
 
-  <div class="wrap foot__base">
-    <span>© {year} Vuoom · Apache-2.0 · v{release.version} · Windows 10/11 &amp; macOS 14+</span>
-    <span class="foot__legal">
-      {legal.map((l) => (
-        <a class="foot__link" href={url(l.href)}>{l.label}</a>
-      ))}
-    </span>
+  <div class="foot__row">
+    <span>© {year} Vuoom {release.version}</span>
+    <nav aria-label="Legal">{legal.map((l) => <a href={url(l.href)}>{l.label}</a>)}</nav>
+    <nav class="foot__by" aria-label={`More by ${SITE.author}`}>
+      <span>More by {SITE.author}</span>
+      {MORE_BY.map((l) => <a href={l.href} rel="noopener">{l.label}</a>)}
+    </nav>
+    <button type="button" data-theme-toggle><span data-theme-label>Dark</span></button>
   </div>
-
-  <p class="foot__mark" aria-hidden="true">
-    <span class="foot__word">VUOOM</span><span class="foot__dot"></span>
-  </p>
 </footer>
-)}
+
+<script>
+  import { initFootword } from '../scripts/footword';
+  const svg = document.querySelector<SVGSVGElement>('[data-footword]');
+  if (svg) initFootword(svg);
+</script>
 
 <style>
   .foot {
+    --edge: clamp(20px, 3vw, 56px);
     position: relative;
-    z-index: 1;
-    background: var(--ground-sunk);
-    padding-top: var(--s-8);
-    overflow: hidden;
-    border-top: var(--hair) solid var(--rule);
+    z-index: 2;
+    padding: clamp(40px, 5.4vw, 88px) var(--edge) clamp(20px, 2vw, 32px);
+    border-radius: clamp(28px, 3.1vw, 52px) clamp(28px, 3.1vw, 52px) 0 0;
+    background: #111114;
+    color: #fff;
+    letter-spacing: -0.015em;
   }
-  .foot--compact {
-    padding-block: var(--s-7);
-    color: var(--ink-2);
-    font-size: var(--step--1);
+  /* On the dark theme the page is already that black, so the card lifts off it. */
+  :global([data-theme='dark']) .foot { background: #1f1f26; }
+
+  .foot__top { display: grid; grid-template-columns: 34% 1fr; align-items: start; }
+  .foot__say p {
+    font-size: clamp(2.75rem, 1rem + 5.1vw, 6.5rem);
+    font-weight: 600;
+    line-height: 0.92;
+    letter-spacing: -0.06em;
+    text-wrap: initial;
   }
-  .foot--compact nav {
+  .foot__dl {
+    display: inline-flex;
+    align-items: center;
+    min-height: 56px;
+    margin-top: clamp(20px, 2.4vw, 36px);
+    padding: 0 28px;
+    border-radius: 999px;
+    background: #fff;
+    color: #111114;
+    font-size: 1.0625rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+  .foot__dl:hover { background: var(--rec); color: #fff; }
+  .foot__dl:active { transform: scale(0.97); }
+
+  .foot__cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 36px 24px; padding-top: 0.7em; }
+  .foot__cols h2 { margin-bottom: 10px; font-size: 1rem; font-weight: 600; }
+  .foot__cols a { display: inline-block; padding-block: 5px; color: #b9b9c4; }
+  .foot__cols a:hover { color: #fff; }
+
+  .foot__word {
+    display: block;
+    width: 100%;
+    height: clamp(140px, 25vw, 420px);
+    margin-top: clamp(28px, 4vw, 72px);
+    overflow: visible;
+  }
+  .foot__word a { cursor: pointer; }
+  .foot__word rect { transform-box: fill-box; transform-origin: center; }
+  .foot__word a:hover rect { transform: scale(1.5); }
+
+  .foot__row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: center;
-    gap: var(--s-3) var(--s-5);
+    gap: 2px 24px;
+    margin-top: clamp(20px, 2.2vw, 36px);
+    color: #9a9aa7;
+    font-size: 0.9375rem;
   }
-  .foot--compact a { display: inline-flex; align-items: center; min-height: var(--s-6); }
-  .foot--compact a:hover { color: var(--ink); text-decoration: underline; }
-  @media (min-width: 760px) {
-    .foot--compact span { margin-right: auto; }
+  .foot__row nav { display: flex; flex-wrap: wrap; gap: 0 18px; }
+  .foot__row a { padding-block: 6px; }
+  .foot__row a:hover, .foot__row button:hover { color: #fff; }
+  .foot__by { margin-left: auto; }
+  .foot__by span { padding-block: 6px; }
+  .foot__row button { min-height: 34px; padding: 0 14px; border-radius: 999px; box-shadow: inset 0 0 0 1.5px #4b4b57; color: #fff; }
+  .foot__row button:hover { box-shadow: inset 0 0 0 1.5px #fff; }
+  .foot :focus-visible { outline-color: #6ba8ff; }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .foot a, .foot button { transition: color 0.15s, background-color 0.18s, box-shadow 0.15s, transform 0.12s; }
+    .foot__word rect { transition: transform 0.35s cubic-bezier(0.16, 1, 0.3, 1); }
   }
-  @media (max-width: 759px) {
-    .foot--compact nav { display: grid; grid-template-columns: repeat(3, auto); text-align: center; }
-    .foot--compact span { grid-column: 1 / -1; }
-    .foot--compact a { justify-content: center; }
+  @media (max-width: 1000px) {
+    .foot__top { grid-template-columns: 1fr; gap: 44px; }
+    .foot__by { margin-left: 0; }
   }
-  .foot__rule {
-    position: absolute;
-    top: 0;
-    left: 15%;
-    right: 15%;
-    height: 1px;
-    background: linear-gradient(90deg, transparent, var(--tungsten), transparent);
-    opacity: 0.45;
-  }
-  .foot__cols {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: var(--s-7) var(--col-gap);
-  }
-  .foot__title {
-    font-size: 0.75rem;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--tungsten);
-    margin-bottom: var(--s-4);
-    font-weight: 500;
-  }
-  .foot__cols li + li {
-    margin-top: var(--s-2);
-  }
-  .foot__link {
-    color: var(--ink-2);
-    font-size: 0.875rem;
-    transition: color var(--dur-hover) var(--ease-studio);
-  }
-  .foot__link:hover {
-    color: var(--ink);
-  }
-  .foot__more {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--s-2) var(--s-5);
-    padding-top: var(--s-7);
-    font-size: 0.8125rem;
-    color: var(--ink-3);
-  }
-  .foot__base {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-between;
-    gap: var(--s-3) var(--s-6);
-    padding-block: var(--s-6) 0;
-    font-size: 0.8125rem;
-    color: var(--ink-3);
-  }
-  .foot__legal {
-    display: flex;
-    gap: var(--s-5);
-  }
-  .foot__mark {
-    display: flex;
-    align-items: flex-start;
-    justify-content: center;
-    margin-top: var(--s-7);
-    margin-bottom: -0.22em;
-    line-height: 0.8;
-    font-family: var(--font-display);
-    font-weight: 700;
-    font-size: clamp(3.75rem, 17vw, 15rem);
-    letter-spacing: -0.06em;
-    color: var(--ink);
-    opacity: 0.92;
-    user-select: none;
-    white-space: nowrap;
-  }
-  .foot__dot {
-    width: 0.19em;
-    height: 0.19em;
-    margin-top: 0.03em;
-    margin-left: 0.025em;
-    border-radius: var(--r-pill);
-    background: var(--rec);
-    box-shadow: 0 0 0.35em var(--rec-glow);
-    flex: none;
-  }
-  @media (max-width: 720px) {
-    .foot__cols {
-      grid-template-columns: 1fr 1fr;
-    }
+  @media (max-width: 640px) {
+    .foot__cols { grid-template-columns: 1fr 1fr; }
+    .foot__word { height: clamp(130px, 42vw, 260px); }
+    .foot__row nav, .foot__row > span { width: 100%; }
+    .foot__row button { margin-top: 10px; }
   }
 </style>

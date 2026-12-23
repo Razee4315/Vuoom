@@ -4,29 +4,36 @@ interface Props { items: QA[]; }
 const { items } = Astro.props;
 ---
 <div class="faq">
-  {items.map((it, index) => (
+  {items.map((it) => (
     <details class="faq__item" data-faq data-reveal>
-      <summary class="faq__q"><span class="faq__number mono" aria-hidden="true">{String(index + 1).padStart(2, '0')}</span><span class="faq__question">{it.q}</span><span class="faq__icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 10h12"/><path class="faq__vertical" d="M10 4v12"/></svg></span></summary>
+      <summary class="faq__q"><span class="faq__question">{it.q}</span><span class="faq__icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 10h12"/><path class="faq__vertical" d="M10 4v12"/></svg></span></summary>
       <div class="faq__answer"><p class="faq__a">{it.a}</p></div>
     </details>
   ))}
 </div>
 <style>
-  .faq__item { position:relative; isolation:isolate; border-top:var(--hair) solid var(--rule); padding-inline:var(--s-3); }
-  .faq__item:last-child { border-bottom:var(--hair) solid var(--rule); }
-  .faq__item::before { content:''; position:absolute; inset:0; z-index:-1; background:var(--wash); opacity:0; transition:opacity 250ms; }
-  .faq__item[open]::before,.faq__item:hover::before { opacity:1; }
-  .faq__q { list-style:none; display:flex; align-items:center; gap:var(--s-4); padding-block:var(--s-5); font-size:var(--step-1); font-weight:500; letter-spacing:var(--track-sub); line-height:var(--lh-sub); cursor:pointer; border-radius:var(--r-ui); }
-  .faq__q::-webkit-details-marker { display:none; }
-  .faq__question { flex:1; }
-  .faq__number { color:var(--ink-3); font-size:10px; letter-spacing:.04em; }
-  .faq__icon { flex:none; width:32px; height:32px; display:grid; place-items:center; border-radius:50%; background:var(--wash); color:var(--ink); transition:transform 280ms var(--ease-out); }
-  .faq__vertical { transform-origin:10px 10px; transition:transform 280ms var(--ease-out),opacity 180ms; }
-  .faq__item[data-expanded=true] .faq__vertical,.faq__item[open]:not([data-expanded]) .faq__vertical { opacity:0; transform:rotate(90deg); }
-  .faq__item[data-expanded=true] .faq__icon,.faq__item[open]:not([data-expanded]) .faq__icon { background:var(--rec); color:var(--on-rec); transform:rotate(180deg); }
-  .faq__q:hover .faq__icon { transform:rotate(90deg); }
-  .faq__a { color:var(--ink-2); max-width:62ch; padding:0 var(--s-7) var(--s-5) 30px; font-size:var(--step-0); line-height:1.8; }
-  @media(max-width:560px) { .faq__q { gap:var(--s-3); font-size:17px; } .faq__a { padding-inline:var(--s-5) var(--s-2); font-size:14px; } .faq__item { padding-inline:var(--s-2); } }
+  .faq__item { border-top: 1px solid var(--rule); }
+  .faq__item:last-child { border-bottom: 1px solid var(--rule); }
+  .faq__q {
+    display: flex;
+    align-items: center;
+    gap: var(--s-4);
+    padding-block: 20px;
+    list-style: none;
+    font-size: clamp(1.125rem, 1rem + 0.5vw, 1.375rem);
+    font-weight: 600;
+    line-height: 1.25;
+    letter-spacing: -0.03em;
+    cursor: pointer;
+  }
+  .faq__q::-webkit-details-marker { display: none; }
+  .faq__question { flex: 1; }
+  .faq__icon { flex: none; }
+  .faq__icon svg { width: 24px; height: 24px; stroke-width: 2; }
+  .faq__vertical { transform-origin: 10px 10px; transition: transform 280ms var(--ease-out); }
+  .faq__item[data-expanded='true'] .faq__vertical,
+  .faq__item[open]:not([data-expanded]) .faq__vertical { transform: rotate(90deg); }
+  .faq__a { max-width: 60ch; padding: 0 40px 24px 0; color: var(--ink-2); }
 </style>
 <script>
   const reduce = window.matchMedia('(prefers-reduced-motion: reduce)');

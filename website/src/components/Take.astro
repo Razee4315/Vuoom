@@ -1,0 +1,274 @@
+---
+// The homepage. A poster, six scenes and the editor. See src/take/journey.ts for the moving parts.
+import Wordmark from './Wordmark.astro';
+import Icon from './Icon.astro';
+import { url } from '../lib/site';
+import { mb, type Release } from '../lib/github';
+
+interface Props {
+  release: Release;
+}
+const { release } = Astro.props;
+
+const SCENES = [
+  { title: 'Press record.', line: 'A region, a window or the whole screen.', href: '/guide/', link: 'How it works', bg: '#e8283f', tone: 'light' },
+  { title: 'Click. It zooms.', line: 'The camera follows your clicks. Try it on this window.', href: '/features/auto-zoom/', link: 'Auto-zoom', bg: '#1a6ff0', tone: 'light' },
+  { title: 'Shaky hand. Smooth pointer.', line: 'Vuoom redraws your pointer, without the jitter.', href: '/features/auto-zoom/', link: 'The pointer', bg: '#2a2a33', tone: 'light' },
+  { title: 'Hiss out. Captions in.', line: 'Cleaned and captioned on your own computer.', href: '/features/captions/', link: 'Captions', bg: '#9ce8bf', tone: 'dark' },
+  { title: 'Cut the boring bits.', line: 'Snip the ums. Skim the waiting.', href: '/features/editor/', link: 'The editor', bg: '#ffc72e', tone: 'dark' },
+  { title: 'Ducks under 10 MB.', line: 'Set a limit and your GIF or WebP fits it. MP4 goes up to 4K.', href: '/features/gif-export/', link: 'Export', bg: '#ff7a55', tone: 'dark' },
+];
+const END = SCENES.length + 1;
+const caps = ['record', undefined, undefined, undefined, undefined, 'export'];
+---
+<div class="take" data-take style="--grow:90; --hold:24; --tuck:90">
+  {SCENES.map((s, i) => (
+    <section class:list={['part', i === 0 && 'part--first', i === SCENES.length - 1 && 'part--last']} data-part={i + 1} style={`z-index:${i + 1}`}>
+      <div class="stage" data-screen style={i ? `background:${s.bg}` : undefined}>
+        <canvas aria-hidden="true"></canvas>
+        {i === 0 && (
+          <>
+            <Wordmark class="take__poster" />
+            <div class="cap cap--home" data-cap="home" data-stop-link="0">
+              <h1>Screen recordings that zoom where it matters.</h1>
+              <div class="cap__act">
+                <a class="pill" href={url('/download/')}>Download free</a>
+                <a class="pill pill--film" href={url('/media/vuoom-film.mp4')} data-open-film aria-haspopup="dialog"><i aria-hidden="true"></i>Watch the film</a>
+              </div>
+            </div>
+          </>
+        )}
+        <div class="cap" data-cap={caps[i]} data-stop-link={i + 1} style={`color:${s.tone === 'light' ? '#fff' : '#111114'}`}>
+          <h2 class="visually-hidden">{s.title}</h2>
+          <p>{s.line} <a href={url(s.href)}>{s.link}</a></p>
+        </div>
+        {i === SCENES.length - 1 && (
+          <div class="cap cap--end" data-cap="end" data-stop-link={END}>
+            {/* Becomes "That was a recording" once there really is one: see roll() in journey.ts. */}
+            <h2 data-end-title>This page is a recording.</h2>
+            <p data-end-line>Six scenes on one timeline, in the real editor.</p>
+            <div class="cap__get">
+              <a class="pill" href={release.exe?.url ?? url('/download/')} data-dl="exe">
+                <Icon name="windows" size={18} /> Windows <small data-dl-size="exe">{mb(release.exe?.size)}</small>
+              </a>
+              <a class="pill" href={release.dmg?.url ?? url('/download/')} data-dl="dmg">
+                <Icon name="apple" size={18} /> macOS <small data-dl-size="dmg">{mb(release.dmg?.size)}</small>
+              </a>
+            </div>
+            <p class="cap__fine">Free. No account, no watermark. <span data-end-note></span></p>
+          </div>
+        )}
+      </div>
+    </section>
+  ))}
+
+  <nav class="rail" aria-label="Scenes" data-rail data-probe>
+    <span class="rail__rec" aria-hidden="true"><i></i><span data-take-time>0:00</span></span>
+    {['Start', ...SCENES.map((s) => s.title), 'The end'].map((t, i) => (
+      <button type="button" data-go={i} aria-label={t} title={t}><i></i></button>
+    ))}
+  </nav>
+</div>
+
+<script>
+  import { initTake } from '../take/journey';
+  const root = document.querySelector<HTMLElement>('[data-take]');
+  if (root) initTake(root);
+</script>
+
+<style>
+  .take { position: relative; isolation: isolate; }
+
+  /* Each screen rests for --hold, then the next one slides up over it. The overlap is the
+     negative margin; the browser does the moving. */
+  .part {
+    position: relative;
+    height: calc((200 + var(--hold)) * 1svh);
+    margin-top: -100svh;
+    pointer-events: none;
+  }
+  .part--first { height: calc((200 + var(--grow) + var(--hold)) * 1svh); margin-top: 0; }
+  .part--last { height: calc((116 + var(--hold) + var(--tuck)) * 1svh); }
+  .stage {
+    position: sticky;
+    top: 0;
+    height: 100svh;
+    overflow: clip;
+    background: var(--ground);
+    pointer-events: auto;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    touch-action: pan-y;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .part--first canvas { cursor: zoom-in; }
+  .part:nth-of-type(2) canvas { cursor: zoom-in; }
+
+  /* Shown until the canvas is live, and for good without JavaScript. */
+  .take :global(.take__poster) { position: absolute; inset: 13% 3% 24%; width: 94%; height: auto; }
+  :global(.js) .take :global(.take__poster) { display: none; }
+  :global(.js) .take:not(.is-live) .part--first .stage { background: var(--rec); }
+
+  /* ---------- Lower third ---------- */
+  .cap {
+    --m: clamp(24px, 3vw, 56px);
+    position: absolute;
+    left: var(--m);
+    right: var(--m);
+    bottom: clamp(24px, 4.4svh, 44px);
+    pointer-events: none;
+    font-size: clamp(1rem, 0.9rem + 0.35vw, 1.25rem);
+    line-height: 1.35;
+    letter-spacing: -0.015em;
+  }
+  :global(.js) .cap[data-cap] { opacity: 0; }
+  .cap p { max-width: 44ch; }
+  .cap a { pointer-events: auto; }
+  .cap.is-off a { pointer-events: none; }
+  .cap p a {
+    text-decoration: underline;
+    text-decoration-thickness: 1.5px;
+    text-underline-offset: 0.22em;
+    white-space: nowrap;
+  }
+  .cap p a:hover { text-decoration-thickness: 3px; }
+
+  .cap--home {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 32px;
+    color: var(--ink);
+  }
+  .cap h1 {
+    max-width: 14em;
+    font-size: clamp(1.625rem, 1.1rem + 1.5vw, 2.75rem);
+    font-weight: 600;
+    line-height: 1.04;
+    letter-spacing: -0.045em;
+    text-wrap: balance;
+  }
+  .cap__act { display: flex; align-items: center; gap: 10px; }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    min-height: 56px;
+    padding: 0 28px;
+    border-radius: 999px;
+    background: var(--ink);
+    color: var(--ground);
+    font-size: 1.0625rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    white-space: nowrap;
+  }
+  .pill small { font-size: 0.875rem; font-weight: 500; opacity: 0.66; letter-spacing: 0; }
+  .pill:hover { background: var(--rec); color: #fff; }
+  .pill:active { transform: scale(0.97); }
+  .pill--film { background: none; color: var(--ink); box-shadow: inset 0 0 0 2px var(--rule-strong); }
+  .pill--film i { width: 12px; height: 12px; border-radius: 12px; background: var(--rec); }
+  .pill--film:hover { box-shadow: none; }
+  .pill--film:hover i { background: #fff; }
+  @media (prefers-reduced-motion: no-preference) {
+    .pill { transition: background-color 0.18s, color 0.18s, box-shadow 0.18s, transform 0.12s; }
+  }
+
+  .cap--end {
+    top: 0;
+    right: auto;
+    bottom: 0;
+    width: min(27vw, 430px);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: flex-start;
+    gap: 22px;
+    color: var(--ink);
+  }
+  .cap--end h2 {
+    font-size: clamp(2.5rem, 1rem + 4vw, 5.25rem);
+    font-weight: 600;
+    line-height: 0.94;
+    letter-spacing: -0.055em;
+  }
+  .cap__get { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+  .cap--end .cap__fine { font-size: 0.9375rem; color: var(--ink-2); max-width: 30ch; }
+
+  /* ---------- Rail ---------- */
+  .rail {
+    position: fixed;
+    z-index: 20;
+    right: clamp(24px, 3vw, 56px);
+    bottom: clamp(20px, 4svh, 40px);
+    display: flex;
+    align-items: center;
+    color: #fff;
+    font-size: 0.9375rem;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .rail.is-on, .rail:focus-within { opacity: 1; pointer-events: auto; }
+  .rail[data-tone='dark'] { color: #111114; }
+  .rail__rec { display: inline-flex; align-items: center; gap: 8px; margin-right: 14px; min-width: 4.2em; }
+  .rail__rec i { width: 9px; height: 9px; border-radius: 9px; background: currentColor; }
+  .rail button { display: grid; place-items: center; width: 24px; height: 32px; padding: 0; }
+  .rail button i { display: block; width: 8px; height: 8px; border-radius: 8px; background: currentColor; opacity: 0.42; }
+  .rail button:hover i { opacity: 1; }
+  .rail button[aria-current] { width: 48px; }
+  .rail button[aria-current] i { width: 36px; opacity: 1; }
+  @media (prefers-reduced-motion: no-preference) {
+    .rail { transition: opacity 0.25s; }
+    .rail button, .rail button i { transition: width 0.35s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s; }
+  }
+  :global(html:not(.js)) .rail { display: none; }
+
+  /* ---------- Portrait ---------- */
+  @media (max-aspect-ratio: 100/112) {
+    .cap { --m: 20px; bottom: calc(66px + env(safe-area-inset-bottom)); font-size: 1.0625rem; }
+    .cap--home { flex-direction: column; align-items: flex-start; gap: 22px; bottom: calc(28px + env(safe-area-inset-bottom)); }
+    .cap h1 { font-size: clamp(1.75rem, 8vw, 3.25rem); }
+    .cap__act { width: 100%; }
+    .cap__act .pill { flex: 1; padding: 0 14px; }
+    .rail { left: 20px; right: 20px; bottom: calc(20px + env(safe-area-inset-bottom)); }
+    .rail__rec { margin-right: auto; }
+    .cap--end { top: auto; bottom: calc(28px + env(safe-area-inset-bottom)); width: auto; right: 20px; gap: 14px; }
+    .cap--end h2 { font-size: clamp(2.5rem, 12vw, 5rem); }
+    .cap__get { width: 100%; }
+    .cap__get .pill { flex: 1; padding: 0 16px; }
+  }
+
+  /* ---------- Short windows, mostly phones on their side ---------- */
+  @media (min-aspect-ratio: 100/112) and (max-height: 560px) {
+    .cap { font-size: 0.9375rem; bottom: 18px; }
+    .cap h1 { font-size: 1.375rem; }
+    .pill { min-height: 44px; padding: 0 20px; font-size: 0.9375rem; }
+    .rail { bottom: 12px; }
+    .rail__rec { display: none; }
+    .cap--end { top: 60px; bottom: 12px; gap: 10px; }
+    .cap--end h2 { font-size: 1.875rem; }
+    .cap--end .cap__fine { display: none; }
+    .cap__get { gap: 6px; }
+  }
+
+  /* ---------- Without JavaScript: a plain, complete page ---------- */
+  :global(html:not(.js)) .part { height: auto; margin: 0; pointer-events: auto; }
+  :global(html:not(.js)) .stage { position: static; height: auto; padding: 48px 24px; }
+  :global(html:not(.js)) .part--first .stage { padding-top: 96px; }
+  :global(html:not(.js)) canvas { display: none; }
+  :global(html:not(.js)) .take :global(.take__poster) { position: static; width: 100%; }
+  :global(html:not(.js)) .cap { position: static; width: auto; margin-top: 32px; }
+  :global(html:not(.js)) .cap[data-cap='record'] { color: var(--ink) !important; }
+  :global(html:not(.js)) .cap .visually-hidden { position: static !important; width: auto; height: auto; clip: auto; margin: 0; font-size: 2.5rem; font-weight: 600; letter-spacing: -0.05em; }
+</style>

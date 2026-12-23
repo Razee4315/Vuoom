@@ -161,3 +161,14 @@ Smaller type, buttons and section spacing bring the feature links closer to the 
 ## 2026-12-12 · ADR-025 · Full-screen hero and single recording
 
 Keep the compact typography and scrolling header from ADR-024. The keyboard spans the viewport and feature content starts below it. The single browser clip doubles as the frame preview. Detailed copy stays on the feature pages, with the narrated demo on the captions page.
+
+## 2026-12-23 · ADR-026 · The poster
+
+The Tungsten Darkroom site is replaced by the design in `02-design.md`. Its artwork, documents, demo
+videos and generator scripts are removed; git history has them. GSAP is gone too: scenes are drawn on
+canvas and the few page reveals use the browser's own animation.
+
+## 2026-12-23 · ADR-027 · Scroll like a page
+
+The first build of the poster flew a camera into the letters on scroll. The owner found it dizzying.
+Scenes now slide over each other with native scrolling, and the camera is gone.

@@ -1,0 +1,31 @@
+---
+// A homepage scene, reused on its own. The words in it are drawn, so give it a label.
+import * as P from '../take/palette';
+import type { SceneId } from '../take/scenes/types';
+
+interface Props {
+  id: SceneId;
+  label: string;
+  fit?: 'band' | 'card';
+  class?: string;
+}
+const { id, label, fit = 'card', class: cls } = Astro.props;
+const COLOR: Record<SceneId, string> = {
+  record: P.RED,
+  zoom: P.BLUE,
+  pointer: P.COAL,
+  voice: P.MINT,
+  cut: P.YELLOW,
+  export: P.CORAL,
+};
+---
+<canvas class:list={['scene', cls]} data-scene={id} data-fit={fit} role="img" aria-label={label} style={`background:${COLOR[id]}`}></canvas>
+
+<script>
+  import { initSolo } from '../take/solo';
+  document.querySelectorAll<HTMLCanvasElement>('canvas[data-scene]').forEach(initSolo);
+</script>
+
+<style>
+  .scene { display: block; width: 100%; height: 100%; max-width: none; }
+</style>

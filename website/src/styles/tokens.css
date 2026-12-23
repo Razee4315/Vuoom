@@ -1,83 +1,45 @@
-/* Vuoom website design tokens: Tungsten Darkroom (default) & Daylight Archival Studio.
-   Zero purple anywhere. Everything in components resolves to one of these tokens. */
+/* Vuoom website design tokens. Black, white and the record light; colour belongs to the scenes
+   (src/take/palette.ts). Everything in components resolves to one of these tokens. */
 :root {
   color-scheme: dark light;
 
-  /* Tungsten Darkroom (primary signature dark) */
-  --ground: #110f0e;
-  --ground-sunk: #0b0a09;
-  --ground-well: #171412;
-  --ground-raised: #221e1a;
-  --ground-glass: rgb(23 20 18 / 0.76);
-  --ground-glass-strong: rgb(23 20 18 / 0.9);
-  --ink: #f6efe5;
-  --ink-2: #bfb2a5;
-  --ink-3: #8c8075;
-  --rule: rgb(246 223 191 / 0.14);
-  --rule-strong: rgb(246 223 191 / 0.24);
-  --rim: rgb(255 229 189 / 0.28);
-  --wash: rgb(246 223 191 / 0.06);
-  --wash-strong: rgb(246 223 191 / 0.11);
+  /* Dark */
+  --ground: #111114;
+  --ground-well: #1b1b20;
+  --ground-raised: #232329;
+  --ink: #f3f3f5;
+  --ink-2: #b4b4bd;
+  --ink-3: #8d8d98;
+  --rule: rgb(255 255 255 / 0.13);
+  --rule-strong: rgb(255 255 255 / 0.24);
+  --wash: rgb(255 255 255 / 0.06);
 
-  --rec: #e5484d;
-  --rec-fill: #c62f38;
-  --rec-ink: #ff8589;
-  --rec-glow: rgb(229 72 77 / 0.35);
-  --on-rec: #fff9f3;
-
-  --tungsten: #e4a45f;
-  --tungsten-soft: rgb(228 164 95 / 0.16);
-  --tungsten-glow: rgb(228 164 95 / 0.22);
-  --emerald: #4fb37f;
-  --emerald-soft: rgb(79 179 127 / 0.16);
-  --focus-ring: #ffc680;
-  --grain: 0.032;
-
-  /* Demo player */
-  --film-ground: #010101;
-  --film-edge: #747371;
-  --film-mask: rgb(0 0 0 / 0.78);
-  --shadow-island: inset 0 1px 0 var(--rim);
-
-  /* Keyboard hero, matched to the two keyboard photographs */
-  --keys-paper: #070708;
-  --keys-ink: #f8f7f5;
-  --keys-body: #c0bfbc;
-  --keys-margin: 6vw;
-  --keys-display: clamp(3.25rem, 5.6vw, 5.75rem);
-  --keys-copy: clamp(0.975rem, 1.2vw, 1.125rem);
-  --keys-tracking: -0.056em;
-
-  /* Nav & Elevation */
-  --nav-glass: rgb(20 17 15 / 0.78);
-  --nav-rule: rgb(246 223 191 / 0.16);
-  --nav-shadow: 0 18px 48px -18px rgb(0 0 0 / 0.65), inset 0 1px 0 var(--rim);
-  --shadow-stage: 0 36px 96px -24px rgb(0 0 0 / 0.68), 0 8px 24px -8px rgb(0 0 0 / 0.45);
-  --shadow-card: 0 20px 50px -20px rgb(0 0 0 / 0.58), inset 0 1px 0 var(--rim);
-
+  --rec: #e8283f;
+  --rec-ink: #ff7484;
+  --on-rec: #ffffff;
+  --focus-ring: #6ba8ff;
   /* Type */
-  --font-display: 'Bricolage Grotesque Variable', ui-sans-serif, 'Segoe UI', system-ui, sans-serif;
+  --font-display: 'Geist Variable', ui-sans-serif, 'Segoe UI', system-ui, sans-serif;
   --font-text: 'Geist Variable', ui-sans-serif, 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'Geist Mono Variable', ui-monospace, 'Cascadia Mono', Consolas, monospace;
 
   --step--1: clamp(0.8125rem, 0.79rem + 0.1vw, 0.875rem);
-  --step-0: clamp(0.9375rem, 0.9rem + 0.1vw, 1rem);
+  --step-0: clamp(1rem, 0.95rem + 0.15vw, 1.0625rem);
   --step-1: clamp(1.0625rem, 1rem + 0.25vw, 1.25rem);
   --step-2: clamp(1.375rem, 1.15rem + 0.8vw, 1.875rem);
-  --step-3: clamp(1.625rem, 1.3rem + 1.4vw, 2.5rem);
-  --step-4: clamp(1.875rem, 1.4rem + 2vw, 3rem);
+  --step-3: clamp(1.75rem, 1.2rem + 1.9vw, 3rem);
+  --step-4: clamp(2.25rem, 1.2rem + 3.6vw, 4.5rem);
   --step-5: clamp(2.5rem, 1.4rem + 4.5vw, 5rem);
   --step-6: clamp(2.75rem, 1.4rem + 5vw, 5.5rem);
 
-  --track-display: -0.038em;
-  --track-heading: -0.028em;
-  --track-sub: -0.012em;
-  --track-label: 0.08em;
+  --track-display: -0.052em;
+  --track-heading: -0.04em;
+  --track-sub: -0.018em;
 
   --lh-display: 0.96;
   --lh-heading: 1.08;
   --lh-sub: 1.32;
-  --lh-body: 1.6;
+  --lh-body: 1.5;
 
   /* Space */
   --s-1: 4px;
@@ -89,13 +51,12 @@
   --s-7: 48px;
   --s-8: 64px;
   --s-9: 96px;
-  --section: clamp(3rem, 5.5vw, 5.5rem);
+  --section: clamp(4rem, 8vw, 8rem);
 
   /* Form */
-  --r-ui: 8px;
-  --r-chip: 6px;
-  --r-frame: 14px;
-  --r-panel: 18px;
+  --r-ui: 10px;
+  --r-frame: 20px;
+  --r-panel: 24px;
   --r-pill: 999px;
   --hair: 1px;
 
@@ -103,72 +64,38 @@
   --ease-studio: cubic-bezier(0.2, 0.7, 0.2, 1);
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
-  --dur-control: 120ms;
   --dur-hover: 180ms;
-  --dur-fade: 220ms;
   --dur-press: 120ms;
 
   /* Layout */
-  --max: 1120px;
-  --gutter: clamp(16px, 4vw, 48px);
+  --gutter: clamp(20px, 3vw, 56px);
   --col-gap: 24px;
-  --nav-h: 64px;
-  --nav-h-compact: 48px;
-  --nav-max: 1080px;
-  --nav-max-compact: 880px;
-  --nav-logo-compact: 26px;
-  --nav-word-compact: 18px;
-  --nav-slide: 180ms;
+  --nav-h: 72px;
 
   /* Stacking */
   --z-nav: 50;
-  --z-grain: 90;
-  --z-modal: 120;
   --z-countdown: 120;
+  --on-dark: #ffffff;
+  --on-light: #111114;
 }
-
-/* Daylight Archival Studio */
+/* Light, the default */
 :root[data-theme='light'] {
   color-scheme: light;
 
-  --ground: #f4f0e8;
-  --ground-sunk: #eae4d9;
-  --ground-well: #eae4d9;
-  --ground-raised: #fffcf5;
-  --ground-glass: rgb(255 252 245 / 0.84);
-  --ground-glass-strong: rgb(255 252 245 / 0.94);
-  --ink: #211b17;
-  --ink-2: #62554a;
-  --ink-3: #76685c;
-  --rule: rgb(71 53 40 / 0.16);
-  --rule-strong: rgb(71 53 40 / 0.28);
-  --rim: rgb(255 255 255 / 0.92);
-  --wash: rgb(71 53 40 / 0.055);
-  --wash-strong: rgb(71 53 40 / 0.1);
+  --ground: #f3f3f5;
+  --ground-well: #e9e9ed;
+  --ground-raised: #ffffff;
+  --ink: #111114;
+  --ink-2: #51515b;
+  --ink-3: #6a6a75;
+  --rule: rgb(17 17 20 / 0.13);
+  --rule-strong: rgb(17 17 20 / 0.26);
+  --wash: rgb(17 17 20 / 0.05);
 
-  --rec: #d93b40;
-  --rec-fill: #a82731;
-  --rec-ink: #a32b35;
-  --rec-glow: rgb(217 59 64 / 0.24);
-  --on-rec: #fff9f3;
-
-  --tungsten: #9a571f;
-  --tungsten-soft: rgb(154 87 31 / 0.11);
-  --tungsten-glow: rgb(154 87 31 / 0.16);
-  --emerald: #1f7a4d;
-  --emerald-soft: rgb(31 122 77 / 0.12);
-  --focus-ring: #78420f;
-  --grain: 0.025;
-  --film-edge: #897e71;
-  --keys-paper: #faf9f8;
-  --keys-ink: #181716;
-  --keys-body: #555350;
-
-  --nav-glass: rgb(255 252 245 / 0.86);
-  --nav-rule: rgb(71 53 40 / 0.15);
-  --nav-shadow: 0 12px 36px -18px rgb(61 41 28 / 0.24), inset 0 1px 0 var(--rim);
-  --shadow-stage: 0 32px 84px -24px rgb(61 41 28 / 0.22), 0 6px 18px -6px rgb(61 41 28 / 0.12);
-  --shadow-card: 0 18px 42px -18px rgb(61 41 28 / 0.18), inset 0 1px 0 var(--rim);
+  --rec: #e8283f;
+  --rec-ink: #c4182e;
+  --on-rec: #ffffff;
+  --focus-ring: #1a6ff0;
 }
 
 @media (max-width: 640px) {

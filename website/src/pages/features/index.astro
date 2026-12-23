@@ -2,39 +2,43 @@
 import Base from '../../layouts/Base.astro';
 import PageHead from '../../components/PageHead.astro';
 import Button from '../../components/Button.astro';
-import FeatureIndex from '../../components/FeatureIndex.astro';
+import Scene from '../../components/Scene.astro';
 import { FEATURES } from '../../data/features';
-import { FEATURE_PAGES } from '../../data/featurePages';
 import { url } from '../../lib/site';
 import { softwareApp } from '../../lib/schema';
 
+// The first six are the homepage scenes, in the same order.
+const tiles = [
+  { id: 'record', title: 'Record', slug: 'audio-and-webcam', label: 'Press record. A frame is drawn and the timer starts.' },
+  { id: 'zoom', title: 'Auto-zoom', slug: 'auto-zoom', label: 'Click. It zooms.' },
+  { id: 'pointer', title: 'Smooth pointer', slug: 'auto-zoom', label: 'Shaky hand. Smooth pointer.' },
+  { id: 'voice', title: 'Voice and captions', slug: 'captions', label: 'Hiss out. Captions in.' },
+  { id: 'cut', title: 'Editor', slug: 'editor', label: 'Cut the boring bits.' },
+  { id: 'export', title: 'GIF, WebP and MP4', slug: 'gif-export', label: 'Ducks under 10 MB.' },
+] as const;
 const MORE = [
-  'Region, full screen or a single window, on any monitor',
-  'Aspect presets: 16:9, 9:16, 1:1, 4:5',
-  '24, 30 or 60 fps, paced to save CPU',
-  'Pause and resume while recording',
-  'Click ripples and a keystroke overlay',
-  'Frames and backdrops, or your own picture',
-  'Five themes and a reduced-motion mode',
+  'Region, full screen or one window',
+  '16:9, 9:16, 1:1 and 4:5 presets',
+  '24, 30 or 60 fps',
+  'Pause and resume',
+  'Click ripples and shown shortcuts',
+  'Backdrops, or your own picture',
   'Search every action with Ctrl+K',
-  'Recordings about 20 times smaller than raw pixels',
   'Crash recovery for the last take',
   'Projects saved as .vuoom files',
-  'Signed automatic updates',
+  'Signed updates, only when you say so',
 ];
 ---
 <Base path="/features/" crumbs={[{ href: '/features/', label: 'Features' }]} schema={[await softwareApp()]}>
-  <PageHead title="Everything a demo needs." sub="Record, zoom, edit and export in one small Windows app.">
-    <Button href="/download/" size="lg">Download free</Button>
-  </PageHead>
+  <PageHead title="Everything a demo needs." sub="Record, zoom, edit and export in one small app." />
 
-  <section class="wrap narrow" aria-label="Feature pages">
-    <ul class="pages" role="list">
-      {FEATURE_PAGES.map((p) => (
-        <li data-reveal>
-          <a class="pages__a" href={url(`/features/${p.slug}/`)}>
-            <span class="pages__t">{p.label}</span>
-            <span class="pages__s">{p.sub}</span>
+  <section class="wrap" aria-label="Features">
+    <ul class="tiles" role="list">
+      {tiles.map((t) => (
+        <li>
+          <a href={url(`/features/${t.slug}/`)}>
+            <div class="tiles__p"><Scene id={t.id} label={t.label} /></div>
+            <h2>{t.title}</h2>
           </a>
         </li>
       ))}
@@ -42,80 +46,36 @@ const MORE = [
   </section>
 
   <section class="section" aria-labelledby="all-h">
-    <div class="wrap">
-      <h2 id="all-h" class="h2 title">In detail.</h2>
-      <FeatureIndex items={FEATURES} />
-    </div>
-  </section>
-
-  <section class="section tight" aria-labelledby="more-h">
     <div class="wrap narrow">
-      <h2 id="more-h" class="h3 sub">And the small things.</h2>
+      <h2 id="all-h" class="h3">In detail.</h2>
+      <dl class="all">
+        {FEATURES.map((f) => (
+          <div><dt>{f.title}</dt><dd>{f.line}</dd></div>
+        ))}
+      </dl>
+      <h2 class="h3 small">And the small things.</h2>
       <ul class="more" role="list">
-        {MORE.map((m) => <li data-reveal>{m}</li>)}
+        {MORE.map((m) => <li>{m}</li>)}
       </ul>
     </div>
   </section>
 </Base>
 
 <style>
-  .narrow {
-    max-width: calc(860px + var(--gutter) * 2);
-  }
-  .tight {
-    padding-top: 0;
-  }
-  .title {
-    text-align: center;
-    margin-bottom: clamp(3rem, 7vw, 6rem);
-  }
-  .sub {
-    margin-bottom: var(--s-7);
-  }
-  .pages {
-    display: grid;
-    gap: 1px;
-    background: var(--rule);
-    border-radius: var(--r-frame);
-    overflow: hidden;
-  }
-  .pages__a {
-    display: grid;
-    grid-template-columns: 14rem 1fr;
-    gap: var(--s-5);
-    padding: var(--s-6);
-    background: var(--ground);
-    transition: background-color var(--dur-hover) var(--ease-out-quart);
-  }
-  .pages__a:hover {
-    background: var(--ground-raised);
-  }
-  .pages__t {
-    font-family: var(--font-display);
-    font-size: var(--step-1);
-    font-weight: 540;
-    letter-spacing: var(--track-sub);
-  }
-  .pages__s {
-    color: var(--ink-3);
-  }
-  .more {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: var(--s-4) var(--s-7);
-    color: var(--ink-2);
-  }
-  .more li {
-    padding-block: var(--s-3);
-    box-shadow: inset 0 -1px 0 var(--rule);
-  }
+  .tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(28px, 3vw, 48px) 14px; }
+  .tiles a { display: block; }
+  .tiles__p { aspect-ratio: 16 / 10; border-radius: clamp(16px, 2vw, 28px); overflow: hidden; }
+  .tiles h2 { margin-top: 14px; font-size: clamp(1.25rem, 1rem + 1vw, 1.75rem); font-weight: 600; letter-spacing: -0.04em; }
+  .tiles a:hover h2 { text-decoration: underline; text-underline-offset: 0.22em; text-decoration-thickness: 2px; }
+  .h3 { margin-bottom: var(--s-6); }
+  .small { margin-top: var(--section); }
+  .all div { display: grid; grid-template-columns: 1fr 1.4fr; gap: var(--s-5); padding-block: var(--s-4); border-top: 1px solid var(--rule); }
+  .all dt { font-weight: 600; letter-spacing: -0.02em; }
+  .all dd { color: var(--ink-2); }
+  .more { display: grid; grid-template-columns: 1fr 1fr; gap: 10px var(--s-6); color: var(--ink-2); }
   @media (max-width: 720px) {
-    .pages__a {
-      grid-template-columns: 1fr;
-      gap: var(--s-2);
-    }
-    .more {
-      grid-template-columns: 1fr;
-    }
+    .tiles { grid-template-columns: 1fr; }
+    .all div { grid-template-columns: 1fr; gap: 2px; }
+    .more { grid-template-columns: 1fr; }
   }
 </style>

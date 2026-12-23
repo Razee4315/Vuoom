@@ -1,84 +1,26 @@
 ---
 import Base from '../layouts/Base.astro';
-import KeyboardHero from '../components/KeyboardHero.astro';
-import DemoDialog from '../components/DemoDialog.astro';
-import Button from '../components/Button.astro';
-import Faq from '../components/Faq.astro';
-import StudioFinisher from '../components/StudioFinisher.astro';
-import ExportEstimator from '../components/ExportEstimator.astro';
-import { Image } from 'astro:assets';
-import closingBgDark from '../assets/studio/closing-bg-dark.webp';
-import closingBgLight from '../assets/studio/closing-bg-light.webp';
-import { absolute, url } from '../lib/site';
+import Take from '../components/Take.astro';
+import Film from '../components/Film.astro';
 import { latest } from '../lib/github';
-import { softwareApp, faqPage } from '../lib/schema';
-import '../styles/studio-home.css';
+import { softwareApp } from '../lib/schema';
+import { absolute } from '../lib/site';
 
-const r = await latest();
-const faq = [
-  { q: 'Is Vuoom free?', a: 'Yes. No subscription, account or watermark.' },
-  { q: 'What can I run it on?', a: '64-bit Windows 10 (1809 or newer), Windows 11, or macOS 14+ on Apple silicon.' },
-  { q: 'Where do recordings go?', a: 'They stay on your computer. You choose where to save each GIF or MP4.' },
-];
+const release = await latest();
 const schema = [
   await softwareApp(),
-  faqPage(faq),
   {
     '@type': 'VideoObject',
-    name: 'Vuoom screen recording demo',
-    description: 'See how Vuoom follows clicks and turns a screen recording into a shareable demo.',
-    thumbnailUrl: absolute('/media/Vuoom-Landscape-Cover.png'),
-    contentUrl: absolute('/media/Vuoom-Landscape.mp4'),
-    uploadDate: '2026-12-12T00:00:00Z',
-    duration: 'PT42S',
+    name: 'Vuoom launch film',
+    description: 'Screen recordings that zoom where it matters: auto-zoom on click, backdrops, a smooth pointer, offline captions and GIF, WebP or MP4 export.',
+    thumbnailUrl: absolute('/media/vuoom-film.jpg'),
+    contentUrl: absolute('/media/vuoom-film.mp4'),
+    uploadDate: '2026-12-23T00:00:00Z',
+    duration: 'PT39S',
   },
 ];
 ---
 <Base path="/" schema={schema}>
-  <KeyboardHero />
-  <StudioFinisher />
-
-  <section class="faq-sec wrap" aria-labelledby="faq-title">
-    <h2 id="faq-title">FAQ</h2>
-    <Faq items={faq} />
-    <details class="estimate">
-      <summary>Estimate file size</summary>
-      <ExportEstimator />
-    </details>
-  </section>
-
-  <section class="close-sec" aria-labelledby="close-h">
-    <div class="close-bg" data-parallax-scroll aria-hidden="true">
-      <Image
-        src={closingBgDark}
-        alt=""
-        widths={[960, 1440, 1914]}
-        sizes="100vw"
-        loading="lazy"
-        class="close-bg__dark"
-      />
-      <Image
-        src={closingBgLight}
-        alt=""
-        widths={[960, 1440, 1914]}
-        sizes="100vw"
-        loading="lazy"
-        class="close-bg__light"
-      />
-      <div class="close-bg__scrim"></div>
-    </div>
-
-    <div class="wrap">
-      <div class="close-card">
-        <h2 id="close-h">Get Vuoom.</h2>
-        <p>Free. No watermark.</p>
-        <div class="close-actions">
-          <Button href={r.exe?.url ?? '/download/'} icon="windows" variant="solid" size="lg" data-dl="exe">Windows</Button>
-          <Button href={r.dmg?.url ?? '/download/'} icon="apple" variant="secondary" size="lg" data-dl="dmg">macOS</Button>
-        </div>
-        <a class="text-link" href={url('/download/')}>All downloads ↗</a>
-      </div>
-    </div>
-  </section>
-  <DemoDialog />
+  <Take release={release} />
+  <Film />
 </Base>

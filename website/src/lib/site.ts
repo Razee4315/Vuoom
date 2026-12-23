@@ -18,7 +18,7 @@ export const SITE = {
   author: 'Saqlain Razee',
   authorUrl: 'https://github.com/Razee4315',
   license: 'Apache-2.0',
-  themeColor: '#110f0e',
+  themeColor: '#f3f3f5',
   locale: 'en_US',
   gscVerification: import.meta.env.PUBLIC_GSC_VERIFICATION ?? '',
 } as const;
@@ -47,26 +47,22 @@ export const MORE_BY = [
 
 export const FOOTER = [
   {
-    title: 'Product',
+    title: 'Features',
     links: [
-      { href: '/features/', label: 'All features' },
       { href: '/features/auto-zoom/', label: 'Auto-zoom' },
       { href: '/features/gif-export/', label: 'GIF and MP4 export' },
       { href: '/features/captions/', label: 'Offline captions' },
       { href: '/features/editor/', label: 'Editor' },
       { href: '/features/audio-and-webcam/', label: 'Audio and webcam' },
-      { href: '/download/', label: 'Download' },
-      { href: '/changelog/', label: 'Changelog' },
     ],
   },
   {
     title: 'Compare',
     links: [
-      { href: '/compare/', label: 'All comparisons' },
-      { href: '/compare/screen-studio/', label: 'vs Screen Studio' },
-      { href: '/compare/cap/', label: 'vs Cap' },
-      { href: '/compare/obs/', label: 'vs OBS' },
-      { href: '/compare/screentogif/', label: 'vs ScreenToGif' },
+      { href: '/compare/screen-studio/', label: 'Screen Studio' },
+      { href: '/compare/cap/', label: 'Cap' },
+      { href: '/compare/obs/', label: 'OBS' },
+      { href: '/compare/screentogif/', label: 'ScreenToGif' },
     ],
   },
   {
@@ -75,16 +71,16 @@ export const FOOTER = [
       { href: '/guide/', label: 'Guide' },
       { href: '/shortcuts/', label: 'Shortcuts' },
       { href: '/faq/', label: 'FAQ' },
-      { href: SITE.newIssueUrl, label: 'Report a bug' },
       { href: SITE.discussionsUrl, label: 'Discussions' },
+      { href: SITE.newIssueUrl, label: 'Report a bug' },
     ],
   },
   {
     title: 'Project',
     links: [
-      { href: '/open-source/', label: 'Open source' },
       { href: SITE.repoUrl, label: 'GitHub' },
-      { href: `${SITE.repoUrl}/blob/main/CONTRIBUTING.md`, label: 'Contributing' },
+      { href: '/open-source/', label: 'Open source' },
+      { href: '/changelog/', label: 'Changelog' },
       { href: '/security/', label: 'Security' },
       { href: '/press/', label: 'Press kit' },
     ],

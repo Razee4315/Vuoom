@@ -21,7 +21,7 @@ const others = COMPARE_PAGES.filter((c) => c.slug !== page.slug);
   crumbs={[{ href: '/compare/', label: 'Compare' }, { href: page.path, label: `vs ${them.name}` }]}
   schema={[faqPage(page.faq)]}
 >
-  <PageHead eyebrow={`Vuoom vs ${them.name}`} title={page.h1} sub={page.verdict}>
+  <PageHead title={page.h1} sub={page.verdict}>
     <Button href="/download/" size="lg">Try Vuoom free</Button>
   </PageHead>
 
@@ -65,7 +65,7 @@ const others = COMPARE_PAGES.filter((c) => c.slug !== page.slug);
       <h2 id="faq-h" class="h3 sub">Questions.</h2>
       <Faq items={page.faq} />
       <p class="others">
-        Also compare:
+        Also compare:{" "}
         {others.map((o, i) => (
           <>
             {i > 0 && ' · '}
@@ -90,18 +90,20 @@ const others = COMPARE_PAGES.filter((c) => c.slug !== page.slug);
   .choose {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 1px;
-    background: var(--rule);
-    border-radius: var(--r-frame);
-    overflow: hidden;
+    gap: 14px;
   }
   .choose__col {
-    padding: var(--s-7) var(--s-6);
-    background: var(--ground);
+    padding: var(--s-6);
+    border-radius: var(--r-panel);
+    background: var(--ground-well);
   }
   .choose__col--us {
-    background: var(--ground-raised);
+    background: #111114;
+    --ink: #fff;
+    --ink-2: #d2d2d9;
+    color: #fff;
   }
+  :global([data-theme='dark']) .choose__col--us { background: #2a2a33; }
   .choose__h {
     display: flex;
     align-items: center;

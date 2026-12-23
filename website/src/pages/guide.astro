@@ -2,7 +2,6 @@
 import Base from '../layouts/Base.astro';
 import PageHead from '../components/PageHead.astro';
 import Shot from '../components/Shot.astro';
-import Video from '../components/Video.astro';
 import { SITE, url } from '../lib/site';
 import { howTo } from '../lib/schema';
 
@@ -79,7 +78,6 @@ const schema = [
       <p>Record with your microphone, then click <strong>Make captions</strong>. The first time, Vuoom downloads a 57 MB speech model once; after that captions are made offline on your computer with whisper.cpp. Fix any word in the inspector, drag a caption to retime it, and choose top or bottom and a size.</p>
 
       <h2 id="export">Export</h2>
-      <div class="guide-video"><Video name="demo" /></div>
       <p>Press <code>Ctrl+E</code> (<code>⌘E</code> on Mac). Choose <strong>GIF</strong> or <strong>MP4</strong>, a preset, and watch the size estimate. Use <strong>Fit under</strong> to keep a GIF below a limit such as GitHub's 10 MB. Press <strong>Copy</strong> to paste the file straight into GitHub, Slack or a document, or reveal it on disk. Captions can be burned in or saved as <code>.srt</code>.</p>
 
       <h2 id="projects">Projects and recovery</h2>
@@ -99,9 +97,8 @@ const schema = [
 <style>
   .layout {
     display: grid;
-    grid-template-columns: 13rem minmax(0, 1fr);
-    gap: var(--s-9);
-    max-width: calc(1040px + var(--gutter) * 2);
+    grid-template-columns: calc(34% - var(--gutter) * 0.32) minmax(0, 860px);
+    gap: 0;
     padding-bottom: var(--section);
   }
   .toc ol {
@@ -118,8 +115,7 @@ const schema = [
   .toc__a:hover {
     color: var(--ink);
   }
-  .prose :global(.shot),
-  .guide-video {
+  .prose :global(.shot) {
     margin-block: var(--s-6);
   }
   .prose h2:first-child {

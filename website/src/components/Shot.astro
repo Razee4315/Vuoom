@@ -1,14 +1,12 @@
 ---
 // Framed genuine product screenshot/still, never dummy code-bar placeholders.
 import { Image } from 'astro:assets';
-import home from '../assets/shots/screenshot-home.png';
-import flat from '../assets/shots/take-flat.png';
-import zoom from '../assets/shots/take-zoom.png';
+import home from '../assets/studio/app-home.webp';
+import studio from '../assets/studio/app-editor.webp';
 
 const SHOTS = {
-  home: { src: home, alt: "Vuoom's home screen with Region, Full screen, Window and crash recovery options" },
-  flat: { src: flat, alt: 'Full-screen capture of the Aurora 2.4 launch dashboard at 1x scale' },
-  zoom: { src: zoom, alt: 'Vuoom auto-zoom locked smoothly onto the Aurora 2.4 sign-up counter' },
+  home: { src: home, alt: "Vuoom's home screen: choose Region, Full screen or Window, then press Record" },
+  studio: { src: studio, alt: 'The Vuoom editor: tools on the left, the video in the middle, zooms and notes on a timeline below' },
 } as const;
 
 interface Props {
@@ -19,13 +17,13 @@ interface Props {
   alt?: string;
 }
 const { name, sizes = '(min-width: 960px) 50vw, 100vw', eager = false, class: cls, alt } = Astro.props;
-const s = SHOTS[name] ?? SHOTS.zoom;
+const s = SHOTS[name];
 ---
 <div class:list={['shot', cls]}>
   <Image
     src={s.src}
     alt={alt ?? s.alt}
-    widths={[480, 800, 1200, 1600]}
+    widths={[480, 800, 1200, 1600, 2400]}
     sizes={sizes}
     loading={eager ? 'eager' : 'lazy'}
     decoding="async"
@@ -36,8 +34,6 @@ const s = SHOTS[name] ?? SHOTS.zoom;
     border-radius: var(--r-frame);
     overflow: hidden;
     background: var(--ground-well);
-    border: var(--hair) solid var(--rule-strong);
-    box-shadow: var(--shadow-stage), inset 0 1px 0 var(--rim);
   }
   .shot :global(img) {
     width: 100%;

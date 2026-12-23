@@ -1,17 +1,16 @@
 ---
-// The top of every inner page: an eyebrow, one headline, one line, optional actions.
+// The top of every inner page: one big line, one small one, optional actions.
 interface Props {
   eyebrow?: string;
   title: string;
   sub?: string;
-  align?: 'center' | 'left';
 }
-const { eyebrow, title, sub, align = 'center' } = Astro.props;
+const { eyebrow, title, sub } = Astro.props;
 ---
-<header class:list={['ph', `ph--${align}`]}>
-  <div class="wrap ph__inner">
+<header class="ph">
+  <h1>{title}</h1>
+  <div class="ph__side">
     {eyebrow && <p class="ph__eyebrow">{eyebrow}</p>}
-    <h1 class="display ph__h">{title}</h1>
     {sub && <p class="ph__sub">{sub}</p>}
     {Astro.slots.has('default') && <div class="ph__actions"><slot /></div>}
   </div>
@@ -19,38 +18,30 @@ const { eyebrow, title, sub, align = 'center' } = Astro.props;
 
 <style>
   .ph {
-    padding-block: clamp(2.5rem, 5vw, 4.5rem);
+    padding: calc(var(--nav-h) + clamp(40px, 7vw, 104px)) var(--gutter) clamp(48px, 7vw, 104px);
   }
-  .ph__inner {
-    display: grid;
-    gap: var(--s-4);
+  :global(.band) + .ph,
+  :global(.crumbs-wrap) + .ph { padding-top: clamp(28px, 4vw, 56px); }
+  h1 {
+    max-width: 11em;
+    font-size: clamp(3rem, 1rem + 7.4vw, 9rem);
+    font-weight: 600;
+    line-height: 0.92;
+    letter-spacing: -0.06em;
+    text-wrap: balance;
   }
-  .ph--center .ph__inner {
-    justify-items: center;
-    text-align: center;
-  }
-  .ph__eyebrow {
-    font-size: 0.875rem;
-    color: var(--rec-ink);
-  }
-  .ph__h {
-    font-size: clamp(2rem, 1rem + 2.8vw, 3.625rem);
-    max-width: 18ch;
-  }
+  .ph__side { margin-top: clamp(24px, 3vw, 44px); }
   .ph__sub {
-    font-size: var(--step-1);
-    line-height: var(--lh-sub);
+    max-width: 30em;
+    font-size: clamp(1.125rem, 1rem + 0.6vw, 1.5rem);
+    line-height: 1.3;
+    letter-spacing: -0.02em;
     color: var(--ink-2);
-    max-width: 40ch;
+    text-wrap: pretty;
   }
-  .ph__actions {
-    margin-top: var(--s-4);
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--s-3);
-    justify-content: center;
-  }
-  .ph--left .ph__actions {
-    justify-content: flex-start;
+  .ph__eyebrow { margin-bottom: 8px; font-size: 1rem; color: var(--ink-3); }
+  .ph__actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
+  @media (min-width: 1000px) {
+    .ph__side { margin-left: calc(34% - var(--gutter) * 0.32); }
   }
 </style>

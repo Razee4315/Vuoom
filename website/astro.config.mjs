@@ -17,17 +17,17 @@ function contentFiles(path) {
   const [section, slug] = path.split('/').filter(Boolean);
   switch (section) {
     case undefined:
-      return ['src/pages/index.astro', 'src/data/faq.ts', 'src/assets/shots', 'src/assets/studio'];
+      return ['src/pages/index.astro', 'src/components/Take.astro', 'src/components/Film.astro', 'src/take'];
     case 'features':
       return slug
-        ? ['src/pages/features/[slug].astro', 'src/data/featurePages.ts', 'src/assets/shots']
+        ? ['src/pages/features/[slug].astro', 'src/data/featurePages.ts', 'src/take/scenes']
         : ['src/pages/features/index.astro', 'src/data/features.ts', 'src/data/featurePages.ts'];
     case 'compare':
       return [`src/pages/compare/${slug ? '[slug]' : 'index'}.astro`, 'src/data/compare.ts'];
     case 'faq':
       return ['src/pages/faq.astro', 'src/data/faq.ts'];
     case 'guide':
-      return ['src/pages/guide.astro', 'src/assets/shots'];
+      return ['src/pages/guide.astro'];
     default:
       return [`src/pages/${section}.astro`];
   }
@@ -76,6 +76,7 @@ export default defineConfig({
   base: BASE,
   trailingSlash: 'always',
   output: 'static',
+  devToolbar: { enabled: false },
   build: { format: 'directory', inlineStylesheets: 'auto' },
   prefetch: { prefetchAll: false, defaultStrategy: 'hover' },
   integrations: [

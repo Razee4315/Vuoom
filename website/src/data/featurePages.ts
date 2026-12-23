@@ -1,5 +1,6 @@
 // Content for the five feature pages. Uses real footage & genuine product visuals only.
 
+import type { SceneId } from '../take/scenes/types';
 import type { QA } from './faq';
 
 export interface FeaturePage {
@@ -7,7 +8,10 @@ export interface FeaturePage {
   label: string;
   title: string;
   sub: string;
-  media: { stage?: boolean; video?: 'demo' | 'github' | 'voice'; shot?: 'home' | 'flat' | 'zoom' };
+  /** The live scene the page opens on, shared with the homepage. */
+  scene: { id: SceneId; tone: 'light' | 'dark'; label: string };
+  /** A picture of the real app, where one helps. */
+  shot?: 'home' | 'studio';
   steps: string[];
   details: { h: string; p: string }[];
   keys?: { k: string[]; d: string }[];
@@ -21,7 +25,7 @@ export const FEATURE_PAGES: FeaturePage[] = [
     label: 'Auto-zoom',
     title: 'Auto-zoom that follows your clicks.',
     sub: 'The camera glides to what you click, then back out. Free on Windows and macOS.',
-    media: { stage: true, video: 'github' },
+    scene: { id: 'zoom', tone: 'light', label: 'Click. It zooms. A pointer clicks a button and the camera glides in to it.' },
     steps: [
       'Press Ctrl+Shift+Z (or Shift+Command+Z on Mac) while you record. The camera glides to your pointer.',
       'Press it again to pull back out.',
@@ -49,7 +53,7 @@ export const FEATURE_PAGES: FeaturePage[] = [
     label: 'GIF and MP4 export',
     title: 'GIF or MP4, small on purpose.',
     sub: 'See the file size before you export. Paste it into GitHub, Slack or a changelog.',
-    media: { video: 'demo' },
+    scene: { id: 'export', tone: 'dark', label: 'Ducks under 10 MB. A large GIF squashes itself to pass under a barrier marked 10 MB.' },
     steps: ['Press Ctrl+E (or Command+E on Mac).', 'Pick GIF or MP4 and a preset.', 'Press Copy and paste the file anywhere.'],
     details: [
       { h: 'A live size estimate', p: 'The export card shows the file size as you change width, frame rate or length.' },
@@ -70,7 +74,7 @@ export const FEATURE_PAGES: FeaturePage[] = [
     label: 'Offline captions',
     title: 'Captions, made on your computer.',
     sub: 'Your narration becomes captions without uploading a thing.',
-    media: { video: 'voice' },
+    scene: { id: 'voice', tone: 'dark', label: 'Hiss out. Captions in. Noise is wiped off a waveform, then the words appear as captions.' },
     steps: ['Record with your microphone on.', 'Click Make captions. The speech model downloads once, 57 MB.', 'Fix any word, then export.'],
     details: [
       { h: 'Nothing leaves your computer', p: 'Speech is recognised by whisper.cpp on your own processor. After the first download it works offline.' },
@@ -90,7 +94,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
     label: 'Editor',
     title: 'Edit in seconds.',
     sub: 'Trim, cut, speed up and draw on the video. One timeline, no bloated suite.',
-    media: { shot: 'zoom' },
+    scene: { id: 'cut', tone: 'dark', label: 'Cut the boring bits. One clip falls out of a timeline and another is squeezed to 8 times speed.' },
+    shot: 'studio',
     steps: ['Trim the ends with I and O.', 'Cut the fumbles with C, skim the waiting with X.', 'Add text, curved arrows, numbered steps or a spotlight, then export.'],
     details: [
       { h: 'Skim idle', p: 'Dead stretches play at 2 to 8 times speed, so waiting for a page never makes it into the video.' },
@@ -119,7 +124,8 @@ export const FEATURE_PAGES: FeaturePage[] = [
     label: 'Audio and webcam',
     title: 'Your voice, your face, your screen.',
     sub: 'Narration, system sound and a webcam bubble, recorded together and kept in sync.',
-    media: { shot: 'home' },
+    scene: { id: 'record', tone: 'light', label: 'Press record. A frame is drawn around the words and the timer starts.' },
+    shot: 'home',
     steps: ['Turn on the microphone, system sound or webcam in the record bar.', 'Watch the level meters while you frame the shot.', 'Record. Everything lines up on the timeline.'],
     details: [
       { h: 'Two audio tracks', p: 'Microphone and computer sound each get a track with volume and mute. They stay in sync through cuts and speed-ups.' },

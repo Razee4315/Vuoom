@@ -2,7 +2,6 @@
 import Base from '../layouts/Base.astro';
 import PageHead from '../components/PageHead.astro';
 import Button from '../components/Button.astro';
-import Film from '../components/Film.astro';
 import Faq from '../components/Faq.astro';
 import Icon from '../components/Icon.astro';
 import { SITE, url } from '../lib/site';
@@ -33,242 +32,123 @@ const faq = [
 ];
 ---
 <Base path="/download/" crumbs={[{ href: '/download/', label: 'Download' }]} schema={[await softwareApp(), faqPage(faq)]}>
-  <PageHead
-    eyebrow={`Version ${r.version}${r.date ? ` · ${humanDate(r.date)}` : ''}`}
-    title="Download Vuoom."
-    sub="Free and open source for Windows 10/11 and macOS 14+ Apple Silicon. No account, no watermark."
-  />
+  <PageHead title="Download Vuoom." sub="Free and open source. No account, no watermark." />
 
-  <div class="wrap narrow">
-    <aside class="elsewhere studio-surface" data-not-desktop hidden aria-labelledby="elsewhere-h">
-      <h2 id="elsewhere-h" class="h4">On a phone or tablet right now?</h2>
-      <p>Vuoom runs natively on Windows 10/11 and macOS 14+. Star it on GitHub or copy this link to open on your computer.</p>
-      <div class="elsewhere-actions">
-        <Button href={SITE.repoUrl} variant="secondary" icon="star">Star on GitHub <span data-stars hidden></span></Button>
-        <button type="button" class="link" data-copy-link data-copied="Link copied">Copy the link</button>
+  <aside class="wrap elsewhere" data-not-desktop hidden aria-labelledby="elsewhere-h">
+    <h2 id="elsewhere-h">Vuoom runs on a computer.</h2>
+    <button type="button" data-copy-link data-copied="Link copied">Copy this link for later</button>
+  </aside>
+
+  <div class="wrap plats">
+    <section class="plat plat--win" aria-labelledby="win-h">
+      <h2 id="win-h">Windows</h2>
+      <p>Windows 10 and 11, 64-bit</p>
+      <div class="plat__get">
+        <a class="get" href={exe?.url ?? SITE.latestUrl} data-dl="exe"><Icon name="windows" size={20} /> Download <small data-dl-size="exe">{mb(exe?.size) || '8 MB'}</small></a>
+        <a class="alt" href={msi?.url ?? SITE.latestUrl} data-dl="msi">or the .msi, <span data-dl-size="msi">{mb(msi?.size) || '11 MB'}</span></a>
       </div>
-    </aside>
-
-    <div class="platforms">
-      <section class="plat-card studio-surface" aria-labelledby="win-h">
-        <div class="plat-card__head">
-          <span class="plat-card__icon"><Icon name="windows" size={20} /></span>
-          <div>
-            <h2 id="win-h" class="h4">Windows 10 &amp; 11</h2>
-            <p class="mono">64-BIT · WGC + MEDIA FOUNDATION</p>
-          </div>
-        </div>
-        <p class="plat-card__desc">Native capture on any monitor, hardware H.264 MP4 via NVENC, Quick Sync or AMF, plus optimised GIF export.</p>
-        <div class="plat-card__actions">
-          <Button href={exe?.url ?? SITE.latestUrl} icon="windows" size="lg" data-dl="exe">
-            Download .exe · <span data-dl-size="exe">{mb(exe?.size) || '8 MB'}</span>
-          </Button>
-          <Button href={msi?.url ?? SITE.latestUrl} variant="secondary" size="md" data-dl="msi">
-            .msi installer · <span data-dl-size="msi">{mb(msi?.size) || '11 MB'}</span>
-          </Button>
-        </div>
-      </section>
-
-      <section class="plat-card studio-surface" aria-labelledby="mac-h">
-        <div class="plat-card__head">
-          <span class="plat-card__icon"><Icon name="apple" size={20} /></span>
-          <div>
-            <h2 id="mac-h" class="h4">macOS 14+</h2>
-            <p class="mono">APPLE SILICON · SCREENCAPTUREKIT + METAL</p>
-          </div>
-        </div>
-        <p class="plat-card__desc">Full Retina capture via ScreenCaptureKit, Metal GPU compositing, AVFoundation hardware H.264, and offline whisper.cpp.</p>
-        <div class="plat-card__actions">
-          <Button href={dmg?.url ?? SITE.latestUrl} icon="apple" size="lg" data-dl="dmg">
-            Download .dmg · <span data-dl-size="dmg">{mb(dmg?.size) || '11 MB'}</span>
-          </Button>
-          <Button href={SITE.releasesUrl} variant="secondary" icon="external" size="md">
-            All releases
-          </Button>
-        </div>
-      </section>
-    </div>
-
-    <p class="ver">
-      Version <span data-dl-version>{r.version}</span>{r.date && ` · ${humanDate(r.date)}`} ·
-      <a class="link" href={url('/changelog/')}>What is new</a> ·
-      <a class="link" href={SITE.releasesUrl} rel="noopener">Checksums &amp; GitHub Releases</a>
-    </p>
-
-    <section class="block" aria-labelledby="install-h">
-      <h2 id="install-h" class="h3">Install in three steps.</h2>
-      <ol class="steps" role="list">
-        <li><span class="n mono">01</span><p>Open the downloaded <code>.exe</code> (Windows) or drag Vuoom from the <code>.dmg</code> to Applications (macOS).</p></li>
-        <li><span class="n mono">02</span><p>On first launch: Windows SmartScreen requires <strong>More info</strong> then <strong>Run anyway</strong>; macOS requires right-click then <strong>Open</strong>.</p></li>
-        <li><span class="n mono">03</span><p>Open Vuoom, grant capture access if prompted, and press <strong>Record</strong>.</p></li>
-      </ol>
     </section>
-
-    <section class="block" aria-labelledby="req-h">
-      <h2 id="req-h" class="h3">What you need.</h2>
-      <dl class="req">
-        <div><dt>Windows</dt><dd>Windows 10 (1809 or later) or Windows 11, 64-bit. Windows 11 gives borderless window capture.</dd></div>
-        <div><dt>macOS</dt><dd>macOS 14 Sonoma or newer on Apple Silicon (M1 or later).</dd></div>
-        <div><dt>Graphics</dt><dd>Modern GPU with wgpu support. MP4 export uses NVENC, Quick Sync, AMF or Apple VideoToolbox.</dd></div>
-        <div><dt>Internet</dt><dd>Not needed to record. Only for update checks and the one-time 57 MB captions model.</dd></div>
-      </dl>
+    <section class="plat plat--mac" aria-labelledby="mac-h">
+      <h2 id="mac-h">macOS</h2>
+      <p>macOS 14 or newer, Apple silicon</p>
+      <div class="plat__get">
+        <a class="get" href={dmg?.url ?? SITE.latestUrl} data-dl="dmg"><Icon name="apple" size={20} /> Download <small data-dl-size="dmg">{mb(dmg?.size) || '11 MB'}</small></a>
+      </div>
     </section>
   </div>
 
-  <section class="section" aria-labelledby="film-h">
-    <div class="wrap film-wrap">
-      <h2 id="film-h" class="h3 center">See it first.</h2>
-      <Film />
+  <p class="wrap ver">
+    <span>Version <span data-dl-version>{r.version}</span>{r.date && `, ${humanDate(r.date)}`}</span>
+    <a href={url('/changelog/')}>What is new</a>
+    <a href={SITE.releasesUrl} rel="noopener">All releases and checksums</a>
+  </p>
+
+  <section class="section" aria-labelledby="install-h">
+    <div class="wrap narrow">
+      <h2 id="install-h" class="h3">Install.</h2>
+      <ol class="steps" role="list">
+        <li><span>1</span><p>Open the <code>.exe</code>, or drag Vuoom from the <code>.dmg</code> to Applications.</p></li>
+        <li><span>2</span><p>First launch only: on Windows choose <strong>More info</strong>, then <strong>Run anyway</strong>. On a Mac right-click the app and choose <strong>Open</strong>.</p></li>
+        <li><span>3</span><p>Press <strong>Record</strong>.</p></li>
+      </ol>
     </div>
   </section>
 
-  <section class="section" aria-labelledby="faq-h" style="padding-top:0">
+  <section class="section tight" aria-labelledby="req-h">
     <div class="wrap narrow">
-      <h2 id="faq-h" class="h3 center">Install questions.</h2>
+      <h2 id="req-h" class="h3">What you need.</h2>
+      <dl class="req">
+        <div><dt>Windows</dt><dd>Windows 10 (1809 or later) or Windows 11, 64-bit. Windows 11 gives borderless window capture.</dd></div>
+        <div><dt>macOS</dt><dd>macOS 14 Sonoma or newer on Apple silicon (M1 or later).</dd></div>
+        <div><dt>Graphics</dt><dd>A modern GPU. MP4 export uses NVENC, Quick Sync, AMF or Apple VideoToolbox.</dd></div>
+        <div><dt>Internet</dt><dd>Not needed to record. Only for update checks and the one-time 57 MB captions model.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="section tight" aria-labelledby="faq-h">
+    <div class="wrap narrow">
+      <h2 id="faq-h" class="h3">Install questions.</h2>
       <Faq items={faq} />
     </div>
   </section>
 </Base>
 
 <style>
-  .narrow {
-    max-width: calc(920px + var(--gutter) * 2);
-  }
-  .elsewhere {
-    margin-bottom: var(--s-7);
-    padding: var(--s-5);
-    text-align: center;
-  }
-  .elsewhere p {
-    margin-top: var(--s-2);
-    color: var(--ink-2);
-  }
-  .elsewhere-actions {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: center;
-    gap: var(--s-5);
-    margin-top: var(--s-4);
-  }
-  .platforms {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--s-5);
-    margin-bottom: var(--s-6);
-  }
-  .plat-card {
-    padding: var(--s-6);
+  .elsewhere:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; margin-bottom: 28px; }
+  .elsewhere h2 { font-size: 1.125rem; font-weight: 600; letter-spacing: -0.02em; }
+  .elsewhere button { min-height: 32px; text-decoration: underline; text-underline-offset: 0.25em; }
+  .plats { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .plat {
     display: flex;
     flex-direction: column;
-    gap: var(--s-4);
+    min-height: clamp(300px, 34vw, 520px);
+    padding: clamp(22px, 2.6vw, 40px);
+    border-radius: clamp(20px, 2.4vw, 32px);
+    color: #fff;
   }
-  .plat-card__head {
-    display: flex;
+  .plat--win { background: #1a6ff0; }
+  .plat--mac { background: #2a2a33; }
+  .plat h2 { font-size: clamp(2.5rem, 1rem + 5vw, 6rem); font-weight: 600; line-height: 0.95; letter-spacing: -0.06em; }
+  .plat p { margin-top: 12px; font-size: clamp(1rem, 0.9rem + 0.4vw, 1.25rem); letter-spacing: -0.02em; }
+  .plat__get { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: auto; padding-top: 32px; }
+  .get {
+    display: inline-flex;
     align-items: center;
-    gap: var(--s-4);
+    gap: 10px;
+    min-height: 60px;
+    padding: 0 28px;
+    border-radius: 999px;
+    background: #fff;
+    color: #111114;
+    font-size: 1.125rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
-  .plat-card__icon {
-    width: 44px;
-    height: 44px;
-    border-radius: var(--r-ui);
-    display: grid;
-    place-items: center;
-    background: var(--tungsten-soft);
-    color: var(--tungsten);
-    border: var(--hair) solid var(--rule);
-    flex: none;
-  }
-  .plat-card__head p {
-    font-size: 10px;
-    letter-spacing: 0.08em;
-    color: var(--ink-3);
-    margin-top: 2px;
-  }
-  .plat-card__desc {
-    color: var(--ink-2);
-    font-size: 0.9375rem;
-    flex: 1;
-  }
-  .plat-card__actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--s-3);
-    padding-top: var(--s-2);
-  }
-  .ver {
-    text-align: center;
-    color: var(--ink-3);
-    font-size: 0.9375rem;
-  }
-  .ver .link {
-    color: var(--ink-2);
-  }
-  .block {
-    margin-top: var(--s-9);
-  }
-  .block h2 {
-    margin-bottom: var(--s-6);
-  }
-  .steps {
-    display: grid;
-    gap: var(--s-4);
-  }
+  .get small { font-size: 0.9375rem; font-weight: 500; color: #51515b; }
+  .get:hover { background: #111114; color: #fff; }
+  .plat--mac .get:hover { background: var(--rec); }
+  .get:hover small { color: inherit; }
+  .get:active { transform: scale(0.97); }
+  .alt { padding-block: 6px; text-decoration: underline; text-underline-offset: 0.25em; }
+  .ver { display: flex; flex-wrap: wrap; gap: 4px 20px; margin-top: 18px; color: var(--ink-2); }
+  .ver a { text-decoration: underline; text-underline-offset: 0.25em; }
+  .tight { padding-top: 0; }
+  .h3 { margin-bottom: var(--s-6); }
+  .steps { display: grid; gap: var(--s-5); }
   .steps li {
-    display: flex;
-    gap: var(--s-4);
-    align-items: baseline;
-    font-size: var(--step-1);
-    line-height: var(--lh-sub);
-    color: var(--ink-2);
-  }
-  .steps strong {
-    color: var(--ink);
-    font-weight: 560;
-  }
-  .n {
-    flex: none;
-    width: 2.25rem;
-    height: 2.25rem;
-    display: inline-grid;
-    place-items: center;
-    border-radius: var(--r-pill);
-    font-size: 0.75rem;
-    color: var(--tungsten);
-    border: var(--hair) solid var(--rule-strong);
-    background: var(--ground-well);
-    transform: translateY(-2px);
-  }
-  .req div {
     display: grid;
-    grid-template-columns: 8rem 1fr;
-    gap: var(--s-4);
-    padding-block: var(--s-4);
-    border-bottom: var(--hair) solid var(--rule);
+    grid-template-columns: 2.2em 1fr;
+    font-size: clamp(1.25rem, 1.1rem + 0.7vw, 1.75rem);
+    line-height: 1.25;
+    letter-spacing: -0.03em;
   }
-  .req dt {
-    color: var(--ink);
-    font-weight: 500;
-  }
-  .req dd {
-    color: var(--ink-2);
-  }
-  .film-wrap {
-    max-width: 1100px;
-  }
-  .center {
-    text-align: center;
-    margin-bottom: var(--s-7);
-  }
-  @media (max-width: 760px) {
-    .platforms {
-      grid-template-columns: 1fr;
-    }
-  }
-  @media (max-width: 560px) {
-    .req div {
-      grid-template-columns: 1fr;
-      gap: var(--s-1);
-    }
-  }
+  .steps span { color: var(--ink-3); }
+  .steps strong { font-weight: 600; }
+  .steps code { font-family: inherit; }
+  .req div { display: grid; grid-template-columns: 9rem 1fr; gap: var(--s-4); padding-block: var(--s-4); border-top: 1px solid var(--rule); }
+  .req dt { font-weight: 600; }
+  .req dd { color: var(--ink-2); }
+  @media (max-width: 760px) { .plats { grid-template-columns: 1fr; } }
+  @media (max-width: 560px) { .req div { grid-template-columns: 1fr; gap: 2px; } }
 </style>

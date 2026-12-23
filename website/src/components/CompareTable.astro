@@ -85,6 +85,10 @@ const list = only ? PRODUCTS.filter((p) => only.includes(p.id)) : PRODUCTS;
     background: var(--wash);
     padding-left: var(--s-4);
   }
+  .is-us + td,
+  .is-us + th {
+    padding-left: var(--s-4);
+  }
   .ct__us {
     display: inline-flex;
     align-items: center;

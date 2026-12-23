@@ -1,9 +1,7 @@
 ---
-// Shared page shell: SEO metadata, JSON-LD, header, footer, film grain, and progressive motion runtime.
+// Shared page shell: SEO metadata, JSON-LD, header, footer and the progressive motion runtime.
 import '../styles/global.css';
-import '../styles/studio-shared.css';
 import geist from '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url';
-import bricolage from '@fontsource-variable/bricolage-grotesque/files/bricolage-grotesque-latin-wght-normal.woff2?url';
 import Header from '../components/Header.astro';
 import Footer from '../components/Footer.astro';
 import Breadcrumbs from '../components/Breadcrumbs.astro';
@@ -16,9 +14,11 @@ interface Props {
   crumbs?: { href: string; label: string }[];
   schema?: Record<string, unknown>[];
   type?: 'website' | 'article';
+  /** Set when the page opens on a full-bleed scene: which way the bar's text goes. */
+  tone?: 'light' | 'dark';
 }
 
-const { path, crumbs, schema = [], type = 'website' } = Astro.props;
+const { path, crumbs, schema = [], type = 'website', tone } = Astro.props;
 const meta = PAGES[path];
 const canonical = absolute(path === '/404/' ? '/' : path);
 const og = absolute(`/og/${ogSlug(path)}.png`);
@@ -59,7 +59,7 @@ const graph = {
 const fullTitle = path === '/' ? meta.title : `${meta.title} | Vuoom`;
 ---
 <!doctype html>
-<html lang="en" dir="ltr" data-theme="dark" data-version={release.version}>
+<html lang="en" dir="ltr" data-theme="light" data-version={release.version}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -97,7 +97,6 @@ const fullTitle = path === '/' ? meta.title : `${meta.title} | Vuoom`;
     <link rel="sitemap" href={url('/sitemap-index.xml')} />
     <link rel="alternate" type="application/atom+xml" title="Vuoom releases" href={`${SITE.releasesUrl}.atom`} />
 
-    <link rel="preload" href={bricolage} as="font" type="font/woff2" crossorigin />
     <link rel="preload" href={geist} as="font" type="font/woff2" crossorigin />
 
     <script type="application/ld+json" set:html={JSON.stringify(graph)} />
@@ -111,24 +110,23 @@ const fullTitle = path === '/' ? meta.title : `${meta.title} | Vuoom`;
         var theme = savedTheme === 'dark' ? 'dark' : 'light';
         d.dataset.theme = theme;
         var tc = document.querySelector('meta[name="theme-color"]');
-        if (tc) tc.setAttribute('content', theme === 'light' ? '#f4f0e8' : '#110f0e');
+        if (tc) tc.setAttribute('content', theme === 'light' ? '#f3f3f5' : '#111114');
         if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) d.classList.add('motion');
       })();
     </script>
   </head>
   <body>
     <a class="skip" href="#content">Skip to content</a>
-    <Header path={path} />
+    <Header path={path} tone={tone} />
     <main id="content" tabindex="-1">
-      {crumbs && (
+      {crumbs && crumbs.length > 1 && !tone && (
         <div class="wrap crumbs-wrap">
           <Breadcrumbs items={crumbs} />
         </div>
       )}
       <slot />
     </main>
-    <Footer release={release} compact={path === '/'} />
-    <div class="grain" aria-hidden="true"></div>
+    <Footer release={release} />
 
     <script>
       import '../scripts/main';

@@ -378,47 +378,49 @@ pub fn pixels_to_nv12_strided<const BGRA: bool>(
     let y_len = pairs * 2 * y_stride;
     let uv_len = pairs * uv_stride;
     let src_len = pairs * 2 * src_stride;
-    y[..y_len]
-        .par_chunks_mut(y_stride * 2 * PAIR_GROUP)
-        .zip(uv[..uv_len].par_chunks_mut(uv_stride * PAIR_GROUP))
-        .zip(pixels[..src_len].par_chunks(src_stride * 2 * PAIR_GROUP))
-        .for_each(|((y_strip, uv_strip), src_strip)| {
-            for ((y_rows, uv_row), src_rows) in y_strip
-                .chunks_mut(y_stride * 2)
-                .zip(uv_strip.chunks_mut(uv_stride))
-                .zip(src_strip.chunks(src_stride * 2))
-            {
-                let (src_top, src_bottom) = src_rows.split_at(src_stride);
-                let (y_top, y_bottom) = y_rows.split_at_mut(y_stride);
-                let top = &src_top[..w * 4];
-                let bottom = &src_bottom[..w * 4];
-                let yt = &mut y_top[..w];
-                let yb = &mut y_bottom[..w];
-                let uv_out = &mut uv_row[..w];
-                #[cfg(target_arch = "aarch64")]
+    vuoom_encode::export_work(|| {
+        y[..y_len]
+            .par_chunks_mut(y_stride * 2 * PAIR_GROUP)
+            .zip(uv[..uv_len].par_chunks_mut(uv_stride * PAIR_GROUP))
+            .zip(pixels[..src_len].par_chunks(src_stride * 2 * PAIR_GROUP))
+            .for_each(|((y_strip, uv_strip), src_strip)| {
+                for ((y_rows, uv_row), src_rows) in y_strip
+                    .chunks_mut(y_stride * 2)
+                    .zip(uv_strip.chunks_mut(uv_stride))
+                    .zip(src_strip.chunks(src_stride * 2))
                 {
-                    // SAFETY: AArch64 mandates NEON support on every CPU.
-                    unsafe { nv12_row_pair_neon::<BGRA>(top, bottom, w, yt, yb, uv_out) };
-                }
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                {
-                    if use_avx2 {
-                        // SAFETY: runtime feature check confirmed AVX2 support.
-                        unsafe { nv12_row_pair_avx2::<BGRA>(top, bottom, w, yt, yb, uv_out) };
-                    } else {
+                    let (src_top, src_bottom) = src_rows.split_at(src_stride);
+                    let (y_top, y_bottom) = y_rows.split_at_mut(y_stride);
+                    let top = &src_top[..w * 4];
+                    let bottom = &src_bottom[..w * 4];
+                    let yt = &mut y_top[..w];
+                    let yb = &mut y_bottom[..w];
+                    let uv_out = &mut uv_row[..w];
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        // SAFETY: AArch64 mandates NEON support on every CPU.
+                        unsafe { nv12_row_pair_neon::<BGRA>(top, bottom, w, yt, yb, uv_out) };
+                    }
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    {
+                        if use_avx2 {
+                            // SAFETY: runtime feature check confirmed AVX2 support.
+                            unsafe { nv12_row_pair_avx2::<BGRA>(top, bottom, w, yt, yb, uv_out) };
+                        } else {
+                            nv12_row_pair_scalar::<BGRA>(top, bottom, w, yt, yb, uv_out);
+                        }
+                    }
+                    #[cfg(not(any(
+                        target_arch = "x86",
+                        target_arch = "x86_64",
+                        target_arch = "aarch64"
+                    )))]
+                    {
                         nv12_row_pair_scalar::<BGRA>(top, bottom, w, yt, yb, uv_out);
                     }
                 }
-                #[cfg(not(any(
-                    target_arch = "x86",
-                    target_arch = "x86_64",
-                    target_arch = "aarch64"
-                )))]
-                {
-                    nv12_row_pair_scalar::<BGRA>(top, bottom, w, yt, yb, uv_out);
-                }
-            }
-        });
+            })
+    });
 }
 
 /// Convert a tightly packed RGBA frame, `w` pixels wide (`w` and the height even), to NV12:
@@ -481,15 +483,40 @@ pub(crate) fn bitrate(w: u32, h: u32, fps: u32, quality: u8) -> u32 {
     (bits as u32).clamp(1_500_000, MAX_BITRATE)
 }
 
+fn check_cancel(cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("export cancelled".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn flush_pending(
+    pending: &std::cell::RefCell<(u64, Vec<i16>)>,
+    send: impl FnOnce(&[i16], u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut batch = pending.borrow_mut();
+    if !batch.1.is_empty() {
+        send(&batch.1, batch.0)?;
+        batch.1.clear();
+    }
+    Ok(())
+}
+
 /// Pure-Rust ISO BMFF post-pass ensuring every Windows MP4 has:
 /// 1. `ftyp` -> `moov` -> `mdat` (`+faststart` for instant progressive web/Discord playback)
 /// 2. An explicit `colr` (`nclx` BT.709 limited-range 1-1-1) box inside `avc1`, preventing
 ///    sub-720p players from guessing BT.601 and shifting UI colors.
 #[cfg(any(windows, test))]
-pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn finalize_mp4_faststart_and_colr(
+    path: &std::path::Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: impl Fn(u64, u64),
+) -> Result<(), String> {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
 
+    check_cancel(cancel)?;
     let mut file = File::open(path).map_err(|e| format!("open mp4: {e}"))?;
     let file_len = file.metadata().map_err(|e| format!("stat mp4: {e}"))?.len();
     if file_len < 16 {
@@ -576,11 +603,18 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
     }
 
     // 4. Write `ftyp` (if first) + `moov` + remaining boxes to sibling temp file, then swap.
-    let tmp = path.with_extension("faststart.tmp");
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let needed = file_len - moov_box.size + moov.len() as u64;
+    if crate::frame_store::free_space_bytes(parent).is_some_and(|free| free < needed) {
+        return Ok(());
+    }
+    let stage = crate::frame_store::Staging::new(parent).map_err(|e| e.to_string())?;
+    let tmp = stage.0.join("faststart.mp4");
     let write_res = (|| -> Result<(), String> {
-        let mut out = File::create(&tmp).map_err(|e| format!("create faststart tmp: {e}"))?;
+        let mut out = File::create_new(&tmp).map_err(|e| format!("create faststart tmp: {e}"))?;
         let mut copy_buf = vec![0u8; 1024 * 1024];
         let mut inserted_moov = false;
+        let mut copied = 0;
         for (i, &b) in boxes.iter().enumerate() {
             if i == moov_idx {
                 continue;
@@ -588,12 +622,14 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
             if !inserted_moov && &b.kind != b"ftyp" {
                 out.write_all(&moov)
                     .map_err(|e| format!("write moov: {e}"))?;
+                copied += moov.len() as u64;
                 inserted_moov = true;
             }
             file.seek(SeekFrom::Start(b.offset))
                 .map_err(|e| format!("seek copy: {e}"))?;
             let mut rem = b.size;
             while rem > 0 {
+                check_cancel(cancel)?;
                 let want = rem.min(copy_buf.len() as u64) as usize;
                 let n = match file.read(&mut copy_buf[..want]) {
                     Ok(0) => return Err("copy box: unexpected EOF".into()),
@@ -604,6 +640,8 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
                 out.write_all(&copy_buf[..n])
                     .map_err(|e| format!("copy box: {e}"))?;
                 rem -= n as u64;
+                copied += n as u64;
+                progress(copied, needed);
             }
         }
         if !inserted_moov {
@@ -614,14 +652,9 @@ pub(crate) fn finalize_mp4_faststart_and_colr(path: &std::path::Path) -> Result<
         Ok(())
     })();
     drop(file);
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("replace faststart mp4: {e}"));
-    }
+    write_res?;
+    check_cancel(cancel)?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("replace faststart mp4: {e}"))?;
     Ok(())
 }
 
@@ -1486,14 +1519,10 @@ mod imp {
         }
 
         /// Flush any coalesced soundtrack samples before finalizing.
-        pub fn end_audio(&self) {
-            let (p_start, p_buf) = {
-                let mut pending = self.audio_pending.borrow_mut();
-                (pending.0, std::mem::take(&mut pending.1))
-            };
-            if !p_buf.is_empty() {
-                let _ = self.flush_audio_samples(&p_buf, p_start);
-            }
+        pub fn end_audio(&mut self) -> Result<(), String> {
+            super::flush_pending(&self.audio_pending, |samples, start| {
+                self.flush_audio_samples(samples, start)
+            })
         }
 
         /// Abort an in-progress export cleanly without finalizing the container.
@@ -1503,18 +1532,22 @@ mod imp {
 
         /// Flush the encoder, finalize the MP4 container, and ensure `+faststart` (`moov` before
         /// `mdat`) + explicit BT.709 `colr` (`nclx`) metadata.
-        pub fn finish(self) -> Result<(), String> {
-            self.end_audio();
+        pub fn finish(mut self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+            super::check_cancel(cancel)?;
+            self.end_audio()?;
             let path = self.path.clone();
             // SAFETY: finalizing a writer we began writing on.
             let res = unsafe { self.writer.Finalize().map_err(|e| e.to_string()) };
             // Drop writer (closing file handle) before ISO BMFF post-pass.
             drop(self);
+            super::check_cancel(cancel)?;
             res?;
-            if let Err(e) = finalize_mp4_faststart_and_colr(&path) {
+            if let Err(e) = finalize_mp4_faststart_and_colr(&path, cancel, |written, total| {
+                tracing::debug!(written, total, "MP4 faststart");
+            }) {
                 tracing::warn!("MP4 faststart/colr post-pass skipped: {e}");
             }
-            Ok(())
+            super::check_cancel(cancel)
         }
     }
 }
@@ -1560,7 +1593,9 @@ impl Mp4Encoder {
     pub fn has_audio(&self) -> bool {
         false
     }
-    pub fn end_audio(&self) {}
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     pub fn write_audio(&self, _samples: &[i16], _start: u64) -> Result<(), String> {
         Err("MP4 export is Windows/macOS-only".into())
     }
@@ -1578,7 +1613,8 @@ impl Mp4Encoder {
         Err("MP4 export is Windows/macOS-only".into())
     }
     pub fn cancel(self) {}
-    pub fn finish(self) -> Result<(), String> {
+    pub fn finish(self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+        check_cancel(cancel)?;
         Err("MP4 export is Windows/macOS-only".into())
     }
 }
@@ -1586,6 +1622,20 @@ impl Mp4Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn final_audio_error_keeps_the_pending_batch() {
+        let pending = std::cell::RefCell::new((7, vec![1, 2]));
+        assert!(flush_pending(&pending, |_, _| Err("full".into())).is_err());
+        flush_pending(&pending, |samples, start| {
+            assert_eq!(start, 7);
+            assert_eq!(samples, &[1, 2]);
+            Ok(())
+        })
+        .unwrap();
+        flush_pending(&pending, |_, _| panic!("sent twice")).unwrap();
+    }
 
     /// Convert a `w`x`h` frame filled with one color and return (Y, Cb, Cr) of its pixels.
     fn solid(w: usize, h: usize, rgb: [u8; 3]) -> (u8, u8, u8) {
@@ -1780,7 +1830,23 @@ mod tests {
         raw.extend_from_slice(&moov);
         std::fs::write(&path, &raw).unwrap();
 
-        finalize_mp4_faststart_and_colr(&path).unwrap();
+        let sibling = path.with_extension("faststart.tmp");
+        std::fs::write(&sibling, b"mine").unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = finalize_mp4_faststart_and_colr(&path, &cancel, |_, _| {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+        .unwrap_err();
+        assert_eq!(err, "export cancelled");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let last = std::cell::Cell::new((0, 0));
+        finalize_mp4_faststart_and_colr(&path, &AtomicBool::new(false), |done, total| {
+            assert!(done > last.get().0 && done <= total);
+            last.set((done, total));
+        })
+        .unwrap();
+        assert_eq!(last.get().0, last.get().1);
+        assert_eq!(std::fs::read(sibling).unwrap(), b"mine");
         let after = std::fs::read(&path).unwrap();
         // Order is now ftyp -> moov -> mdat, and moov grew by 19 bytes (COLR_BT709_BOX).
         let (sz0, k0) = read_box_32(&after, 0).unwrap();
@@ -1870,7 +1936,7 @@ mod tests {
         }
         assert_eq!(idx, FRAMES);
         let drawn = start.elapsed().saturating_sub(encoded);
-        encoder.finish().expect("finish");
+        encoder.finish(&AtomicBool::new(false)).expect("finish");
         let total = start.elapsed().as_secs_f64();
         println!(
             "PERF export {name} {w}x{h}: {:.1} fps, composite {:.0} ms, encode {:.0} ms a frame",
@@ -1926,7 +1992,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("t.mp4");
         let (w, h, fps) = (1280u32, 720u32, 30u32);
-        let enc = Mp4Encoder::new(&out, w, h, fps, 85, true).expect("encoder");
+        let mut enc = Mp4Encoder::new(&out, w, h, fps, 85, true).expect("encoder");
         assert!(enc.has_audio());
         // The soundtrack as the export feeds it: AUDIO_LEAD_SECS ahead of the video.
         let total = u64::from(fps * 2) * (48_000 / u64::from(fps));
@@ -1954,11 +2020,11 @@ mod tests {
                 enc.write_audio(&tone, audio_done).expect("audio");
                 audio_done = until;
                 if audio_done == total {
-                    enc.end_audio();
+                    enc.end_audio().unwrap();
                 }
             }
         }
-        enc.finish().expect("finish");
+        enc.finish(&AtomicBool::new(false)).expect("finish");
         if let Some(keep) = std::env::var_os("VUOOM_MP4_OUT") {
             std::fs::copy(&out, keep).unwrap();
         }

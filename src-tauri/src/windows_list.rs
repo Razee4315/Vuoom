@@ -128,6 +128,14 @@ pub fn client_screen_rect(hwnd: isize) -> Result<(i32, i32, u32, u32), String> {
     ))
 }
 
+/// Where the window's content starts now, in desktop pixels. `None` once it is gone or
+/// minimized (it then reports a place far off the desktop, and no input reaches it).
+#[must_use]
+pub fn content_origin(hwnd: isize) -> Option<(i32, i32)> {
+    let (x, y, w, h) = client_screen_rect(hwnd).ok()?;
+    (w > 0 && h > 0).then_some((x, y))
+}
+
 /// Enumerate selectable windows, roughly z-order (top first).
 #[must_use]
 pub fn enumerate() -> Vec<WindowInfo> {

@@ -132,10 +132,9 @@ pub fn enter_overlay(
             .map_err(|e| format!("capture window is gone: {e}"))?;
         let mon = crate::windows_list::window_monitor(hwnd as isize);
         Target::Window { hwnd, client, mon }
-    } else if let Some(name) = monitor_name
-        .as_ref()
-        .and_then(|n| crate::displays::find_by_name(n))
-    {
+    } else if let Some(wanted) = monitor_name.as_ref() {
+        // Never another display in its place: that would record something nobody chose.
+        let name = crate::displays::find_by_name(wanted).ok_or(DISPLAY_GONE)?;
         Target::Display(crate::session::MonitorInfo {
             name: name.name,
             x: name.x,
@@ -162,18 +161,19 @@ pub fn enter_overlay(
                 })
             })
             .or_else(|| app.primary_monitor().ok().flatten()),
-        Target::Display(info) => app
-            .available_monitors()
-            .ok()
-            .and_then(|monitors| {
-                monitors.into_iter().find(|m| {
-                    m.position().x == info.x
-                        && m.position().y == info.y
-                        && m.size().width == info.w
-                        && m.size().height == info.h
-                })
-            })
-            .or_else(|| app.primary_monitor().ok().flatten()),
+        Target::Display(info) => {
+            let monitors = app.available_monitors().unwrap_or_default();
+            let named = |m: &tauri::Monitor| {
+                crate::displays::monitor_key(m).is_some_and(|key| key == info.name)
+            };
+            let placed = |m: &tauri::Monitor| {
+                (m.position().x, m.position().y) == (info.x, info.y)
+                    && (m.size().width, m.size().height) == (info.w, info.h)
+            };
+            let found = monitors.iter().find(|m| named(m) && placed(m));
+            let found = found.or_else(|| monitors.iter().find(|m| named(m) || placed(m)));
+            Some(found.cloned().ok_or(DISPLAY_GONE)?)
+        }
         Target::Current => main.current_monitor().ok().flatten(),
     };
 
@@ -299,6 +299,8 @@ pub fn enter_overlay(
     }
     Ok(backdrop)
 }
+
+const DISPLAY_GONE: &str = "That display isn't connected any more. Choose what to record again.";
 
 /// Logical sizes for the floating recording panel:
 /// - `Mini` (`420x68`): docked control bar when Live Preview is off
@@ -585,6 +587,17 @@ pub fn cancel_record_flow(
     drag_wall::remove(&app);
     if let Ok(session) = app.state::<Engine>().session() {
         session.invalidate_preview();
+        // Invalidate pending opens synchronously. A later overlay can supersede
+        // this cleanup while the devices wind down on the blocking pool.
+        let mic = session.request_mic();
+        let camera = session.request_camera();
+        let handle = app.clone();
+        let _cleanup = tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(session) = handle.state::<Engine>().session() {
+                let _ = session.set_mic_check(mic, false, None);
+                let _ = session.set_camera_preview(camera, false);
+            }
+        });
     }
     restore_editor(&app);
     Ok(())
@@ -748,10 +761,8 @@ pub async fn set_cursor_style(app: AppHandle, style: Option<CursorStyle>) -> Res
 
 /// Read a picture chosen as the pointer: its size and a small preview for the editor.
 #[tauri::command]
-pub async fn pointer_picture(path: String) -> Result<PointerPicture, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::session::pointer_picture(&path))
-        .await
-        .map_err(|e| format!("pointer picture: {e}"))?
+pub async fn pointer_picture(app: AppHandle, path: String) -> Result<PointerPicture, String> {
+    run_blocking(app, "pointer picture", move |s| s.pointer_picture(&path)).await
 }
 
 /// How clicks are shown: the animation, its color, size, speed and opacity.
@@ -783,7 +794,11 @@ pub fn set_capture_audio(
 /// Start or stop the microphone check that feeds the recording UI's level meter.
 #[tauri::command]
 pub async fn set_mic_check(app: AppHandle, on: bool, device: Option<String>) -> Result<(), String> {
-    run_blocking(app, "mic check", move |s| s.set_mic_check(on, device)).await
+    let request = app.state::<Engine>().session()?.request_mic();
+    run_blocking(app, "mic check", move |s| {
+        s.set_mic_check(request, on, device)
+    })
+    .await
 }
 
 /// Input levels since the last call, for the meters.
@@ -847,8 +862,11 @@ pub fn set_capture_camera(
 /// moment, so it runs on a blocking thread.
 #[tauri::command]
 pub async fn set_camera_preview(app: AppHandle, on: bool) -> Result<(), String> {
+    let request = app.state::<Engine>().session()?.request_camera();
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<Engine>().session()?.set_camera_preview(on)
+        app.state::<Engine>()
+            .session()?
+            .set_camera_preview(request, on)
     })
     .await
     .map_err(|e| format!("camera: {e}"))?
@@ -940,8 +958,8 @@ pub async fn check_recovery(app: AppHandle) -> Result<Option<f64>, String> {
 /// Length (s) of an earlier take the next recording would delete although it was never
 /// saved or exported, so the UI can ask first.
 #[tauri::command]
-pub async fn take_at_risk(app: AppHandle) -> Result<Option<f64>, String> {
-    run_blocking(app, "take at risk", |s| Ok(s.take_at_risk())).await
+pub async fn take_at_risk(app: AppHandle, add: Option<bool>) -> Result<Option<f64>, String> {
+    run_blocking(app, "take at risk", move |s| Ok(s.take_at_risk(add))).await
 }
 
 /// Reload the recoverable session into the editor.
@@ -1023,7 +1041,7 @@ pub async fn diagnostics(app: AppHandle) -> String {
 /// The folder holding Vuoom's daily log files.
 #[tauri::command]
 pub fn log_folder(app: AppHandle) -> String {
-    crate::log_dir(&app).display().to_string()
+    crate::visible_log_dir(&app).display().to_string()
 }
 
 /// Whether the previous run ended without a normal exit (true once per launch).
@@ -1096,7 +1114,13 @@ pub async fn start_recording(
     if let Some(main) = app.get_webview_window("main") {
         let _ = exclude_from_capture(&main);
     }
-    session.start_recording()?;
+    let panel = app.clone();
+    run_blocking(app.clone(), "record", move |s| {
+        s.start_with_notice(move |message| {
+            let _ = panel.emit("capture-trouble", message);
+        })
+    })
+    .await?;
     // The probe said the panel could stay, but the capture fell back to WGC after all: get
     // it out of the way now rather than leave a black box in the take.
     let panel_free = panel_free && session.recording_hides_panel();
@@ -1351,17 +1375,24 @@ fn os_request_permission(_app: &AppHandle, _kind: &str) -> Result<(), String> {
 
 /// Pause / resume the running recording (the paused span becomes a cut).
 #[tauri::command]
-pub fn set_record_paused(engine: tauri::State<'_, Engine>, paused: bool) -> Result<(), String> {
-    engine.session()?.set_record_paused(paused)
+pub async fn set_record_paused(app: AppHandle, paused: bool) -> Result<(), String> {
+    run_blocking(app, "pause", move |s| s.set_record_paused(paused)).await
 }
 
 /// Composite the frame at time `t` (seconds) and push it to the preview, at most
 /// `max_width` pixels wide (how wide the stage shows it; omitted = full size).
 #[tauri::command]
-pub async fn seek(app: AppHandle, t: f64, max_width: Option<u32>) -> Result<(), String> {
+pub async fn seek(
+    app: AppHandle,
+    t: f64,
+    max_width: Option<u32>,
+    uncropped: Option<bool>,
+) -> Result<Option<[f64; 4]>, String> {
     let seek_gen = app.state::<Engine>().session()?.bump_seek_gen();
+    let uncropped = uncropped.unwrap_or(false);
     run_blocking(app, "seek", move |s| {
-        s.seek_with_gen(t, max_width, seek_gen)
+        let view = s.seek_with_gen(t, max_width, uncropped, seek_gen)?;
+        Ok(view.map(|v| [v.sx, v.sy, v.ox, v.oy]))
     })
     .await
 }
@@ -1485,12 +1516,12 @@ pub async fn generate_captions(
     app: AppHandle,
     language: Option<String>,
 ) -> Result<Vec<Caption>, String> {
-    let cancel = app.state::<Engine>().session()?.captions_begin()?;
+    let job = app.state::<Engine>().session()?.captions_begin()?;
     let model = crate::captions::model_path(&app)?;
     if !crate::captions::model_ready(&model) {
         let emitter = app.clone();
         let progress = move |done, total| captions_progress(&emitter, "download", done, total);
-        crate::captions::download(&model, &cancel, progress).await?;
+        crate::captions::download(&model, &job.cancel, progress).await?;
     }
     tauri::async_runtime::spawn_blocking(move || {
         let emitter = app.clone();
@@ -1500,7 +1531,7 @@ pub async fn generate_captions(
         };
         app.state::<Engine>()
             .session()?
-            .generate_captions(&model, language, progress, cancel)
+            .generate_captions(&model, language, progress, job)
     })
     .await
     .map_err(|e| format!("captions: {e}"))?
@@ -1875,23 +1906,26 @@ pub fn add_mask(
     engine.session()?.add_mask(x, y, w, h, t)
 }
 
-/// Set (or clear) the normalized output crop. `None` fields clear the crop.
+/// Set (or clear) the normalized output crop. `None` fields clear the crop. Off the UI thread:
+/// it works out the camera's path through the whole clip again.
 #[tauri::command]
-pub fn set_crop(
-    engine: tauri::State<'_, Engine>,
+pub async fn set_crop(
+    app: AppHandle,
     x: Option<f64>,
     y: Option<f64>,
     w: Option<f64>,
     h: Option<f64>,
 ) -> Result<ClipState, String> {
-    let session = engine.session()?;
     let crop = match (x, y, w, h) {
         (None, None, None, None) => None,
         (Some(x), Some(y), Some(w), Some(h)) => Some(CropRect { x, y, w, h }),
         _ => return Err("set_crop: provide all of x, y, w, h, or none to reset".into()),
     };
-    session.set_crop(crop)?;
-    session.clip_state()
+    run_blocking(app, "crop", move |s| {
+        s.set_crop(crop)?;
+        s.clip_state()
+    })
+    .await
 }
 
 /// Re-run the automatic zoom planner over the recorded click log at the given strength,

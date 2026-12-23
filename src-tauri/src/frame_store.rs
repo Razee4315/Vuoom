@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -51,6 +51,18 @@ pub const FLAG_DUP: u8 = 0b001;
 /// larger than any frame needs (29 bits = 512 MB, an 8K BGRA frame is ~133 MB).
 const LEN_MASK: u32 = (1 << 29) - 1;
 
+const DAMAGED: &str = "This project's recording is damaged.";
+const MAX_RECORDS: usize = 8_000_000;
+
+fn frame_bytes(w: u32, h: u32) -> Result<usize, String> {
+    vuoom_encode::rgba_bytes(w, h).ok_or_else(|| DAMAGED.into())
+}
+
+fn reserve(buf: &mut Vec<u8>, len: usize) -> Result<(), String> {
+    buf.try_reserve_exact(len.saturating_sub(buf.len()))
+        .map_err(|_| DAMAGED.into())
+}
+
 impl FrameRec {
     /// True when this record can be decoded without first decoding its predecessor.
     fn is_anchor(&self) -> bool {
@@ -63,10 +75,7 @@ impl FrameRec {
 /// record and the whole index can be appended one frame at a time (no rewrite).
 const REC_SIZE: usize = 28;
 
-/// How often (in frames) the index buffer is pushed to the OS. At typical capture rates
-/// this is a few times a second, so a hard crash leaves at most a fraction of a second of
-/// frames un-indexed, without an fsync on the per-frame hot path.
-const INDEX_FLUSH_EVERY: u32 = 15;
+const CHECKPOINT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn encode_rec(r: &FrameRec) -> [u8; REC_SIZE] {
     let mut b = [0u8; REC_SIZE];
@@ -80,7 +89,7 @@ fn encode_rec(r: &FrameRec) -> [u8; REC_SIZE] {
 }
 
 /// Decode one `REC_SIZE`-byte record. `b` must be exactly `REC_SIZE` bytes (guaranteed by
-/// the `chunks_exact` caller), so the fixed-range slices never panic.
+/// the index reader), so the fixed-range slices never panic.
 fn decode_rec(b: &[u8]) -> FrameRec {
     let packed = u32::from_le_bytes(b[24..28].try_into().unwrap());
     FrameRec {
@@ -323,6 +332,7 @@ fn decode_frame_with_scratches(
                 if block.is_empty() {
                     return Ok(());
                 }
+                reserve(scratch, dst.len())?;
                 scratch.resize(dst.len(), 0);
                 let got = lz4_flex::block::decompress_into(block, scratch)
                     .map_err(|e| format!("frame decode: {e}"))?;
@@ -347,8 +357,18 @@ fn decode_frame_with_scratches(
     }
 }
 
+// Each test gets its own recovery tree, including the real recording tests on macOS.
+#[cfg(test)]
+pub fn recovery_root() -> PathBuf {
+    thread_local! {
+        static ROOT: tempfile::TempDir = tempfile::tempdir().expect("test recovery folder");
+    }
+    ROOT.with(|dir| dir.path().to_owned())
+}
+
 /// Root holding the per-session recovery subdirs. Each subdir is a full frame store
 /// (gigabytes), so we retain only a couple (see [`new_session_dir`]) and prune the rest.
+#[cfg(not(test))]
 pub fn recovery_root() -> PathBuf {
     // macOS clears `$TMPDIR` of files untouched for a few days, which would quietly eat an
     // unrecovered take; the user's Caches folder is left alone.
@@ -356,7 +376,13 @@ pub fn recovery_root() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home).join("Library/Caches/dev.vuoom.desktop/vuoom-recovery");
     }
-    std::env::temp_dir().join("vuoom-recovery")
+    // The Store's copy keeps its own takes: two running side by side would prune each other's.
+    let name = if cfg!(feature = "store") {
+        "vuoom-store-recovery"
+    } else {
+        "vuoom-recovery"
+    };
+    std::env::temp_dir().join(name)
 }
 
 /// Free bytes available to the caller on the volume backing `path`. `None` if the query
@@ -463,7 +489,8 @@ fn session_dirs() -> Vec<PathBuf> {
     if let Ok(entries) = fs::read_dir(recovery_root()) {
         for e in entries.flatten() {
             let p = e.path();
-            if p.is_dir() {
+            // A link isn't a session: pruning one would empty the folder it points at.
+            if e.file_type().is_ok_and(|kind| kind.is_dir()) {
                 if let Some(id) = session_id_of(&p) {
                     dirs.push((id, p));
                 }
@@ -511,6 +538,122 @@ pub fn mark_kept(dir: &Path) {
     let _ = fs::write(dir.join(KEPT_MARKER), b"");
 }
 
+/// The take in `dir` has footage no project or export holds (again).
+pub fn clear_kept(dir: &Path) {
+    let _ = fs::remove_file(dir.join(KEPT_MARKER));
+}
+
+/// A private sibling for writes that must leave the original intact on failure.
+pub(crate) struct Staging(pub PathBuf);
+
+impl Staging {
+    pub fn keep(mut self) {
+        self.0.clear();
+    }
+
+    pub fn new(parent: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".vuoom-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// Replace a session's `project.json` in one step: a write cut off half way leaves the
+/// earlier one.
+pub fn write_manifest(dir: &Path, json: &str) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let part = dir.join(format!(".project-{}-{id}.tmp", std::process::id()));
+        let mut file = match File::create_new(&part) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        // On the disk before the rename, or a power cut could leave an empty manifest.
+        let written = file
+            .write_all(json.as_bytes())
+            .and_then(|()| file.sync_data());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&part, project_path(dir)));
+        if result.is_err() {
+            let _ = fs::remove_file(part);
+        }
+        return result;
+    }
+}
+
+fn copy_folder(src: &Path, dst: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            fs::create_dir(&to)?;
+            copy_folder(&entry.path(), &to)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), to)?;
+        } else {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(())
+}
+
+/// Move a scratch or sample folder into the take rotation, where a crash can't lose it. The
+/// rename needs every file in it closed; otherwise the folder is copied.
+pub fn promote_to_session(dir: &Path) -> Result<PathBuf, String> {
+    let root = recovery_root();
+    let dst = root.join(next_session_id().to_string());
+    let promote = || -> io::Result<()> {
+        fs::create_dir_all(&root)?;
+        if dst.try_exists()? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if fs::rename(dir, &dst).is_err() {
+            let stage = Staging::new(&root)?;
+            copy_folder(dir, &stage.0)?;
+            fs::rename(&stage.0, &dst)?;
+            stage.keep();
+            let _ = fs::remove_dir_all(dir);
+        }
+        Ok(())
+    };
+    promote().map_err(|e| {
+        tracing::warn!("promoting a take failed: {e}");
+        "There isn't enough disk space to add the take. Free up some space and try again."
+    })?;
+    Ok(dst)
+}
+
+/// Remove staging folders a crash left in the recovery root. Run at startup, when none can be
+/// in use.
+pub fn clear_leftovers() {
+    for entry in fs::read_dir(recovery_root())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry.file_name().to_string_lossy().starts_with(".vuoom-") {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Free a session's gigabytes but keep its manifest: everything in `dir` except
 /// `project.json` is removed.
 fn strip_session(dir: &Path) {
@@ -521,7 +664,7 @@ fn strip_session(dir: &Path) {
             if path == manifest {
                 continue;
             }
-            if path.is_dir() {
+            if e.file_type().is_ok_and(|kind| kind.is_dir()) {
                 let _ = fs::remove_dir_all(&path);
             } else {
                 let _ = fs::remove_file(&path);
@@ -531,13 +674,30 @@ fn strip_session(dir: &Path) {
     let _ = fs::write(dir.join(PRUNED_MARKER), b"");
 }
 
+/// The takes the next recording prunes: all that hold frames but the newest
+/// `KEEP_SESSIONS - 1`. Of those never saved or exported only the oldest goes, so a yes to the
+/// one question the UI asks never costs a take it didn't mention.
+fn victims(protect: Option<&Path>) -> Vec<PathBuf> {
+    let kept = |d: &PathBuf| d.join(KEPT_MARKER).is_file();
+    let mut dirs: Vec<_> = session_dirs()
+        .into_iter()
+        .filter(|d| !protect.is_some_and(|p| same_dir(d, p)) && holds_frames(d))
+        .skip(KEEP_SESSIONS - 1)
+        .collect();
+    let oldest = dirs.iter().rposition(|d| !kept(d));
+    let mut i = 0;
+    dirs.retain(|d| {
+        i += 1;
+        kept(d) || Some(i - 1) == oldest
+    });
+    dirs
+}
+
 /// The earlier take the next recording would prune although it was never saved as a
 /// project or exported, if there is one. The UI asks before recording over it.
-pub fn take_at_risk() -> Option<PathBuf> {
-    session_dirs()
+pub fn take_at_risk(protect: Option<&Path>) -> Option<PathBuf> {
+    victims(protect)
         .into_iter()
-        .filter(|d| holds_frames(d))
-        .skip(KEEP_SESSIONS - 1)
         .find(|d| !d.join(KEPT_MARKER).is_file())
 }
 
@@ -545,20 +705,23 @@ pub fn take_at_risk() -> Option<PathBuf> {
 /// [`KEEP_SESSIONS`] remain (counting the one being created). The newest existing session
 /// that holds frames, the last recording's recoverable store, is always kept, so starting a
 /// new take never destroys it. Returns the new dir.
-pub fn new_session_dir() -> PathBuf {
+pub fn new_session_dir(protect: Option<&Path>) -> PathBuf {
     let root = recovery_root();
     let _ = fs::create_dir_all(&root);
-    // Keep only the newest `KEEP_SESSIONS - 1` existing sessions with frames; the dir we're
-    // about to create takes the last slot. Older ones lose their frames (the gigabytes) now
-    // but keep their manifest, up to `KEEP_MANIFESTS` of them. An empty one goes entirely:
-    // a failed take must not push a real one out.
-    let mut kept = 0;
+    // The victims lose their frames (the gigabytes) now but keep their manifest, up to
+    // `KEEP_MANIFESTS` of them. An empty one goes entirely: a failed take must not push a real
+    // one out.
+    let victims = victims(protect);
     let mut manifests = 0;
     for old in session_dirs() {
+        if protect.is_some_and(|p| same_dir(&old, p)) {
+            continue;
+        }
         let has_frames = holds_frames(&old);
-        if has_frames && kept < KEEP_SESSIONS - 1 {
-            kept += 1;
-        } else if has_frames && manifests < KEEP_MANIFESTS && project_path(&old).is_file() {
+        if has_frames && !victims.contains(&old) {
+            continue;
+        }
+        if has_frames && manifests < KEEP_MANIFESTS && project_path(&old).is_file() {
             strip_session(&old);
             manifests += 1;
         } else if !has_frames && manifests < KEEP_MANIFESTS && old.join(PRUNED_MARKER).is_file() {
@@ -567,9 +730,18 @@ pub fn new_session_dir() -> PathBuf {
             let _ = fs::remove_dir_all(&old);
         }
     }
-    let dir = root.join(next_session_id().to_string());
-    let _ = fs::create_dir_all(&dir);
-    dir
+    let mut id = next_session_id();
+    loop {
+        let dir = root.join(id.to_string());
+        if protect.is_some_and(|p| same_dir(&dir, p)) {
+            id = id.wrapping_add(1);
+            continue;
+        }
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => id = id.wrapping_add(1),
+            _ => return dir,
+        }
+    }
 }
 
 /// Whether two recovery dirs refer to the same session (compared by id, falling back to a
@@ -685,47 +857,78 @@ const DISK_QUEUE: usize = 16;
 /// Keeps a rare 33 MB raw fallback from sitting idle in the recycle pool forever.
 const MAX_RECYCLED_PACKED: usize = 16 << 20;
 
-/// Appends to `frames.raw` on its own thread, so writing never holds up encoding.
+/// Appends pixels and their index on its own thread, so writing never holds up encoding.
 struct DiskWriter {
     completed: std::sync::mpsc::Receiver<usize>,
     /// Encoded output buffers returned by the writer thread for reuse by [`encode_frame`].
     recycle_rx: std::sync::mpsc::Receiver<Vec<u8>>,
     pending: usize,
-    tx: Option<SyncSender<Vec<u8>>>,
+    tx: Option<SyncSender<(Vec<u8>, FrameRec)>>,
     thread: Option<JoinHandle<Result<(), String>>>,
     /// Why writing stopped, for [`Self::write`] to report on the next frame.
     failed: Arc<Mutex<Option<String>>>,
 }
 
 impl DiskWriter {
-    fn new(file: File) -> Self {
-        let (tx, rx) = sync_channel::<Vec<u8>>(DISK_QUEUE);
+    fn new(file: File, index: File, interval: std::time::Duration) -> Self {
+        let (tx, rx) = sync_channel::<(Vec<u8>, FrameRec)>(DISK_QUEUE);
         let (done, completed) = std::sync::mpsc::channel();
         let (recycle_tx, recycle_rx) = sync_channel::<Vec<u8>>(4);
         let failed = Arc::new(Mutex::new(None));
         let note = Arc::clone(&failed);
         let thread = std::thread::spawn(move || -> Result<(), String> {
             let mut out = BufWriter::with_capacity(1 << 20, file);
-            let mut result = Ok(());
-            // Once a write has failed the rest are dropped, but the queue is still drained.
-            for mut bytes in rx {
-                let len = bytes.len();
-                if result.is_ok() {
-                    result = out
-                        .write_all(&bytes)
-                        .map_err(|e| format!("frame write: {e}"));
-                    if let Err(e) = &result {
-                        *note.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+            let mut idx = BufWriter::new(index);
+            let mut write = || -> io::Result<()> {
+                use std::sync::mpsc::RecvTimeoutError;
+                use std::time::Instant;
+
+                let mut last: Option<Instant> = None;
+                let mut dirty = false;
+                loop {
+                    // A still screen may never send another frame to trigger a flush.
+                    let item = if let Some(at) = last.filter(|_| dirty) {
+                        let elapsed = Instant::now().duration_since(at);
+                        match rx.recv_timeout(interval.saturating_sub(elapsed)) {
+                            Ok(item) => Some(item),
+                            Err(RecvTimeoutError::Timeout) => None,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        Some(match rx.recv() {
+                            Ok(item) => item,
+                            Err(_) => break,
+                        })
+                    };
+                    let mut completed = None;
+                    if let Some((mut bytes, rec)) = item {
+                        out.write_all(&bytes)?;
+                        idx.write_all(&encode_rec(&rec))?;
+                        dirty = true;
+                        completed = Some(bytes.len());
+                        if !bytes.is_empty() && bytes.capacity() <= MAX_RECYCLED_PACKED {
+                            bytes.clear();
+                            let _ = recycle_tx.try_send(bytes);
+                        }
+                    }
+                    if last.is_none_or(|at| at.elapsed() >= interval) {
+                        out.flush()?;
+                        idx.flush()?;
+                        last = Some(Instant::now());
+                        dirty = false;
+                    }
+                    if let Some(len) = completed {
+                        let _ = done.send(len);
                     }
                 }
-                let _ = done.send(len);
-                if bytes.capacity() <= MAX_RECYCLED_PACKED {
-                    bytes.clear();
-                    let _ = recycle_tx.try_send(bytes);
-                }
+                out.flush()?;
+                idx.flush()
+            };
+            let result = write().map_err(|e| format!("frame write: {e}"));
+            if let Err(e) = &result {
+                *note.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
             }
-            result?;
-            out.flush().map_err(|e| format!("frame flush: {e}"))
+            result
         });
         Self {
             completed,
@@ -743,7 +946,7 @@ impl DiskWriter {
     }
 
     /// Queue `bytes` for the disk. Fails once an earlier write has.
-    fn write(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+    fn write(&mut self, bytes: Vec<u8>, rec: FrameRec) -> Result<(), String> {
         self.pending -= self.completed.try_iter().sum::<usize>();
         while self.pending != 0 && self.pending + bytes.len() > (96 << 20) {
             self.pending -= self.completed.recv().map_err(|_| "frame writer closed")?;
@@ -756,7 +959,7 @@ impl DiskWriter {
         drop(failed);
         match &self.tx {
             Some(tx) => tx
-                .send(bytes)
+                .send((bytes, rec))
                 .map_err(|_| "frame write: writer gone".to_string()),
             None => Err("frame write: store closed".into()),
         }
@@ -788,11 +991,7 @@ pub struct FrameWriter {
     disk: DiskWriter,
     strips: Vec<StripScratch>,
     disk_allowance: u64,
-    /// Append-only index: one `REC_SIZE` record per frame, flushed a few times a second.
-    idx: BufWriter<File>,
     offset: u64,
-    /// Frames appended since the index buffer was last pushed to the OS.
-    since_flush: u32,
     /// Last distinct frame written, for deduplication and delta encoding (see [`push`]).
     prev: Option<PrevFrame>,
     /// Delta records written since the last anchor (keyframe / raw) record.
@@ -827,12 +1026,10 @@ impl FrameWriter {
         let idx = File::create(index_path(&dir)).map_err(|e| format!("frame index: {e}"))?;
         Ok(Self {
             dir,
-            disk: DiskWriter::new(file),
+            disk: DiskWriter::new(file, idx, CHECKPOINT),
             strips: Vec::new(),
             disk_allowance: 0,
-            idx: BufWriter::new(idx),
             offset: 0,
-            since_flush: 0,
             prev: None,
             since_key: 0,
             stats: StoreStats::default(),
@@ -897,17 +1094,18 @@ impl FrameWriter {
     /// Takes the frame by value so a distinct frame's buffer MOVES into the `prev` slot,
     /// cloning it would add a multi-MB memcpy per frame to the drain's hot path.
     pub fn push(&mut self, f: CapturedFrame) -> Result<(), String> {
-        let raw_len = if f.bgra.is_empty() {
-            u64::from(f.width) * u64::from(f.height) * 4
-        } else {
-            f.bgra.len() as u64
-        };
-        self.stats.frames += 1;
-        self.stats.raw_bytes += raw_len;
+        let raw_len = frame_bytes(f.width, f.height)? as u64;
         let same_dims = self
             .prev
             .as_ref()
             .is_some_and(|p| p.w == f.width && p.h == f.height);
+        let empty_dup = same_dims && f.bgra.is_empty() && f.dirty.is_some_and(|(a, b)| a >= b);
+        if (!empty_dup && f.bgra.len() as u64 != raw_len) || self.stats.frames >= MAX_RECORDS as u64
+        {
+            return Err(DAMAGED.into());
+        }
+        self.stats.frames += 1;
+        self.stats.raw_bytes += raw_len;
         // The rows that may differ from the previous frame (meaningless against a frame of
         // another size, and clamped: a span past the frame's end must not slice past it).
         let band = f
@@ -930,6 +1128,7 @@ impl FrameWriter {
                 }),
                 None => self.prev.as_ref().is_some_and(|p| p.bgra == f.bgra),
             };
+        let mut payload = Vec::new();
         let rec = if pre_dup {
             self.emit_dup(f)?
         } else {
@@ -961,7 +1160,7 @@ impl FrameWriter {
                 };
                 let written = bytes.len();
                 self.reserve_disk(written as u64 + REC_SIZE as u64)?;
-                self.disk.write(bytes)?;
+                payload = bytes;
                 let rec = FrameRec {
                     qpc: f.qpc,
                     w: f.width,
@@ -990,18 +1189,7 @@ impl FrameWriter {
                 rec
             }
         };
-        self.idx
-            .write_all(&encode_rec(&rec))
-            .map_err(|e| format!("frame index: {e}"))?;
-        // Cheap periodic flush (buffered, no fsync) so a crash strands at most a fraction of
-        // a second of frames. If the index runs ahead of what actually reached frames.raw,
-        // `open` trims the excess, so this interleaving is always safe.
-        self.since_flush += 1;
-        if self.since_flush >= INDEX_FLUSH_EVERY {
-            self.idx.flush().map_err(|e| format!("frame index: {e}"))?;
-            self.since_flush = 0;
-        }
-        Ok(())
+        self.disk.write(payload, rec)
     }
 
     /// Wait until every frame pushed so far is on disk, and say if one couldn't be written.
@@ -1013,10 +1201,8 @@ impl FrameWriter {
     /// Flush both files and reopen the store for reading.
     pub fn finish(mut self) -> Result<FrameStore, String> {
         self.settle()?;
-        self.idx.flush().map_err(|e| format!("frame index: {e}"))?;
         self.log_stats();
         drop(self.disk);
-        drop(self.idx);
         FrameStore::open(&self.dir)
     }
 
@@ -1032,9 +1218,7 @@ impl FrameWriter {
         if let Err(e) = self.disk.close() {
             tracing::warn!("salvage flush of frame data failed (expected on a full disk): {e}");
         }
-        let _ = self.idx.flush();
         drop(self.disk);
-        drop(self.idx);
         FrameStore::open(&self.dir)
     }
 
@@ -1082,6 +1266,8 @@ struct ReadState {
     scratch: Vec<u8>,
     /// Persistent per-strip LZ4 delta decompression scratch buffers.
     decode_scratches: Vec<Vec<u8>>,
+    /// Distinct delta records on the path back to a cached frame or anchor.
+    replay: Vec<usize>,
     /// Recycled evicted pixel buffer reused when cloning a cached base or decoding an anchor.
     spare_frame: Option<Vec<u8>>,
 }
@@ -1111,9 +1297,16 @@ impl ReadState {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SeekLink {
+    anchor: u32,
+    distinct: u32,
+}
+
 /// Read side of the store: random access by frame number.
 pub struct FrameStore {
     index: Vec<FrameRec>,
+    links: Vec<SeekLink>,
     /// Immutable file handle used for lock-free positional reads (`seek_read` / `read_exact_at`).
     file: File,
     read: Mutex<ReadState>,
@@ -1121,44 +1314,82 @@ pub struct FrameStore {
     uid: u64,
 }
 
+/// Where the pixels end once `rec` is in the store, or `None` if the record can't be right:
+/// each is a whole frame of a sane size, and leans on nothing but the one before it.
+fn end_after(rec: &FrameRec, prev: Option<&FrameRec>, end: u64) -> Option<u64> {
+    let bytes = frame_bytes(rec.w, rec.h).ok()?;
+    let next = rec.offset.checked_add(u64::from(rec.len))?;
+    // Clock readings far from the limits, so the difference of any two fits.
+    if rec.len == 0 || rec.len as usize > bytes || rec.qpc.unsigned_abs() >= 1 << 62 {
+        return None;
+    }
+    let same_size = prev.is_some_and(|p| (p.w, p.h) == (rec.w, rec.h));
+    let same_range = prev.is_some_and(|p| (p.offset, p.len) == (rec.offset, rec.len));
+    // Old raw stores can repeat a byte range without a duplicate flag.
+    let legacy_dup = rec.flags == 0 && same_range && prev.is_some_and(|p| p.flags == 0);
+    if rec.flags == FLAG_DUP || legacy_dup {
+        return (same_range && same_size).then_some(end);
+    }
+    let whole = match rec.flags {
+        0 => rec.len as usize == bytes,
+        FLAG_COMPRESSED => true,
+        flags => flags == (FLAG_COMPRESSED | FLAG_DELTA) && same_size,
+    };
+    (whole && rec.offset >= end).then_some(next)
+}
+
 impl FrameStore {
     /// Open the store in `dir` (`frames.raw` + `index.bin`).
     ///
     /// Robust against a crash mid-recording: fixed-size records mean a torn trailing record
-    /// is simply ignored (`chunks_exact`), and any frame whose bytes didn't fully reach
+    /// is simply ignored, and any frame whose bytes didn't fully reach
     /// `frames.raw` is dropped, so the store only exposes frames that read back cleanly.
     pub fn open(dir: &Path) -> Result<Self, String> {
         static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-        let bytes = fs::read(index_path(dir)).map_err(|e| format!("frame index: {e}"))?;
+        let idx = File::open(index_path(dir)).map_err(|e| format!("frame index: {e}"))?;
+        let count = idx.metadata().map_err(|e| e.to_string())?.len() / REC_SIZE as u64;
+        if count > MAX_RECORDS as u64 {
+            return Err(DAMAGED.into());
+        }
+        let mut reader = io::BufReader::new(idx);
         let file = File::open(raw_path(dir)).map_err(|e| format!("frame file: {e}"))?;
-        let raw_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        // Records append in capture order. A frame that writes new pixels has a strictly
-        // higher offset than any before it; a deduplicated frame back-references earlier bytes
-        // (a smaller offset already known to be on disk). So the *first* record whose bytes run
-        // past what's on disk is always a forward-writing one and marks the end of the
-        // recoverable prefix, everything after it is untrustworthy, hence `break`. A dup
-        // record points backward and always passes the check, so it's never the trip wire.
-        // A delta record only decodes on top of its predecessor, so the prefix must also
-        // start at an anchor; a store that doesn't is treated as empty.
-        let mut index = Vec::with_capacity(bytes.len() / REC_SIZE);
-        for chunk in bytes.as_chunks::<REC_SIZE>().0 {
-            let rec = decode_rec(chunk);
-            if rec.offset + u64::from(rec.len) > raw_len {
-                break;
+        let raw_len = file.metadata().map_err(|e| e.to_string())?.len();
+        let mut index: Vec<FrameRec> = Vec::new();
+        let mut links = Vec::new();
+        let mut link = SeekLink::default();
+        let mut end = 0;
+        let mut chunk = [0; REC_SIZE];
+        for _ in 0..count {
+            reader.read_exact(&mut chunk).map_err(|_| DAMAGED)?;
+            let rec = decode_rec(&chunk);
+            // The first record that can't be right ends what can be played, whether its pixels
+            // never reached the disk or a power cut left zeros in its place. All before it
+            // still plays: one bad byte must not cost the user the whole take.
+            match end_after(&rec, index.last(), end) {
+                Some(next) if next <= raw_len => end = next,
+                _ => break,
             }
-            if index.is_empty() && !rec.is_anchor() {
-                break;
+            if rec.is_anchor() {
+                link.anchor = index.len() as u32;
             }
+            if rec.flags != FLAG_DUP {
+                link.distinct = index.len() as u32;
+            }
+            links.try_reserve(1).map_err(|_| DAMAGED)?;
+            links.push(link);
+            index.try_reserve(1).map_err(|_| DAMAGED)?;
             index.push(rec);
         }
         Ok(Self {
             index,
+            links,
             file,
             read: Mutex::new(ReadState {
                 cache: VecDeque::with_capacity(CACHE_MAX_FRAMES),
                 cache_bytes: 0,
                 scratch: Vec::new(),
                 decode_scratches: Vec::new(),
+                replay: Vec::with_capacity(KEY_EVERY as usize),
                 spare_frame: None,
             }),
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
@@ -1205,7 +1436,7 @@ impl FrameStore {
     /// sequential access (playback, export) costs exactly one delta per frame, or nothing at
     /// all for a duplicate.
     pub fn frame(&self, i: usize) -> Result<StoredFrame, String> {
-        self.frame_cancellable(i, &|| false)?
+        self.decode(i, &|| false, true)?
             .ok_or_else(|| "frame decode cancelled".into())
     }
 
@@ -1215,6 +1446,15 @@ impl FrameStore {
         &self,
         i: usize,
         is_stale: &dyn Fn() -> bool,
+    ) -> Result<Option<StoredFrame>, String> {
+        self.decode(i, is_stale, false)
+    }
+
+    fn decode(
+        &self,
+        i: usize,
+        is_stale: &dyn Fn() -> bool,
+        sequential: bool,
     ) -> Result<Option<StoredFrame>, String> {
         self.index.get(i).ok_or("no such frame")?;
         if is_stale() {
@@ -1229,13 +1469,13 @@ impl FrameStore {
             return Ok(None);
         }
         // Walk back to the nearest anchor or cached frame (whichever is closer).
-        let mut start = i;
+        let mut start = self.links[i].distinct as usize;
         let mut cached_pos = None;
-        while start > 0 {
-            if self.index[start].is_anchor() {
-                break;
-            }
-            start -= 1;
+        rs.replay.clear();
+        while !self.index[start].is_anchor() {
+            rs.replay.try_reserve(1).map_err(|_| DAMAGED)?;
+            rs.replay.push(start);
+            start = self.links[start - 1].distinct as usize;
             if let Some(pos) = rs
                 .cache
                 .iter()
@@ -1245,32 +1485,33 @@ impl FrameStore {
                 break;
             }
         }
-        if start == 0 && cached_pos.is_none() && !self.index[0].is_anchor() {
-            return Err("frame store has no keyframe".into());
-        }
-        let replay = &self.index[start + 1..=i];
-        // Decode the starting frame into a working buffer (reusing `spare_frame`), then replay forward to `i`.
         let spare = rs.spare_frame.take();
         let mut buf = match cached_pos {
+            // Only consume a sequential predecessor if no preview or queued frame owns it.
+            Some(pos)
+                if sequential
+                    && rs.replay.len() == 1
+                    && Arc::strong_count(&rs.cache[pos].1) == 1 =>
+            {
+                let (_, pixels) = rs.cache.remove(pos).unwrap();
+                rs.cache_bytes -= pixels.capacity();
+                rs.spare_frame = spare;
+                Arc::unwrap_or_clone(pixels)
+            }
             Some(pos) => {
                 let mut dst = spare.unwrap_or_default();
                 dst.clear();
+                reserve(&mut dst, rs.cache[pos].1.len())?;
                 dst.extend_from_slice(&rs.cache[pos].1);
                 dst
             }
             None => self.decode_anchor(start, &mut rs.scratch, spare)?,
         };
-        for (k, &rec) in replay.iter().enumerate() {
+        for &k in rs.replay.iter().rev() {
+            let rec = self.index[k];
             if is_stale() {
                 rs.spare_frame = Some(buf);
                 return Ok(None);
-            }
-            if rec.flags & FLAG_DUP != 0 {
-                continue;
-            }
-            if rec.flags & FLAG_DELTA == 0 {
-                buf = self.decode_anchor(start + 1 + k, &mut rs.scratch, Some(buf))?;
-                continue;
             }
             if buf.len() != rec.w as usize * rec.h as usize * 4 {
                 rs.spare_frame = Some(buf);
@@ -1293,8 +1534,7 @@ impl FrameStore {
 
     /// The index of the nearest anchor (keyframe) at or before `i`, without decoding pixels.
     pub fn anchor_index_near(&self, i: usize) -> Option<usize> {
-        self.index.get(i)?;
-        (0..=i).rev().find(|&k| self.index[k].is_anchor())
+        self.links.get(i).map(|link| link.anchor as usize)
     }
 
     /// The nearest frame at or before `i` that decodes on its own: as good as frame `i` for
@@ -1319,10 +1559,7 @@ impl FrameStore {
         spare: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, String> {
         let rec = self.index[k];
-        let expected = (rec.w as usize)
-            .checked_mul(rec.h as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| "frame dimensions overflow".to_string())?;
+        let expected = frame_bytes(rec.w, rec.h)?;
         if rec.flags & FLAG_COMPRESSED == 0 {
             let mut out = spare.unwrap_or_default();
             read_payload_at(&self.file, &rec, &mut out)?;
@@ -1338,6 +1575,7 @@ impl FrameStore {
         }
         read_payload_at(&self.file, &rec, payload)?;
         let mut out = spare.unwrap_or_default();
+        reserve(&mut out, expected)?;
         out.resize(expected, 0);
         decode_frame(payload, rec.w, rec.h, &mut out, false)?;
         Ok(out)
@@ -1385,6 +1623,7 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 
 /// Read one record's payload bytes into `buf` (resized to fit) via positional I/O.
 fn read_payload_at(file: &File, rec: &FrameRec, buf: &mut Vec<u8>) -> Result<(), String> {
+    reserve(buf, rec.len as usize)?;
     buf.resize(rec.len as usize, 0);
     read_exact_at(file, buf, rec.offset).map_err(|e| format!("frame read: {e}"))
 }
@@ -1397,7 +1636,8 @@ pub fn copy_store(src: &Path, dst: &Path, map_qpc: impl Fn(i64) -> i64) -> Resul
     fs::create_dir_all(dst).map_err(|e| format!("store dir: {e}"))?;
     let _ = fs::remove_file(legacy_index_path(dst));
     fs::copy(raw_path(src), raw_path(dst)).map_err(|e| format!("copy frames: {e}"))?;
-    let mut idx = Vec::with_capacity(store.len() * REC_SIZE);
+    let mut idx = Vec::new();
+    reserve(&mut idx, store.len() * REC_SIZE)?;
     for r in store.recs() {
         idx.extend_from_slice(&encode_rec(&FrameRec {
             qpc: map_qpc(r.qpc),
@@ -1409,38 +1649,87 @@ pub fn copy_store(src: &Path, dst: &Path, map_qpc: impl Fn(i64) -> i64) -> Resul
 }
 
 /// Add the store in `take` to the end of the store in `base`, with `shift` added to each of
-/// its timestamps, and reopen it. The frames are copied as they are; the first of a take is
+/// its timestamps, and reopen it. Frames of `base` past that point are left over from an
+/// earlier take that was never added completely: they go. The frames are copied as they are; the first of a take is
 /// always a keyframe, so nothing in it depends on what now comes before it. The pixels land
-/// first and the index last, so a crash part way leaves `base` as it was.
+/// first so the index never points into an unfinished copy.
 pub fn append_store(base: &Path, take: &Path, shift: i64) -> Result<FrameStore, String> {
+    let original = FrameStore::open(base)?;
     let added = FrameStore::open(take)?;
-    let at = fs::metadata(raw_path(base))
-        .map_err(|e| format!("frame file: {e}"))?
-        .len();
-    let mut out = fs::OpenOptions::new()
-        .append(true)
-        .open(raw_path(base))
-        .map_err(|e| format!("frame file: {e}"))?;
-    let mut from = File::open(raw_path(take)).map_err(|e| format!("frame file: {e}"))?;
-    std::io::copy(&mut from, &mut out).map_err(|e| format!("copy frames: {e}"))?;
-    out.flush().map_err(|e| format!("copy frames: {e}"))?;
-    let mut idx = Vec::with_capacity(added.len() * REC_SIZE);
-    for r in added.recs() {
-        idx.extend_from_slice(&encode_rec(&FrameRec {
-            qpc: r.qpc + shift,
-            offset: r.offset + at,
-            ..*r
-        }));
+    let end = |recs: &[FrameRec]| {
+        let last = recs.last().ok_or(DAMAGED)?;
+        last.offset.checked_add(u64::from(last.len)).ok_or(DAMAGED)
+    };
+    let first = added.recs().first().ok_or(DAMAGED)?.qpc;
+    let first = first.checked_add(shift).ok_or(DAMAGED)?;
+    let own = original.recs().partition_point(|r| r.qpc <= first);
+    let at = end(&original.recs()[..own])?;
+    let bytes = end(added.recs())?;
+    let count = own.checked_add(added.len()).ok_or(DAMAGED)?;
+    if count > MAX_RECORDS || at.checked_add(bytes).is_none() {
+        return Err(DAMAGED.into());
     }
-    let mut index = fs::OpenOptions::new()
-        .append(true)
-        .open(index_path(base))
-        .map_err(|e| format!("frame index: {e}"))?;
-    index
-        .write_all(&idx)
-        .map_err(|e| format!("frame index: {e}"))?;
-    drop(index);
-    FrameStore::open(base)
+    let idx_len = (own * REC_SIZE) as u64;
+    drop(original);
+    let stage = Staging::new(base).map_err(|e| format!("frame index: {e}"))?;
+    let open = |path| File::options().read(true).write(true).open(path);
+    let mut raw = open(raw_path(base)).map_err(|e| format!("frame file: {e}"))?;
+    let mut idx = open(index_path(base)).map_err(|e| format!("frame index: {e}"))?;
+    // Save only what is cut off. They must not become readable when the new pixels arrive.
+    let save_tail = |file: &mut File, start, name: &str| -> io::Result<File> {
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = File::create_new(stage.0.join(name))?;
+        io::copy(file, &mut tail)?;
+        file.seek(SeekFrom::Start(start))?;
+        Ok(tail)
+    };
+    let mut raw_tail = save_tail(&mut raw, at, "pixels").map_err(|e| e.to_string())?;
+    let mut idx_tail = save_tail(&mut idx, idx_len, "records").map_err(|e| e.to_string())?;
+    let result = (|| -> Result<FrameStore, String> {
+        idx.set_len(idx_len).map_err(|e| e.to_string())?;
+        raw.set_len(at).map_err(|e| e.to_string())?;
+        let mut src = File::open(raw_path(take))
+            .map_err(|e| e.to_string())?
+            .take(bytes);
+        if io::copy(&mut src, &mut raw).map_err(|e| e.to_string())? != bytes {
+            return Err(DAMAGED.into());
+        }
+        raw.flush().map_err(|e| e.to_string())?;
+        let mut out = BufWriter::new(&mut idx);
+        for r in added.recs() {
+            out.write_all(&encode_rec(&FrameRec {
+                qpc: r.qpc.checked_add(shift).ok_or(DAMAGED)?,
+                offset: r.offset.checked_add(at).ok_or(DAMAGED)?,
+                ..*r
+            }))
+            .map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        drop(out);
+        let joined = FrameStore::open(base)?;
+        if joined.len() != count {
+            return Err(DAMAGED.into());
+        }
+        Ok(joined)
+    })();
+    if result.is_err() {
+        // On a full disk release both appends before restoring either old tail.
+        let pixels = raw.set_len(at);
+        let records = idx.set_len(idx_len);
+        let restore = |file: &mut File, start, tail: &mut File| -> io::Result<()> {
+            file.seek(SeekFrom::Start(start))?;
+            tail.rewind()?;
+            io::copy(tail, file)?;
+            file.flush()
+        };
+        let a = pixels.and_then(|()| restore(&mut raw, at, &mut raw_tail));
+        let b = records.and_then(|()| restore(&mut idx, idx_len, &mut idx_tail));
+        if let Err(e) = a.and(b) {
+            tracing::error!("restoring frame tails failed: {e}");
+            stage.keep();
+        }
+    }
+    result
 }
 
 /// How many frame records `dir`'s index holds, readable or not. More than
@@ -1489,6 +1778,91 @@ mod tests {
         assert_eq!(f.height, 2);
         assert_eq!(f.qpc, qpc);
         assert_eq!(*f.bgra, vec![fill; 16], "frame {i} pixels");
+    }
+
+    #[test]
+    fn rotation_protects_the_base_and_reports_only_unkept_victims() {
+        let root = recovery_root();
+        let base = root.join("1");
+        let other = root.join("2");
+        let recent = root.join("3");
+        for dir in [&base, &other, &recent] {
+            fs::create_dir(dir).unwrap();
+            fs::write(raw_path(dir), b"x").unwrap();
+            write_manifest(dir, "old").unwrap();
+            write_manifest(dir, "new").unwrap();
+        }
+        mark_kept(&other);
+        assert_eq!(take_at_risk(Some(&base)), None);
+        clear_kept(&other);
+        assert_eq!(take_at_risk(Some(&base)).as_ref(), Some(&other));
+        new_session_dir(Some(&base));
+        assert!(holds_frames(&base) && holds_frames(&recent));
+        assert!(!holds_frames(&other));
+        assert_eq!(fs::read(project_path(&other)).unwrap(), b"new");
+        assert_ne!(std::thread::spawn(recovery_root).join().unwrap(), root);
+    }
+
+    #[test]
+    fn a_recording_costs_at_most_the_one_take_it_asked_about() {
+        let root = recovery_root();
+        for id in 1..=4 {
+            let dir = root.join(id.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(raw_path(&dir), b"x").unwrap();
+            write_manifest(&dir, "take").unwrap();
+        }
+        let holds = |id: u32| holds_frames(&root.join(id.to_string()));
+        // 1 and 2 were never kept, 3 was: the next recording may take 3 and the oldest.
+        mark_kept(&root.join("3"));
+        assert_eq!(take_at_risk(None), Some(root.join("1")));
+        new_session_dir(None);
+        assert_eq!([1, 2, 3, 4].map(holds), [false, true, false, true]);
+        assert_eq!(take_at_risk(None), Some(root.join("2")));
+    }
+
+    #[test]
+    fn promotion_preserves_files_without_rotating_sessions() {
+        let src = sample_dir();
+        fs::create_dir(&src).unwrap();
+        fs::write(raw_path(&src), b"pixels").unwrap();
+        let dir = promote_to_session(&src).unwrap();
+        assert!(session_id_of(&dir).is_some());
+        assert_eq!(fs::read(raw_path(&dir)).unwrap(), b"pixels");
+        assert!(!src.exists());
+        assert!(promote_to_session(&src).is_err());
+        assert_eq!(session_dirs(), [dir]);
+    }
+
+    #[test]
+    fn writer_checkpoints_first_frame_and_quiet_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = DiskWriter::new(
+            File::create(raw_path(dir.path())).unwrap(),
+            File::create(index_path(dir.path())).unwrap(),
+            std::time::Duration::from_millis(10),
+        );
+        for i in 0..2 {
+            let rec = FrameRec {
+                w: 1,
+                h: 1,
+                qpc: i,
+                offset: i as u64 * 4,
+                len: 4,
+                flags: 0,
+            };
+            disk.write(vec![i as u8; 4], rec).unwrap();
+            disk.pending -= disk.completed.recv().unwrap();
+            if i == 0 {
+                assert_eq!(FrameStore::open(dir.path()).unwrap().len(), 1);
+            }
+        }
+        let start = std::time::Instant::now();
+        while record_count(dir.path()) < 2 {
+            assert!(start.elapsed() < CHECKPOINT);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(FrameStore::open(dir.path()).unwrap().len(), 2);
     }
 
     #[test]
@@ -1569,6 +1943,95 @@ mod tests {
         assert_pixels(&store, 2, 0xBB, 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_that_cant_be_right_ends_the_store_but_not_the_take() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(raw_path(dir.path()), [0; 32]).unwrap();
+        let a = FrameRec {
+            qpc: 1,
+            w: 2,
+            h: 2,
+            offset: 0,
+            len: 16,
+            flags: 0,
+        };
+        let b = FrameRec { offset: 16, ..a };
+        let path = index_path(dir.path());
+        for bad in [
+            FrameRec {
+                offset: u64::MAX,
+                ..b
+            },
+            FrameRec {
+                flags: FLAG_DELTA,
+                ..b
+            },
+            FrameRec {
+                flags: FLAG_DUP | FLAG_COMPRESSED,
+                ..a
+            },
+            FrameRec {
+                flags: FLAG_DUP,
+                w: 1,
+                ..a
+            },
+            FrameRec {
+                flags: FLAG_DUP,
+                ..b
+            },
+            FrameRec {
+                flags: FLAG_DELTA | FLAG_COMPRESSED,
+                w: 4,
+                ..b
+            },
+            FrameRec {
+                flags: FLAG_COMPRESSED,
+                w: 100_000,
+                h: 100_000,
+                ..b
+            },
+            FrameRec { qpc: i64::MIN, ..b },
+            // What a power cut leaves behind.
+            FrameRec {
+                qpc: 0,
+                w: 0,
+                h: 0,
+                offset: 0,
+                len: 0,
+                flags: 0,
+            },
+            FrameRec { len: 15, ..b },
+            FrameRec { offset: 8, ..b },
+            FrameRec { offset: 40, ..b },
+        ] {
+            fs::write(&path, [encode_rec(&a), encode_rec(&bad)].concat()).unwrap();
+            let store = FrameStore::open(dir.path()).unwrap();
+            assert_eq!(store.len(), 1, "{bad:?}");
+            assert!(store.frame(0).is_ok());
+        }
+        fs::write(&path, [encode_rec(&a), encode_rec(&a)].concat()).unwrap();
+        assert_eq!(FrameStore::open(dir.path()).unwrap().len(), 2);
+        assert!(frame_bytes(8192, 4320).is_ok());
+    }
+
+    #[test]
+    fn push_checks_pixels_but_accepts_empty_repeats() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = FrameWriter::create(dir.path().to_owned()).unwrap();
+        let mut short = frame(1, 1);
+        short.bgra.pop();
+        assert!(w.push(short).is_err());
+        let empty = || CapturedFrame {
+            bgra: vec![],
+            dirty: Some((0, 0)),
+            ..frame(1, 2)
+        };
+        assert!(w.push(empty()).is_err());
+        w.push(frame(1, 1)).unwrap();
+        w.push(empty()).unwrap();
+        assert_pixels(&w.finish().unwrap(), 1, 1, 2);
     }
 
     #[test]
@@ -1800,6 +2263,39 @@ mod tests {
     }
 
     #[test]
+    fn append_restores_torn_tails_on_error_and_discards_them_on_success() {
+        let base = tempfile::tempdir().unwrap();
+        let take = tempfile::tempdir().unwrap();
+        let mut w = FrameWriter::create(base.path().to_owned()).unwrap();
+        w.push(frame(1, 1)).unwrap();
+        w.push(frame(2, 2)).unwrap();
+        w.finish().unwrap();
+        let raw = raw_path(base.path());
+        let idx = index_path(base.path());
+        File::options()
+            .write(true)
+            .open(&raw)
+            .unwrap()
+            .set_len(19)
+            .unwrap();
+        File::options()
+            .append(true)
+            .open(&idx)
+            .unwrap()
+            .write_all(b"tail")
+            .unwrap();
+        let before = (fs::read(&raw).unwrap(), fs::read(&idx).unwrap());
+        let mut w = FrameWriter::create(take.path().to_owned()).unwrap();
+        w.push(frame(3, 1)).unwrap();
+        w.finish().unwrap();
+        assert!(append_store(base.path(), take.path(), i64::MAX).is_err());
+        assert_eq!((fs::read(raw).unwrap(), fs::read(idx).unwrap()), before);
+        let joined = append_store(base.path(), take.path(), 2).unwrap();
+        assert_eq!(joined.len(), 2);
+        assert_pixels(&joined, 1, 3, 3);
+    }
+
+    #[test]
     fn a_take_appended_to_a_store_reads_back_after_it() {
         let (first, second) = (tmp_dir("base"), tmp_dir("take"));
         let mut w = FrameWriter::create(first.clone()).unwrap();
@@ -1822,6 +2318,30 @@ mod tests {
         assert_eq!(joined.qpc, 1000);
         let _ = fs::remove_dir_all(&first);
         let _ = fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn sequential_decode_skips_duplicates_and_reuses_only_unshared_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = FrameWriter::create(dir.path().to_owned()).unwrap();
+        for i in 0..100 {
+            writer.push(screen(128, 128, 0, i)).unwrap();
+        }
+        writer.push(screen(128, 128, 1, 100)).unwrap();
+        writer.push(screen(128, 128, 2, 101)).unwrap();
+        let store = writer.finish().unwrap();
+        assert_eq!(store.anchor_index_near(101), Some(0));
+        assert_eq!(store.links[99].distinct, 0);
+        let first = store.frame(99).unwrap();
+        let ptr = first.bgra.as_ptr();
+        drop(first);
+        let held = store.frame(100).unwrap();
+        assert_eq!(held.bgra.as_ptr(), ptr);
+        let next = store.frame(101).unwrap();
+        assert_ne!(held.bgra.as_ptr(), next.bgra.as_ptr());
+        assert_eq!(*held.bgra, screen(128, 128, 1, 0).bgra);
+        assert_eq!(*next.bgra, screen(128, 128, 2, 0).bgra);
+        assert_eq!(*store.frame(99).unwrap().bgra, screen(128, 128, 0, 0).bgra);
     }
 
     #[test]

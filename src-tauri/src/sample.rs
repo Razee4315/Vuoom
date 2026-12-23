@@ -42,8 +42,8 @@ fn text_line(px: &mut [u8], (x, y): (u32, u32), width: u32, seed: u32, c: [u8; 3
 
 /// The sample's picture at time `t` (seconds): a window that fills in as the take goes on.
 #[must_use]
-pub fn frame(t: f64) -> Vec<u8> {
-    let mut px = vec![0u8; WIDTH as usize * HEIGHT as usize * 4];
+pub fn frame_into(t: f64, mut px: Vec<u8>) -> Vec<u8> {
+    px.resize(WIDTH as usize * HEIGHT as usize * 4, 0);
     rect(&mut px, (0, 0, WIDTH, HEIGHT), BACKDROP);
     rect(&mut px, (80, 60, 1440, 780), PANEL);
     rect(&mut px, (80, 60, 1440, 56), SIDEBAR);
@@ -119,6 +119,19 @@ pub fn events() -> Vec<InputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recycled_frame_is_fully_repainted() {
+        let old = frame(7.0);
+        let buffer = old.as_ptr();
+        let reused = frame_into(0.0, old);
+        assert_eq!(reused.as_ptr(), buffer);
+        assert_eq!(reused, frame(0.0));
+    }
+
+    fn frame(t: f64) -> Vec<u8> {
+        frame_into(t, Vec::new())
+    }
 
     #[test]
     fn a_frame_is_the_size_it_says_and_opaque() {

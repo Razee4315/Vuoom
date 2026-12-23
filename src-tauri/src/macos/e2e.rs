@@ -30,7 +30,7 @@ fn sample_take_exports_gif_and_mp4() {
     println!("sample: {summary:?}");
     assert!(summary.frames > 10);
     session
-        .seek_with_gen(1.0, Some(960), session.bump_seek_gen())
+        .seek_with_gen(1.0, Some(960), false, session.bump_seek_gen())
         .expect("a frame composites");
 
     let dir = out_dir();
@@ -110,6 +110,4 @@ fn records_a_region_of_the_main_display() {
         .expect("MP4 export");
     println!("MP4 {} bytes at {}", size(&mp4), mp4.display());
     assert!(size(&mp4) > 10_000);
-    // Leave no "unsaved take" behind for the real app to offer to recover.
-    let _ = session.clear_recovery_storage();
 }

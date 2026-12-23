@@ -6,9 +6,9 @@
 //! clean-up plays a processed copy cached beside the recording (`mic.denoise.wav`, ...).
 //! See `docs/14-Audio.md` and `docs/16-Voice-Cleanup.md`.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -90,30 +90,51 @@ pub fn start(choice: &AudioChoice, dir: &Path, anchor: Anchor) -> (Captures, Vec
     (started, failed)
 }
 
-/// Stop a take's captures. Returns the tracks that recorded something, and failures.
-pub fn finish(captures: Captures) -> (Vec<AudioTrack>, Vec<String>) {
+/// Stop a take's captures. Returns the tracks that recorded something, the failures, and a
+/// note for the user about tracks with a part missing.
+pub fn finish(captures: Captures) -> (Vec<AudioTrack>, Vec<String>, Option<String>) {
     let mut tracks = Vec::new();
     let mut failed = Vec::new();
+    let mut partial = Vec::new();
     for (kind, rec) in captures {
-        match rec.finish() {
-            Ok(frames) if frames > 0 => tracks.push(AudioTrack::new(kind)),
-            Ok(_) => tracing::warn!("{kind:?} audio captured no samples"),
+        let outcome = match rec.finish_with_status() {
+            Ok(outcome) => outcome,
             Err(e) => {
                 tracing::warn!("{kind:?} audio failed: {e}");
                 failed.push(e);
+                continue;
             }
+        };
+        if let Some(e) = &outcome.warning {
+            tracing::warn!("{kind:?} audio ({} frames): {e}", outcome.frames);
+        }
+        if outcome.frames > 0 {
+            tracks.push(AudioTrack::new(kind));
+            if outcome.warning.is_some() {
+                partial.push(match kind {
+                    AudioKind::Mic => {
+                        "The microphone stopped early, so part of its sound is missing."
+                    }
+                    AudioKind::System => {
+                        "The computer's sound stopped early, so part of it is missing."
+                    }
+                });
+            }
+        } else if let Some(e) = outcome.warning {
+            failed.push(e);
         }
     }
-    (tracks, failed)
+    let partial = (!partial.is_empty()).then(|| partial.join("\n"));
+    (tracks, failed, partial)
 }
 
 /// The user-facing note for audio that couldn't be recorded, if any.
 pub fn warning(failed: &[String]) -> Option<String> {
     if failed.is_empty() {
-        None
-    } else {
-        Some(format!("Audio was not recorded: {}.", failed.join("; ")))
+        return None;
     }
+    let why: Vec<_> = failed.iter().map(|e| e.trim_end_matches('.')).collect();
+    Some(format!("Audio was not recorded: {}.", why.join("; ")))
 }
 
 /// Peak level of the capture of `kind`, if one is running.
@@ -158,6 +179,9 @@ fn load_audio<T>(
     open: impl Fn(&Path) -> Result<T, String>,
     cleaned: impl FnOnce(Pcm, Option<&Path>) -> Result<T, String>,
 ) -> Result<T, String> {
+    if !valid_offset(t.offset) {
+        return Err("This project's sound is damaged.".into());
+    }
     let raw = dir.join(t.kind.file_name());
     let Some(name) = t.cleaned_file_name() else {
         return open(&raw);
@@ -170,7 +194,7 @@ fn load_audio<T>(
             Err(e) => tracing::warn!("cached clean-up unreadable, redoing it: {e}"),
         }
     }
-    let pcm = vuoom_audio::clean::clean(&vuoom_audio::wav::read(&raw)?, t.denoise, t.level);
+    let pcm = vuoom_audio::clean::clean(&vuoom_audio::wav::read(&raw)?, t.denoise, t.level)?;
     // Written aside and renamed, so a half-written copy is never mistaken for a cache.
     let part = cached.with_extension("wav.part");
     let saved = (|| {
@@ -189,58 +213,192 @@ fn load_audio<T>(
     cleaned(pcm, Some(&cached))
 }
 
-/// Join an added take's audio onto a project's: `base` tracks in `base_dir` and `take` tracks
-/// in `take_dir`, the take starting at source time `at`. A track only one side has comes
-/// through (the other side's stretch is silent); a track both have is joined into one file,
-/// with silence over any gap. Returns the project's tracks.
-pub fn append(
-    base: Vec<AudioTrack>,
+const JOIN_ERROR: &str = "The take's sound couldn't be added. Check that there is free disk space.";
+const MAX_SECONDS: f64 = 48.0 * 3600.0;
+
+pub struct StagedAppend {
+    stage: crate::frame_store::Staging,
+    base: PathBuf,
+    kinds: Vec<AudioKind>,
+    tracks: Vec<AudioTrack>,
+}
+
+impl StagedAppend {
+    pub fn commit(self) -> Result<Vec<AudioTrack>, String> {
+        let _one = CLEANING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut installed = Vec::new();
+        let result = (|| -> io::Result<()> {
+            for kind in &self.kinds {
+                let name = kind.file_name();
+                let dst = self.base.join(name);
+                let old = self.stage.0.join(format!("{name}.old"));
+                if dst.try_exists()? {
+                    if !dst.is_file() {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    // A second name for the original (a copy where the drive has no links):
+                    // the rename below then replaces it in one step, and a crash at any point
+                    // leaves one or the other.
+                    if fs::hard_link(&dst, &old).is_err() {
+                        fs::copy(&dst, &old)?;
+                    }
+                }
+                installed.push((dst.clone(), old));
+                fs::rename(self.stage.0.join(name), dst)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            tracing::warn!("installing joined audio failed: {e}");
+            let mut restored = true;
+            for (dst, old) in installed.into_iter().rev() {
+                if old.is_file() {
+                    restored &= fs::rename(old, dst).is_ok();
+                } else if dst.exists() {
+                    restored &= fs::remove_file(dst).is_ok();
+                }
+            }
+            if !restored {
+                // Keep the backups if the volume stopped accepting writes.
+                self.stage.keep();
+            }
+            return Err(JOIN_ERROR.into());
+        }
+        for kind in self.kinds {
+            let stem = kind.file_name().trim_end_matches(".wav");
+            for tag in ["denoise", "level", "denoise-level"] {
+                let _ = fs::remove_file(self.base.join(format!("{stem}.{tag}.wav")));
+            }
+        }
+        Ok(self.tracks)
+    }
+}
+
+/// Stage the WAVs beside the originals so a failed video join leaves them alone.
+pub fn stage_append(
+    base: &[AudioTrack],
     base_dir: &Path,
     take: &[AudioTrack],
     take_dir: &Path,
     at: f64,
-) -> Vec<AudioTrack> {
-    let mut tracks = base;
+) -> Result<StagedAppend, String> {
+    if !(0.0..=MAX_SECONDS).contains(&at)
+        || base.iter().chain(take).any(|t| !valid_offset(t.offset))
+        || base.len() > 2
+        || take.len() > 2
+    {
+        return Err(JOIN_ERROR.into());
+    }
+    let mut staged = StagedAppend {
+        stage: crate::frame_store::Staging::new(base_dir).map_err(|_| JOIN_ERROR)?,
+        base: base_dir.to_owned(),
+        kinds: Vec::new(),
+        tracks: base.to_vec(),
+    };
     for added in take {
-        let (name, from) = (
-            added.kind.file_name(),
-            take_dir.join(added.kind.file_name()),
-        );
+        let name = added.kind.file_name();
+        let from = take_dir.join(name);
+        let dst = staged.stage.0.join(name);
         let start = at + added.offset;
-        let joined = match tracks.iter().find(|t| t.kind == added.kind) {
-            Some(mine) => join_wav(&base_dir.join(name), mine.offset, &from, start),
-            None => std::fs::copy(&from, base_dir.join(name))
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
-        };
-        match joined {
-            Ok(()) if tracks.iter().any(|t| t.kind == added.kind) => {}
-            Ok(()) => tracks.push(AudioTrack {
+        if !valid_offset(start) || staged.kinds.contains(&added.kind) {
+            return Err(JOIN_ERROR.into());
+        }
+        if let Some(mine) = base.iter().find(|t| t.kind == added.kind) {
+            join_wav(&base_dir.join(name), &from, start - mine.offset, &dst).map_err(|e| {
+                tracing::warn!("joining audio failed: {e}");
+                JOIN_ERROR
+            })?;
+        } else {
+            let stream = WavStream::open(&from).map_err(|_| JOIN_ERROR)?;
+            if stream.frames == 0 || stream.frames > MAX_SECONDS as u64 * u64::from(stream.rate) {
+                return Err(JOIN_ERROR.into());
+            }
+            fs::copy(from, dst).map_err(|_| JOIN_ERROR)?;
+            staged.tracks.push(AudioTrack {
                 offset: start,
                 ..added.clone()
-            }),
-            Err(e) => tracing::warn!("{:?} audio of the added take left out: {e}", added.kind),
+            });
         }
+        staged.kinds.push(added.kind);
     }
-    tracks
+    Ok(staged)
 }
 
-/// Rewrite the WAV at `base` (its first sample at source time `base_start`) with the WAV at
-/// `take` after it (its first sample at source time `take_start`), silence between them.
-fn join_wav(base: &Path, base_start: f64, take: &Path, take_start: f64) -> Result<(), String> {
-    let mut pcm = vuoom_audio::wav::read(base)?;
-    let next = vuoom_audio::wav::read(take)?;
-    if pcm.rate != next.rate || pcm.channels != next.channels {
-        return Err("the takes were recorded in different formats".into());
+fn valid_offset(offset: f64) -> bool {
+    (-MAX_SECONDS..=MAX_SECONDS).contains(&offset)
+}
+
+fn join_wav(base: &Path, take: &Path, gap: f64, dst: &Path) -> Result<(), String> {
+    if !valid_offset(gap) {
+        return Err(JOIN_ERROR.into());
     }
-    let frames = ((take_start - base_start) * f64::from(pcm.rate))
-        .round()
-        .max(0.0) as usize;
-    pcm.samples.resize(frames * usize::from(pcm.channels), 0);
-    pcm.samples.extend_from_slice(&next.samples);
-    let part = base.with_extension("wav.part");
-    std::fs::write(&part, vuoom_audio::wav::encode(&pcm)).map_err(|e| e.to_string())?;
-    std::fs::rename(&part, base).map_err(|e| e.to_string())
+    let mut first = WavStream::open(base).map_err(|_| JOIN_ERROR)?;
+    let mut next = WavStream::open(take).map_err(|_| JOIN_ERROR)?;
+    let rate = first.rate;
+    let channels = first.stride / 2;
+    let prefix = (gap * f64::from(rate)).round() as u64;
+    let frames = (next.frames as f64 * f64::from(rate) / f64::from(next.rate)).round() as u64;
+    if frames == 0 {
+        return Err(JOIN_ERROR.into());
+    }
+    if prefix.saturating_add(frames) > MAX_SECONDS as u64 * u64::from(rate) {
+        return Err(JOIN_ERROR.into());
+    }
+    let needed = (prefix + frames) * first.stride as u64 + 44;
+    if dst
+        .parent()
+        .and_then(crate::frame_store::free_space_bytes)
+        .is_some_and(|free| free < needed)
+    {
+        return Err(JOIN_ERROR.into());
+    }
+    let mut out = vuoom_audio::WavWriter::create(dst, rate, channels as u16)?;
+    let kept = prefix.min(first.frames);
+    let mut block = Vec::with_capacity(32770);
+    for (src, count, silence) in [(&mut first, kept, prefix - kept), (&mut next, frames, 0)] {
+        if src.rate == rate && src.stride == channels * 2 {
+            // Most joins just copy whole pages. Only convert a changed device format.
+            let mut pos = 0;
+            while pos < count {
+                src.ensure_page(pos).map_err(|_| JOIN_ERROR)?;
+                let start = (pos - src.first) as usize * src.stride;
+                let n = (count - pos).min(((src.page.len() - start) / src.stride) as u64);
+                let end = start + n as usize * src.stride;
+                block.extend(
+                    src.page[start..end]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| i16::from_le_bytes(*b)),
+                );
+                out.write(&block)?;
+                block.clear();
+                pos += n;
+            }
+            out.write_silence(silence)?;
+            continue;
+        }
+        for i in 0..count {
+            let (l, r) = src
+                .sample(i as f64 / f64::from(rate))
+                .map_err(|_| JOIN_ERROR)?;
+            let pcm = |s: f32| (s * 32768.0).round() as i16;
+            if channels == 1 {
+                block.push(pcm((l + r) * 0.5));
+            } else {
+                block.extend_from_slice(&[pcm(l), pcm(r)]);
+            }
+            if block.len() >= 16384 {
+                out.write(&block)?;
+                block.clear();
+            }
+        }
+        out.write(&block)?;
+        block.clear();
+        out.write_silence(silence)?;
+    }
+    out.finish()?;
+    Ok(())
 }
 
 /// Whether `cache` exists and was written no earlier than `source` last changed.
@@ -265,9 +423,19 @@ pub fn recover(dir: &Path, project: &mut Project, first_frame_qpc: i64) {
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
     let anchor = meta.and_then(|m| Some((m["start_qpc"].as_i64()?, m["freq"].as_i64()?)));
     if let Some((start_qpc, freq)) = anchor.filter(|&(_, f)| f > 0) {
-        let offset = -((first_frame_qpc - start_qpc) as f64 / freq as f64);
-        for t in &mut project.audio {
-            t.offset = offset;
+        let offset = start_qpc.saturating_sub(first_frame_qpc) as f64 / freq as f64;
+        // The original capture starts at zero. After an autosave that track already
+        // carries the shift; later tracks keep their distance from it.
+        if valid_offset(offset)
+            && project.audio.iter().any(|t| t.offset == 0.0)
+            && !project
+                .audio
+                .iter()
+                .any(|t| (t.offset - offset).abs() < 1e-9)
+        {
+            for t in &mut project.audio {
+                t.offset += offset;
+            }
         }
     }
 }
@@ -311,8 +479,7 @@ impl WavStream {
                     let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
                     if !matches!(tag, 1 | 0xfffe)
                         || fmt[14..16] != [16, 0]
-                        || channels == 0
-                        || rate == 0
+                        || !vuoom_audio::wav::valid_format(rate, channels)
                     {
                         return Err(invalid());
                     }
@@ -322,11 +489,7 @@ impl WavStream {
                     let (channels, rate) = format.ok_or_else(invalid)?;
                     let stride = usize::from(channels) * 2;
                     let available = end.saturating_sub(body);
-                    let bytes = if size == 0 {
-                        available
-                    } else {
-                        size.min(available)
-                    };
+                    let bytes = vuoom_audio::wav::data_bytes(size as u32, available);
                     return Ok(Self {
                         file,
                         data: body,
@@ -625,6 +788,20 @@ impl Mix {
             .filter(|t| t.effective_gain() > 0.0)
             .filter_map(|t| {
                 Track::open(dir, t)
+                    .or_else(|e| {
+                        // The clean-up can fail where the recording itself is fine (a take of
+                        // many hours): better the sound as it was than none.
+                        if !t.denoise && !t.level {
+                            return Err(e);
+                        }
+                        tracing::warn!("{:?} audio exported without clean-up: {e}", t.kind);
+                        let plain = AudioTrack {
+                            denoise: false,
+                            level: false,
+                            ..t.clone()
+                        };
+                        Track::open(dir, &plain)
+                    })
                     .map_err(|e| tracing::warn!("{:?} audio skipped in export: {e}", t.kind))
                     .ok()
             })
@@ -721,6 +898,85 @@ mod tests {
     }
 
     #[test]
+    fn staged_audio_converts_rates_and_channels_and_can_be_abandoned() {
+        let base = tempfile::tempdir().unwrap();
+        let take = tempfile::tempdir().unwrap();
+        let path = base.path().join("mic.wav");
+        let pcm = Pcm {
+            rate: 16000,
+            channels: 1,
+            samples: vec![7],
+        };
+        fs::write(&path, vuoom_audio::wav::encode(&pcm)).unwrap();
+        let other = Pcm {
+            rate: 8000,
+            channels: 2,
+            samples: vec![8, 12, 16, 24],
+        };
+        fs::write(
+            take.path().join("mic.wav"),
+            vuoom_audio::wav::encode(&other),
+        )
+        .unwrap();
+        let tracks = [AudioTrack::new(AudioKind::Mic)];
+        let stage = || stage_append(&tracks, base.path(), &tracks, take.path(), 2.0 / 16000.0);
+        drop(stage().unwrap());
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+        let staged = stage().unwrap();
+        assert_eq!(vuoom_audio::wav::read(&path).unwrap(), pcm);
+        assert_eq!(staged.commit().unwrap(), tracks);
+        assert_eq!(
+            vuoom_audio::wav::read(&path).unwrap().samples,
+            [7, 0, 10, 15, 20, 20]
+        );
+        let mut bad = tracks.clone();
+        bad[0].offset = -1e20;
+        assert!(stage_append(&bad, base.path(), &tracks, take.path(), 0.0).is_err());
+    }
+
+    #[test]
+    fn failed_second_install_restores_the_first_track() {
+        let base = tempfile::tempdir().unwrap();
+        let take = tempfile::tempdir().unwrap();
+        let tracks = [
+            AudioTrack::new(AudioKind::Mic),
+            AudioTrack::new(AudioKind::System),
+        ];
+        let pcm = Pcm {
+            rate: 48000,
+            channels: 1,
+            samples: vec![10],
+        };
+        for t in &tracks {
+            fs::write(
+                take.path().join(t.kind.file_name()),
+                vuoom_audio::wav::encode(&pcm),
+            )
+            .unwrap();
+        }
+        let mic = base.path().join("mic.wav");
+        fs::write(&mic, b"old").unwrap();
+        let staged = stage_append(&[], base.path(), &tracks, take.path(), 1.0).unwrap();
+        fs::remove_file(staged.stage.0.join("system.wav")).unwrap();
+        assert!(staged.commit().is_err());
+        assert_eq!(fs::read(mic).unwrap(), b"old");
+    }
+
+    #[test]
+    fn saturated_stream_drops_only_the_partial_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        let mut wav = vuoom_audio::wav::encode(&Pcm {
+            rate: 48000,
+            channels: 2,
+            samples: vec![0; 5],
+        });
+        wav[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, wav).unwrap();
+        assert_eq!(WavStream::open(&path).unwrap().frames, 2);
+    }
+
+    #[test]
     fn recovery_rediscovers_tracks_and_shifts_them() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("mic.wav"), b"x").unwrap();
@@ -735,6 +991,27 @@ mod tests {
         assert_eq!(p.audio.len(), 1);
         assert_eq!(p.audio[0].kind, AudioKind::Mic);
         assert!((p.audio[0].offset + 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn recovery_preserves_delayed_audio_across_autosaves() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(AUDIO_META),
+            r#"{"start_qpc":1000,"freq":1000}"#,
+        )
+        .unwrap();
+        let mut p = project();
+        p.audio.push(AudioTrack::new(AudioKind::Mic));
+        p.audio.push(AudioTrack {
+            offset: 30.0,
+            ..AudioTrack::new(AudioKind::System)
+        });
+        recover(dir.path(), &mut p, 1050);
+        let mut saved = Project::from_json(&p.to_json().unwrap()).unwrap();
+        recover(dir.path(), &mut saved, 1050);
+        assert!((saved.audio[0].offset + 0.05).abs() < 1e-9);
+        assert!((saved.audio[1].offset - 29.95).abs() < 1e-9);
     }
 
     #[test]

@@ -67,19 +67,31 @@ impl Camera {
 
     /// Open `device` for the live bubble (keeping it if it's already open), or close the
     /// camera with `None`. Opening blocks for a moment.
-    pub fn preview(&self, device: Option<Option<String>>) -> Result<(), String> {
+    pub fn preview(
+        &self,
+        device: Option<Option<String>>,
+        current: impl Fn() -> bool,
+    ) -> Result<(), String> {
         let _opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        if !current() {
+            return Ok(());
+        }
         let Some(device) = device else {
-            *self.live() = None;
+            let old = self.live().take();
+            drop(old);
             return Ok(());
         };
         if self.live().as_ref().is_some_and(|l| l.device == device) {
             return Ok(());
         }
         // A device can't be open twice: close the old one first.
-        *self.live() = None;
+        let old = self.live().take();
+        drop(old);
         let recorder = CameraRecorder::open(device.clone())?;
-        *self.live() = Some(Live { device, recorder });
+        let mut live = self.live();
+        if current() {
+            *live = Some(Live { device, recorder });
+        }
         Ok(())
     }
 
@@ -243,7 +255,7 @@ impl Frames {
         let decoded = self
             .track
             .read(i)
-            .and_then(|bytes| vuoom_camera::jpeg::decode_bgra(&bytes));
+            .and_then(|bytes| vuoom_camera::jpeg::decode_frame_bgra(&bytes));
         let (width, height, bgra) = match decoded {
             Ok(frame) => frame,
             Err(e) => {
@@ -296,6 +308,13 @@ mod tests {
             w.push(i as f64 / 30.0, b"jpeg").unwrap();
         }
         w.finish().unwrap();
+    }
+
+    #[test]
+    fn stale_preview_does_not_open_a_device() {
+        let camera = Camera::default();
+        camera.preview(Some(None), || false).unwrap();
+        assert!(camera.live().is_none());
     }
 
     #[test]

@@ -154,8 +154,9 @@ The interface is a quiet workspace built from floating panels you control:
 | `Space` | Play / pause |
 | `←` / `→` | Scrub the playhead (`Shift` = 1s jumps, `Home`/`End` = trim bounds) |
 | `I` / `O` | Trim start / end at the playhead (`Shift` clears) |
-| `Z` / `X` / `C` | Insert a zoom / speed-up / cut at the playhead |
-| `V` `T` `A` `N` `P` `S` `H` `L` `M` | Select, Text, Arrow, Step, Pen, Shape, Highlight, Spotlight, Hide |
+| `X` / `C` | Insert a speed-up / cut at the playhead |
+| `V` `Z` `R` | Select, Zoom (drag over what to zoom into), Crop |
+| `T` `A` `N` `P` `S` `H` `L` `M` | Text, Arrow, Step, Pen, Shape, Highlight, Spotlight, Hide |
 | `Shift` while drawing | Arrows at 45 degree steps, square shapes |
 | Arrow keys | Nudge the selected annotation (`Shift` = bigger steps) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / redo any edit |

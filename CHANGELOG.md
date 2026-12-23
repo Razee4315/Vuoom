@@ -7,6 +7,31 @@ All notable changes to Vuoom. Newest first. Full notes for every version are on
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from inside the app.
 
+## [Unreleased]
+
+### Fixed
+- **The 9:16, 1:1 and 4:5 recording shapes are those shapes.** On a landscape screen they gave a wide area instead, and dragging a fixed shape to the edge of the screen squashed it.
+- **A recording goes on after a permission prompt, a locked screen or sleep.** The picture used to end for good if one lasted longer than five seconds.
+- **Unsaved edits to an opened project survive a crash** or a restart, and are offered on Home like an unsaved take.
+- Recovering a take keeps the voice and the camera after the last change on screen. A full disk no longer costs the whole narration.
+- An export whose file is open in another program is saved beside it under a new name instead of being thrown away.
+- An update that finished downloading asks about unsaved work before it installs, and can wait.
+- Shortcuts follow the letters on your keyboard (German, French and others), and work after you used a slider or a color.
+- Undo takes back what you did: drawing an arrow or moving a group is one step, two separate edits are two.
+- Moving a group or a pen line against the edge of the picture keeps its shape. Arrow keys and **Ctrl+D** act on the whole group, and a right click keeps it.
+- A click on a timeline block selects it, even if the hand isn't quite still.
+- Text, arrows and captions added at the very end of a clip show up in the export.
+- The last change in a window recording is kept when nothing moves after it, and a window that changes its size no longer stretches the picture.
+- The computer's sound is followed to headphones that are plugged in during a recording.
+- Colors are right when a fullscreen game is recorded with its display.
+- A microphone or camera that Windows blocks says so, before the recording starts, and where to turn it on.
+- Long window titles and names like "CON" no longer make an export fail.
+- Saving under a new name gives the project that name. A recovered take no longer has the previous project's name.
+- Typed numbers can use a comma, and times can be written as 1:05.
+- Cancelling the speech model download works at once, and a damaged model is downloaded again.
+- Saving captions asks before it replaces an .srt file.
+- A project file from someone else has fewer ways to make Vuoom contact another computer.
+
 ## [2.9.0] - 2026-12-23
 
 ### Added

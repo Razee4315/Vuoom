@@ -1,0 +1,87 @@
+name: Test build
+
+# Installers to try by hand, built from a polish/** branch. It publishes nothing: no tag, no
+# release, no updater files. The installers are this run's artifacts.
+
+on:
+  push:
+    branches: ['polish/**']
+    paths-ignore:
+      - 'website/**'
+      - 'docs/**'
+      - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  # whisper.cpp (captions) is built for a portable AVX2 baseline, not the runner's CPU.
+  GGML_NATIVE: "OFF"
+
+jobs:
+  installers:
+    name: installers (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            bundles: msi,nsis
+            files: |
+              target/release/bundle/msi/*.msi
+              target/release/bundle/nsis/*.exe
+          - os: macos-15
+            bundles: dmg
+            files: target/release/bundle/dmg/*.dmg
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: test-build
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Without the updater's signed files: those need the release key, and this is no release.
+      - name: Build the installers
+        shell: bash
+        run: |
+          echo '{"bundle":{"createUpdaterArtifacts":false}}' > "$RUNNER_TEMP/test-build.json"
+          pnpm tauri build --bundles ${{ matrix.bundles }} --config "$RUNNER_TEMP/test-build.json"
+
+      - name: Check that it starts on a clean Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/check-runtime.ps1 -Exe target/release/vuoom.exe
+
+      - name: Upload the installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: vuoom-test-${{ matrix.os }}
+          path: ${{ matrix.files }}
+          retention-days: 14
+          if-no-files-found: error

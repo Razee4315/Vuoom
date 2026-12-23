@@ -17,6 +17,9 @@ windows-capture = "2"
 # changed rows). Pinned to the version windows-capture uses (0.62), which already builds these
 # modules, so no second `windows` tree is compiled.
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics_Capture",
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

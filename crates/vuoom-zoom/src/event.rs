@@ -56,6 +56,21 @@ impl InputEvent {
         self
     }
 
+    /// This event with its position (if it has one) put through `place`.
+    #[must_use]
+    pub fn placed(mut self, place: impl FnOnce(DVec2) -> DVec2) -> Self {
+        match &mut self {
+            Self::Move { pos, .. }
+            | Self::Click { pos, .. }
+            | Self::Scroll { pos, .. }
+            | Self::DragStart { pos, .. }
+            | Self::DragEnd { pos, .. }
+            | Self::ZoomMark { pos, .. } => *pos = place(*pos),
+            Self::KeyType { .. } => {}
+        }
+        self
+    }
+
     /// The event's timestamp in seconds.
     #[must_use]
     pub fn t(&self) -> f64 {

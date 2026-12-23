@@ -21,22 +21,26 @@ pub fn sort_by_start(zooms: &mut [ZoomKeyframe]) {
 /// to overlap them. The segment keeps its requested length when the gap is large enough,
 /// otherwise it shrinks to fill the gap. If the gap can't hold [`MIN_LEN`], the insert is
 /// rejected and `None` is returned. On success returns the insertion index.
-pub fn insert_sorted(zooms: &mut Vec<ZoomKeyframe>, mut kf: ZoomKeyframe) -> Option<usize> {
+pub fn insert_sorted(
+    zooms: &mut Vec<ZoomKeyframe>,
+    mut kf: ZoomKeyframe,
+    duration: f64,
+) -> Option<usize> {
     let idx = zooms.partition_point(|k| k.start <= kf.start);
     // Facing edges of the neighbours on either side of the requested spot.
     let gap_lo = idx
         .checked_sub(1)
         .and_then(|i| zooms.get(i))
         .map_or(0.0, |k| k.end);
-    let gap_hi = zooms.get(idx).map_or(f64::INFINITY, |k| k.start);
+    let gap_hi = zooms.get(idx).map_or(duration, |k| k.start.min(duration));
     let width = gap_hi - gap_lo;
     if width < MIN_LEN {
         return None; // no room near the requested spot
     }
     let len = (kf.end - kf.start).max(MIN_LEN).min(width);
-    let start = kf.start.clamp(gap_lo, gap_hi - len);
+    let start = kf.start.clamp(gap_lo, (gap_hi - len).max(gap_lo));
     kf.start = start;
-    kf.end = start + len;
+    kf.end = (start + len).min(gap_hi);
     zooms.insert(idx, kf);
     Some(idx)
 }
@@ -124,9 +128,18 @@ mod tests {
     }
 
     #[test]
+    fn insertion_cannot_push_past_the_clip_end() {
+        let mut z = vec![kf(8.0, 10.0)];
+        assert_eq!(insert_sorted(&mut z, kf(9.0, 10.0), 10.0), None);
+        assert_eq!(z.len(), 1);
+        assert_eq!(insert_sorted(&mut z, kf(9.0, 10.0), 10.5), Some(1));
+        assert_eq!(z[1].end, 10.5);
+    }
+
+    #[test]
     fn insert_keeps_sorted() {
         let mut z = vec![kf(0.0, 1.0), kf(5.0, 6.0)];
-        let i = insert_sorted(&mut z, kf(2.0, 3.0));
+        let i = insert_sorted(&mut z, kf(2.0, 3.0), 10.0);
         assert_eq!(i, Some(1));
         assert!(z.windows(2).all(|w| w[0].start <= w[1].start));
     }
@@ -143,7 +156,7 @@ mod tests {
     fn insert_overlapping_clamps_into_gap() {
         // Two segments with a 1.0s gap [3,4]; request a 2.0s zoom starting at 3.5.
         let mut z = vec![kf(0.0, 3.0), kf(4.0, 6.0)];
-        let i = insert_sorted(&mut z, kf(3.5, 5.5)).expect("must fit");
+        let i = insert_sorted(&mut z, kf(3.5, 5.5), 10.0).expect("must fit");
         assert_eq!(i, 1);
         // Shrunk to fill the gap exactly, no overlap either side.
         assert!((z[1].start - 3.0).abs() < 1e-9);
@@ -155,7 +168,7 @@ mod tests {
     fn insert_rejected_when_gap_too_small() {
         // Gap [2.0, 2.1] is narrower than MIN_LEN.
         let mut z = vec![kf(0.0, 2.0), kf(2.1, 6.0)];
-        assert!(insert_sorted(&mut z, kf(2.05, 4.0)).is_none());
+        assert!(insert_sorted(&mut z, kf(2.05, 4.0), 10.0).is_none());
         assert_eq!(z.len(), 2);
     }
 
@@ -163,7 +176,7 @@ mod tests {
     fn insert_exact_abutment_allowed() {
         // Requesting a segment that exactly abuts the next one (end == next.start) is fine.
         let mut z = vec![kf(4.0, 6.0)];
-        let i = insert_sorted(&mut z, kf(2.0, 4.0)).expect("must fit");
+        let i = insert_sorted(&mut z, kf(2.0, 4.0), 10.0).expect("must fit");
         assert_eq!(i, 0);
         assert!((z[0].end - z[1].start).abs() < 1e-9); // touching, not overlapping
         assert_no_overlap(&z);

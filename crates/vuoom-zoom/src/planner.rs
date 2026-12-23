@@ -37,7 +37,16 @@ impl Cluster {
 pub fn plan_zooms(events: &[InputEvent], duration: f64, cfg: &ZoomConfig) -> Vec<ZoomKeyframe> {
     let mut segments = manual_toggle_segments(events, duration, cfg);
     if cfg.auto_zoom_on_click {
-        segments.extend(click_segments(events, duration, cfg));
+        let mut clicks = plan_zooms_from_clicks(events, duration, cfg);
+        // An explicit toggle owns its whole interval, even in mixed mode.
+        let mut manual = 0;
+        clicks.retain(|click| {
+            while manual < segments.len() && segments[manual].end <= click.start {
+                manual += 1;
+            }
+            manual == segments.len() || segments[manual].start >= click.end
+        });
+        segments.extend(clicks);
     }
     segments.sort_by(|a, b| a.start.total_cmp(&b.start));
     segments
@@ -79,8 +88,13 @@ fn manual_toggle_segments(
     out
 }
 
-/// Click-driven auto-zoom: debounced, hold-extended, frequency-limited clustering.
-fn click_segments(events: &[InputEvent], duration: f64, cfg: &ZoomConfig) -> Vec<ZoomKeyframe> {
+/// Rebuild from clicks and drag starts, ignoring manual toggles and the recording preference.
+#[must_use]
+pub fn plan_zooms_from_clicks(
+    events: &[InputEvent],
+    duration: f64,
+    cfg: &ZoomConfig,
+) -> Vec<ZoomKeyframe> {
     // 1. Gather the deliberate "points of interest" from clicks/drag-starts.
     let mut triggers: Vec<(f64, DVec2)> = events
         .iter()
@@ -115,18 +129,20 @@ fn click_segments(events: &[InputEvent], duration: f64, cfg: &ZoomConfig) -> Vec
 
     // 3. Cluster -> segment, extending the hold by nearby ongoing activity
     //    (drags, scrolls, typing) so a zoom does not drop mid-interaction.
+    let activity: Vec<_> = events
+        .iter()
+        .filter(|e| e.is_activity() && !e.is_zoom_mark())
+        .collect();
     let mut segments: Vec<ZoomKeyframe> = Vec::with_capacity(clusters.len());
     for c in &clusters {
+        let start = (c.first_t - cfg.pre_roll).max(0.0);
         let centroid = c.centroid();
         let mut last_activity = c.last_t;
-        let start_idx = events.partition_point(|e| e.t() <= last_activity);
-        for e in &events[start_idx..] {
+        let start_idx = activity.partition_point(|e| e.t() <= last_activity);
+        for e in &activity[start_idx..] {
             let te = e.t();
-            if te > last_activity + cfg.hold {
+            if last_activity + cfg.hold >= duration || te > last_activity + cfg.hold {
                 break;
-            }
-            if !e.is_activity() {
-                continue;
             }
             let near = match e.pos() {
                 Some(p) => p.distance(centroid) <= cfg.merge_radius * 1.5,
@@ -137,7 +153,6 @@ fn click_segments(events: &[InputEvent], duration: f64, cfg: &ZoomConfig) -> Vec
             }
         }
 
-        let start = (c.first_t - cfg.pre_roll).max(0.0);
         let end = (last_activity + cfg.hold).min(duration);
         if end > start {
             segments.push(ZoomKeyframe {
@@ -174,8 +189,12 @@ fn click_segments(events: &[InputEvent], duration: f64, cfg: &ZoomConfig) -> Vec
         return merged;
     }
     let mut kept: Vec<ZoomKeyframe> = Vec::with_capacity(merged.len());
+    let mut first = 0;
     for seg in merged {
-        let recent = kept.iter().filter(|k| seg.start - k.start < 60.0).count();
+        while first < kept.len() && seg.start - kept[first].start >= 60.0 {
+            first += 1;
+        }
+        let recent = kept.len() - first;
         if (recent as f64) < cfg.max_per_minute {
             kept.push(seg);
         }
@@ -203,6 +222,23 @@ mod tests {
             pos: DVec2::new(x, y),
             button: MouseButton::Left,
         }
+    }
+
+    #[test]
+    fn rebuilding_from_clicks_ignores_marks_even_during_the_hold() {
+        let mark = |t| InputEvent::ZoomMark {
+            t,
+            pos: DVec2::ZERO,
+        };
+        let events = [mark(1.0), click(2.0, 0.0, 0.0), mark(3.0)];
+        let cfg = ZoomConfig::default();
+        let clicks = plan_zooms_from_clicks(&events, 8.0, &cfg);
+        assert_eq!(clicks, plan_zooms_from_clicks(&events[1..2], 8.0, &cfg));
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(
+            plan_zooms(&events, 8.0, &click_cfg()),
+            plan_zooms(&events, 8.0, &cfg)
+        );
     }
 
     #[test]
@@ -311,6 +347,29 @@ mod tests {
             let in_window = |o: &&ZoomKeyframe| o.start >= z.start && o.start - z.start < 60.0;
             assert!(zooms.iter().filter(in_window).count() <= 4);
         }
+    }
+
+    #[test]
+    fn a_zoom_holds_while_the_user_keeps_typing_there() {
+        let cfg = click_cfg();
+        let mut events = vec![click(1.0, 0.2, 0.2)];
+        events.extend((2..30).map(|t| InputEvent::KeyType { t: f64::from(t) }));
+        let zooms = plan_zooms_from_clicks(&events, 32.0, &cfg);
+        assert_eq!(zooms.len(), 1);
+        assert!(zooms[0].end > 29.0, "{}", zooms[0].end);
+    }
+
+    #[test]
+    fn the_minute_window_expires_only_kept_starts_at_exactly_sixty_seconds() {
+        let cfg = ZoomConfig {
+            pre_roll: 0.0,
+            max_per_minute: 2.0,
+            ..click_cfg()
+        };
+        let events = [0.0, 10.0, 50.0, 60.0, 65.0, 70.0].map(|t| click(t, 0.5, 0.5));
+        let zooms = plan_zooms_from_clicks(&events, 80.0, &cfg);
+        let starts: Vec<_> = zooms.iter().map(|z| z.start).collect();
+        assert_eq!(starts, [0.0, 10.0, 60.0, 70.0]);
     }
 
     #[test]

@@ -231,9 +231,29 @@ mod os {
     /// Presses the keyboard hook counted (and swallowed), per hotkey.
     static ZOOM_PRESSES: AtomicU64 = AtomicU64::new(0);
     static STOP_PRESSES: AtomicU64 = AtomicU64::new(0);
-    /// Which hotkeys' keys the hook is holding swallowed (bit 0 zoom, bit 1 stop): their
-    /// auto-repeats and their release are swallowed too, so the app never sees half a key.
-    static HELD: AtomicU32 = AtomicU32::new(0);
+    // Remember the swallowed key itself: modifiers and bindings can change before key-up.
+    static HELD: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+
+    fn swallowed(held: &AtomicU32, bit: u32, down: bool) -> bool {
+        let keys = if down {
+            held.load(Ordering::Relaxed)
+        } else {
+            held.fetch_and(!bit, Ordering::Relaxed)
+        };
+        keys & bit != 0
+    }
+
+    #[test]
+    fn shared_key_repeats_and_releases_follow_the_swallowed_press() {
+        let held = AtomicU32::new(0);
+        let zoom = Chord::parse("F9").unwrap();
+        let stop = Chord::parse("Ctrl+F9").unwrap();
+        let bit = 1 << (zoom.vk % 32);
+        held.fetch_or(1 << (stop.vk % 32), Ordering::Relaxed);
+        assert!(swallowed(&held, bit, true));
+        assert!(swallowed(&held, bit, false));
+        assert!(!swallowed(&held, bit, false));
+    }
 
     #[cfg(windows)]
     fn key_down(vk: i32) -> bool {
@@ -277,30 +297,28 @@ mod os {
 
     /// Forget any key the hook was holding (a new hook starts clean).
     pub(crate) fn hook_reset() {
-        HELD.store(0, Ordering::Relaxed);
+        for word in &HELD {
+            word.store(0, Ordering::Relaxed);
+        }
     }
 
     /// The keyboard hook's question for every key event: is this one of the hotkeys, to be
     /// counted and kept from the focused app? `true` = swallow it.
     pub(crate) fn hook_key(vk: u16, down: bool) -> bool {
-        for (bit, hotkey) in [(1u32, Hotkey::Zoom), (2u32, Hotkey::Stop)] {
+        let Some(held) = HELD.get(usize::from(vk / 32)) else {
+            return false;
+        };
+        let bit = 1 << (vk % 32);
+        if swallowed(held, bit, down) {
+            return true;
+        }
+        if !down {
+            return false;
+        }
+        for hotkey in [Hotkey::Zoom, Hotkey::Stop] {
             let chord = hotkey.chord();
-            if vk != chord.vk {
-                continue;
-            }
-            let held = HELD.load(Ordering::Relaxed) & bit != 0;
-            if !down {
-                if held {
-                    HELD.fetch_and(!bit, Ordering::Relaxed);
-                }
-                // The release goes the way the press went.
-                return held;
-            }
-            if held {
-                return true; // auto-repeat of a press already counted
-            }
-            if chord.modifiers_down() {
-                HELD.fetch_or(bit, Ordering::Relaxed);
+            if vk == chord.vk && chord.modifiers_down() {
+                held.fetch_or(bit, Ordering::Relaxed);
                 presses(hotkey).fetch_add(1, Ordering::Relaxed);
                 return true;
             }

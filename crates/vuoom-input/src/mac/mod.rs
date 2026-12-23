@@ -7,8 +7,8 @@
 //! while ScreenCaptureKit delivers pixels. A point maps to pixels through the display it is
 //! on: `px = pt * scale`. A display's own origin maps the same way, so a position relative
 //! to the recorded display comes out as `(pt - origin) * scale`, exactly the pixel offset
-//! inside its frames. Every display of a take uses its own scale, so mixed 2x/1x setups
-//! line up too.
+//! inside its frames. While a display is recorded, positions on every other one use its scale
+//! too ([`record_scale_of`]), so in mixed 2x/1x setups they stay outside its frames.
 
 mod cursor;
 mod keymap;
@@ -23,6 +23,7 @@ use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGEvent,
     CGEventFlags, CGEventSource, CGEventSourceStateID, CGGetActiveDisplayList, CGMainDisplayID,
 };
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -148,10 +149,25 @@ fn scale_at(list: &[Display], x: f64, y: f64) -> f64 {
         .map_or(1.0, |d| d.scale)
 }
 
+/// The scale every position is reported at while a display is recorded (0 = none is).
+static RECORDED_SCALE: AtomicU64 = AtomicU64::new(0);
+
+/// Report every position at the scale of the display whose pixels start at `origin`, until
+/// called with `None`. Displays of different scales overlap when each uses its own: a click on
+/// the monitor to the right would land on the recorded one.
+pub fn record_scale_of(origin: Option<(i32, i32)>) {
+    let display = origin.and_then(|o| displays().into_iter().find(|d| d.pixel_origin() == o));
+    let bits = display.map_or(0, |d| d.scale.to_bits());
+    RECORDED_SCALE.store(bits, Ordering::Relaxed);
+}
+
 /// A global position in points → the pixel space positions are reported in.
 #[must_use]
 pub fn to_pixels(x: f64, y: f64) -> (i32, i32) {
-    let scale = scale_at(&cached_displays(), x, y);
+    let scale = match RECORDED_SCALE.load(Ordering::Relaxed) {
+        0 => scale_at(&cached_displays(), x, y),
+        bits => f64::from_bits(bits),
+    };
     pixels_with(scale, x, y)
 }
 
@@ -278,6 +294,14 @@ mod tests {
         assert_eq!((-1000 - ox, 10 - oy), (920, 10));
         // Off every display falls back to the main one's scale.
         assert!((scale_at(&list, 5000.0, 5000.0) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_scale_keeps_other_displays_off_the_recorded_one() {
+        // A 1x monitor to the right of a 2x laptop panel 3024 pixels wide.
+        let laptop = d(0.0, 0.0, 1512.0, 982.0, 2.0, true);
+        let (x, _) = pixels_with(laptop.scale, 1700.0, 100.0);
+        assert!(x >= laptop.px_w as i32);
     }
 
     #[test]

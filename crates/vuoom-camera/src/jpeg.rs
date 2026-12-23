@@ -2,6 +2,34 @@
 //! quick at webcam sizes) and in pure Rust elsewhere. Pixels are BGRA with opaque alpha on
 //! both sides.
 
+#[derive(Clone, Copy)]
+struct Limits {
+    side: usize,
+    pixels: usize,
+}
+
+const PICTURE: Limits = Limits {
+    side: 16_384,
+    pixels: 8192 * 8192,
+};
+const CAMERA: Limits = Limits {
+    side: 4096,
+    pixels: 4096 * 2160,
+};
+
+impl Limits {
+    fn bytes(self, w: usize, h: usize) -> Option<usize> {
+        if w == 0 || h == 0 || w.max(h) > self.side {
+            return None;
+        }
+        let pixels = w.checked_mul(h)?;
+        if pixels > self.pixels {
+            return None;
+        }
+        pixels.checked_mul(4)
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::cell::RefCell;
@@ -14,8 +42,7 @@ mod imp {
     };
     use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-        STREAM_SEEK_END, STREAM_SEEK_SET,
+        CoCreateInstance, CLSCTX_INPROC_SERVER, STREAM_SEEK_END, STREAM_SEEK_SET,
     };
     use windows::Win32::System::Variant::VARIANT;
 
@@ -34,13 +61,13 @@ mod imp {
         FACTORY.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.is_none() {
-                // SAFETY: COM initialization for this thread (a no-op when already done),
-                // then creating the in-process imaging factory.
-                let made: Result<IWICImagingFactory> = unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                };
-                *slot = Some(made?);
+                // Left initialized for the thread's life on purpose: the balancing call would run
+                // from the thread's exit cleanup, under the loader lock, where COM may deadlock.
+                std::mem::forget(crate::com());
+                // SAFETY: create the in-process imaging factory in this apartment.
+                *slot = Some(unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?
+                });
             }
             let factory = slot.as_ref().ok_or_else(|| Error::from(E_FAIL))?;
             f(factory)
@@ -51,8 +78,11 @@ mod imp {
         encode_com(bgra, w, h).map_err(|e| format!("jpeg encode: {e}"))
     }
 
-    pub fn decode(jpeg: &[u8]) -> std::result::Result<(u32, u32, Vec<u8>), String> {
-        decode_com(jpeg).map_err(|e| format!("jpeg decode: {e}"))
+    pub fn decode(
+        jpeg: &[u8],
+        limits: super::Limits,
+    ) -> std::result::Result<(u32, u32, Vec<u8>), String> {
+        decode_com(jpeg, limits).map_err(|e| format!("jpeg decode: {e}"))
     }
 
     fn encode_com(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
@@ -126,7 +156,7 @@ mod imp {
         })
     }
 
-    fn decode_com(jpeg: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    fn decode_com(jpeg: &[u8], limits: super::Limits) -> Result<(u32, u32, Vec<u8>)> {
         with_factory(|f| {
             // SAFETY: WIC calls on live interfaces; the stream reads `jpeg`, which outlives
             // it, and `CopyPixels` fills a buffer of exactly `h` rows of `w * 4` bytes.
@@ -139,10 +169,15 @@ mod imp {
                     WICDecodeMetadataCacheOnDemand,
                 )?;
                 let frame = decoder.GetFrame(0)?;
-                let bgra = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
                 let (mut w, mut h) = (0u32, 0u32);
-                bgra.GetSize(&mut w, &mut h)?;
-                let mut px = vec![0u8; w as usize * h as usize * 4];
+                frame.GetSize(&mut w, &mut h)?;
+                let len = limits
+                    .bytes(w as usize, h as usize)
+                    .ok_or_else(|| Error::from(E_FAIL))?;
+                let mut px = Vec::new();
+                px.try_reserve_exact(len).map_err(|_| Error::from(E_FAIL))?;
+                px.resize(len, 0);
+                let bgra = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
                 bgra.CopyPixels(std::ptr::null(), w * 4, &mut px)?;
                 Ok((w, h, px))
             }
@@ -170,20 +205,28 @@ mod imp {
         Ok(out)
     }
 
-    pub fn decode(jpeg: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    pub fn decode(jpeg: &[u8], limits: super::Limits) -> Result<(u32, u32, Vec<u8>), String> {
         use zune_jpeg::zune_core::colorspace::ColorSpace;
         use zune_jpeg::zune_core::options::DecoderOptions;
         let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
         let mut decoder = zune_jpeg::JpegDecoder::new_with_options(jpeg, options);
-        let px = decoder
-            .decode()
+        decoder
+            .decode_headers()
             .map_err(|e| format!("jpeg decode: {e:?}"))?;
         let (w, h) = decoder
             .dimensions()
             .ok_or_else(|| "jpeg decode: no size".to_string())?;
-        if px.len() != w * h * 4 {
+        let len = limits.bytes(w, h).ok_or("That picture is too large.")?;
+        if decoder.output_buffer_size() != Some(len) {
             return Err("jpeg decode: unexpected pixel layout".into());
         }
+        let mut px = Vec::new();
+        px.try_reserve_exact(len)
+            .map_err(|_| "That picture is too large.")?;
+        px.resize(len, 0);
+        decoder
+            .decode_into(&mut px)
+            .map_err(|e| format!("jpeg decode: {e:?}"))?;
         Ok((w as u32, h as u32, px))
     }
 }
@@ -204,12 +247,36 @@ pub fn encode_bgra(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
 /// # Errors
 /// Returns a message if the bytes aren't a decodable image.
 pub fn decode_bgra(jpeg: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    imp::decode(jpeg)
+    imp::decode(jpeg, PICTURE)
+}
+
+/// Decode a stored camera frame with a tighter limit than a backdrop.
+///
+/// # Errors
+/// Returns a message for an invalid or oversized frame.
+pub fn decode_frame_bgra(jpeg: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    imp::decode(jpeg, CAMERA)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pictures_get_the_8k_budget() {
+        assert_eq!(PICTURE.bytes(8192, 5464), Some(8192 * 5464 * 4));
+        assert_eq!(CAMERA.bytes(7680, 4320), None);
+        assert_eq!(CAMERA.bytes(4096, 4096), None);
+        assert_eq!(PICTURE.bytes(0, 1), None);
+        assert_eq!(PICTURE.bytes(usize::MAX, 2), None);
+        assert_eq!(PICTURE.bytes(16_384, 16_384), None);
+        let jpeg = encode_bgra(&[255; 64 * 4], 64, 1).unwrap();
+        let tiny = Limits {
+            side: 64,
+            pixels: 63,
+        };
+        assert!(imp::decode(&jpeg, tiny).is_err());
+    }
 
     #[test]
     fn a_frame_survives_the_round_trip() {
@@ -223,7 +290,7 @@ mod tests {
         let jpeg = encode_bgra(&px, w, h).unwrap();
         assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "a JPEG starts with SOI");
         assert!(jpeg.len() < px.len());
-        let (dw, dh, back) = decode_bgra(&jpeg).unwrap();
+        let (dw, dh, back) = decode_frame_bgra(&jpeg).unwrap();
         assert_eq!((dw, dh), (w, h));
         let err: u64 = px
             .iter()

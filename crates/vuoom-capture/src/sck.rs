@@ -164,6 +164,38 @@ pub fn shareable_windows() -> Result<Vec<ShareableWindow>, CaptureError> {
     Ok(out)
 }
 
+/// Where a window's top-left corner is now, in global points. Asks the window server about
+/// this one window, so it is cheap enough to call many times a second.
+#[must_use]
+pub fn window_position(id: u32) -> Option<(f64, f64)> {
+    use objc2_core_foundation::{CFDictionary, CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{
+        kCGWindowBounds, CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo,
+        CGWindowListOption,
+    };
+
+    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
+    if list.count() == 0 {
+        return None;
+    }
+    let mut rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: 0.0,
+            height: 0.0,
+        },
+    };
+    // SAFETY: the list holds one dictionary per window, whose bounds entry is a rectangle's
+    // dictionary. `list` keeps all of them alive, and `rect` is ours to write.
+    let found = unsafe {
+        let info = list.value_at_index(0).cast::<CFDictionary>().as_ref()?;
+        let bounds = info.value(std::ptr::from_ref(kCGWindowBounds).cast());
+        let bounds = bounds.cast::<CFDictionary>().as_ref()?;
+        CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut rect)
+    };
+    found.then_some((rect.origin.x, rect.origin.y))
+}
+
 /// The display a key names (`CGDirectDisplayID` as text), else the main display when `None`.
 /// Fails explicitly if a caller-selected display ID is no longer connected so Vuoom never
 /// silently records an unintended monitor.
@@ -532,7 +564,7 @@ fn configure(
 /// Capture `source`, **blocking** until stopped; BGRA frames go to `out.tx`.
 pub(crate) fn run(
     source: &CaptureSource,
-    out: Output,
+    out: impl FnOnce(u32, u32) -> Output,
     stop: Arc<AtomicBool>,
     crop: Option<CropRegion>,
     opts: CaptureOptions,
@@ -545,6 +577,8 @@ pub(crate) fn run(
     let plan = plan(&content, source)?;
     let window = matches!(source, CaptureSource::Window { .. });
     let config = configure(&plan, crop, opts, window);
+    // SAFETY: size properties on our live stream configuration.
+    let out = unsafe { out(config.width() as u32, config.height() as u32) };
     let clock = Clock::new();
     let dead = Arc::new(AtomicBool::new(false));
     let sink = Sink {

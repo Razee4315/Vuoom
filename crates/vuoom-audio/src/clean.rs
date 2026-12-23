@@ -51,55 +51,72 @@ const FULL: f32 = 32_768.0;
 
 /// Clean up a recorded voice: optionally remove noise, optionally even out its volume.
 /// Returns 48 kHz mono covering the same time as `pcm` (same start, same length).
-#[must_use]
-pub fn clean(pcm: &Pcm, remove_noise: bool, even_volume: bool) -> Pcm {
-    let mut x = mono_48k(pcm);
+///
+/// # Errors
+/// Returns an error if the track cannot safely be resampled in memory.
+pub fn clean(pcm: &Pcm, remove_noise: bool, even_volume: bool) -> Result<Pcm, String> {
+    let mut x = mono_48k(pcm)?;
     if remove_noise {
-        x = denoise(&x);
+        x = try_denoise(&x)?;
     }
     if even_volume {
         level(&mut x);
     }
-    Pcm {
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(x.len())
+        .map_err(|_| crate::wav::INVALID)?;
+    samples.extend(x.iter().map(|s| s.round().clamp(-FULL, FULL - 1.0) as i16));
+    Ok(Pcm {
         rate: RATE,
         channels: 1,
-        samples: x
-            .iter()
-            .map(|s| s.round().clamp(-FULL, FULL - 1.0) as i16)
-            .collect(),
-    }
+        samples,
+    })
 }
 
 /// Mix down to mono and resample to [`RATE`] (linear interpolation, as the mixer does).
-fn mono_48k(pcm: &Pcm) -> Vec<f32> {
-    let ch = usize::from(pcm.channels.max(1));
-    let mono: Vec<f32> = pcm
-        .samples
-        .chunks_exact(ch)
-        .map(|f| f.iter().map(|&s| f32::from(s)).sum::<f32>() / ch as f32)
-        .collect();
-    if pcm.rate == RATE || pcm.rate == 0 || mono.is_empty() {
-        return mono;
+fn mono_48k(pcm: &Pcm) -> Result<Vec<f32>, String> {
+    use crate::wav::INVALID;
+    if !crate::wav::valid_format(pcm.rate, pcm.channels) {
+        return Err(INVALID.into());
     }
+    let n = (pcm.frames() as u64)
+        .checked_mul(u64::from(RATE))
+        .ok_or(INVALID)?
+        / u64::from(pcm.rate);
+    if n > 12 * 3600 * u64::from(RATE) {
+        return Err(INVALID.into());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n as usize).map_err(|_| INVALID)?;
+    let ch = usize::from(pcm.channels);
+    let sample = |j: usize| {
+        let frame = &pcm.samples[j * ch..(j + 1) * ch];
+        frame.iter().map(|&s| f32::from(s)).sum::<f32>() / ch as f32
+    };
     let step = f64::from(pcm.rate) / f64::from(RATE);
-    let n = (mono.len() as f64 / step).floor() as usize;
-    (0..n)
-        .map(|i| {
-            let p = i as f64 * step;
-            let j = p as usize;
-            let a = mono[j];
-            let b = mono.get(j + 1).copied().unwrap_or(a);
-            a + (b - a) * (p - j as f64) as f32
-        })
-        .collect()
+    for i in 0..n {
+        let p = i as f64 * step;
+        let j = p as usize;
+        let a = sample(j);
+        let b = sample((j + 1).min(pcm.frames() - 1));
+        out.push(a + (b - a) * (p - j as f64) as f32);
+    }
+    Ok(out)
 }
 
 /// Remove background noise from 48 kHz mono samples. The output has the same length and
 /// lines up sample for sample with the input.
 #[must_use]
 pub fn denoise(input: &[f32]) -> Vec<f32> {
+    try_denoise(input).unwrap_or_default()
+}
+
+fn try_denoise(input: &[f32]) -> Result<Vec<f32>, String> {
     let mut state = DenoiseState::new();
-    let mut out = Vec::with_capacity(input.len() + 2 * FRAME);
+    let mut out = Vec::new();
+    out.try_reserve_exact(input.len() + 2 * FRAME)
+        .map_err(|_| crate::wav::INVALID)?;
     let mut frame_in = [0.0f32; FRAME];
     let mut frame_out = [0.0f32; FRAME];
     // RNNoise hands back each frame one frame late: the first output is only its warm-up,
@@ -116,7 +133,7 @@ pub fn denoise(input: &[f32]) -> Vec<f32> {
         }
     }
     out.truncate(input.len());
-    out
+    Ok(out)
 }
 
 /// Mean square of a 16-bit-range block, as dBFS.
@@ -374,17 +391,27 @@ mod tests {
     }
 
     #[test]
+    fn clean_rejects_a_one_hertz_recording() {
+        let pcm = Pcm {
+            rate: 1,
+            channels: 1,
+            samples: vec![0; 100],
+        };
+        assert!(clean(&pcm, true, true).is_err());
+    }
+
+    #[test]
     fn clean_converts_to_48k_mono_of_the_same_length() {
         let pcm = Pcm {
             rate: 16_000,
             channels: 2,
             samples: vec![1_000; 16_000 * 2],
         };
-        let out = clean(&pcm, false, false);
+        let out = clean(&pcm, false, false).unwrap();
         assert_eq!((out.rate, out.channels), (RATE, 1));
         assert_eq!(out.frames(), RATE as usize);
         assert!(out.samples.iter().all(|&s| s == 1_000));
-        let both = clean(&pcm, true, true);
+        let both = clean(&pcm, true, true).unwrap();
         assert_eq!(both.frames(), RATE as usize);
     }
 }

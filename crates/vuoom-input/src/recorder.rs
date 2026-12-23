@@ -6,33 +6,38 @@
 //! (Compile-verified on CI; runtime needs a real interactive Windows session.)
 
 use crate::clock::Clock;
-use crate::event::{MouseButton, RawEvent, RawEventKind};
+use crate::event::{EventSink, MouseButton, RawEvent, RawEventKind};
 use std::cell::{Cell, RefCell};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    HANDLE, HINSTANCE, LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
+    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 thread_local! {
-    static TX: RefCell<Option<Sender<RawEvent>>> = const { RefCell::new(None) };
-    static BUTTONS: Cell<u8> = const { Cell::new(0) };
-    static LAST_SHAPE: Cell<Option<u32>> = const { Cell::new(None) };
+    static TX: RefCell<Option<EventSink>> = const { RefCell::new(None) };
+    static POINTER: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     static CLOCK: Clock = Clock::new();
 }
 
 fn emit(kind: RawEventKind, x: i32, y: i32) {
     let qpc = CLOCK.with(Clock::now);
     TX.with(|t| {
-        if let Some(tx) = t.borrow().as_ref() {
-            let _ = tx.send(RawEvent { qpc, x, y, kind });
+        if let Some(tx) = t.borrow_mut().as_mut() {
+            tx.send(RawEvent { qpc, x, y, kind });
         }
     });
 }
@@ -65,33 +70,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             _ => None,
         };
         if let Some(kind) = kind {
-            let dragging = BUTTONS.with(|buttons| {
-                let held = match kind {
-                    RawEventKind::ButtonDown(b) => buttons.get() | (1 << b as u8),
-                    RawEventKind::ButtonUp(b) => buttons.get() & !(1 << b as u8),
-                    _ => buttons.get(),
-                };
-                buttons.set(held);
-                held != 0
-            });
             emit(kind, info.pt.x, info.pt.y);
-            let due = LAST_SHAPE.with(|last| {
-                // MSLLHOOKSTRUCT.time is a wrapping millisecond timestamp.
-                if dragging
-                    || kind != RawEventKind::Move
-                    || last.get().is_none_or(|t| info.time.wrapping_sub(t) >= 25)
-                {
-                    last.set(Some(info.time));
-                    true
-                } else {
-                    false
-                }
-            });
-            if due {
-                if let Some(shape) = crate::cursor_watch::changed() {
-                    emit(RawEventKind::Cursor(shape), info.pt.x, info.pt.y);
-                }
-            }
+            POINTER.with(|p| p.set(Some((info.pt.x, info.pt.y))));
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -119,10 +99,57 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+// Sample on the pump, never inside the hook. Sleep indefinitely when the mouse is idle.
+fn shape_wait(pending: bool, elapsed: Duration) -> u32 {
+    if !pending {
+        return INFINITE;
+    }
+    let remaining = Duration::from_millis(25).saturating_sub(elapsed);
+    remaining.as_nanos().div_ceil(1_000_000) as u32
+}
+
+fn sample_pointer(last: &mut Option<Instant>) -> u32 {
+    let pending = POINTER.with(Cell::get);
+    let elapsed = last.map_or(Duration::MAX, |t| t.elapsed());
+    let wait = shape_wait(pending.is_some(), elapsed);
+    if wait != 0 {
+        return wait;
+    }
+    if let Some((x, y)) = POINTER.with(Cell::take) {
+        *last = Some(Instant::now());
+        if let Some(shape) = crate::cursor_watch::changed() {
+            emit(RawEventKind::Cursor(shape), x, y);
+        }
+    }
+    INFINITE
+}
+
+fn stop_event() -> Option<OwnedHandle> {
+    // SAFETY: a new unnamed event, owned until the pump and recorder both let go.
+    unsafe {
+        let event = CreateEventW(None, true, false, None).ok()?;
+        Some(OwnedHandle::from_raw_handle(event.0))
+    }
+}
+
+fn pump_ready(stop: &OwnedHandle, timeout: u32) -> bool {
+    // SAFETY: the event stays live through the wait. Stop wins over queued input.
+    let result = unsafe {
+        MsgWaitForMultipleObjectsEx(
+            Some(&[HANDLE(stop.as_raw_handle())]),
+            timeout,
+            QS_ALLINPUT,
+            MWMO_INPUTAVAILABLE,
+        )
+    };
+    result == WAIT_TIMEOUT || result.0 == WAIT_OBJECT_0.0 + 1
+}
+
 /// A running global input recorder. Forwards QPC-stamped events to its [`Receiver`];
 /// dropping it (or calling [`InputRecorder::stop`]) ends capture.
 pub struct InputRecorder {
-    thread_id: u32,
+    stop: Option<Arc<OwnedHandle>>,
+    hooks: (bool, bool),
     handle: Option<JoinHandle<()>>,
 }
 
@@ -132,24 +159,34 @@ impl InputRecorder {
     #[must_use]
     pub fn start() -> (Self, Receiver<RawEvent>) {
         let (tx, rx) = channel::<RawEvent>();
-        let (id_tx, id_rx) = channel::<u32>();
+        let (ready_tx, ready_rx) = channel();
+        let stop = stop_event().map(Arc::new);
+        let event = stop.clone();
 
         crate::chords::hook_reset();
         let handle = thread::spawn(move || {
-            TX.with(|t| *t.borrow_mut() = Some(tx));
+            let Some(event) = event else { return };
+            let sink = EventSink::new(tx, CLOCK.with(Clock::freq));
+            TX.with(|t| *t.borrow_mut() = Some(sink));
             // SAFETY: standard Win32 low-level hook install + message pump on this thread.
             unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 let hmod = GetModuleHandleW(None).unwrap_or_default();
                 let hinst = HINSTANCE(hmod.0);
                 let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(hinst), 0).ok();
                 let kbd = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), Some(hinst), 0).ok();
 
-                let _ = id_tx.send(GetCurrentThreadId());
-
-                let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                let _ = ready_tx.send((mouse.is_some(), kbd.is_some()));
+                let mut last_shape = None;
+                while pump_ready(&event, sample_pointer(&mut last_shape)) {
+                    if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.message == WM_QUIT {
+                            break;
+                        }
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
 
                 if let Some(h) = mouse {
@@ -159,26 +196,31 @@ impl InputRecorder {
                     let _ = UnhookWindowsHookEx(h);
                 }
             }
+            TX.with(|t| *t.borrow_mut() = None);
         });
 
-        let thread_id = id_rx.recv().unwrap_or(0);
+        let hooks = ready_rx.recv().unwrap_or_default();
         (
             Self {
-                thread_id,
+                stop,
+                hooks,
                 handle: Some(handle),
             },
             rx,
         )
     }
 
+    /// Whether the mouse and keyboard hooks were installed, respectively.
+    #[must_use]
+    pub fn hook_status(&self) -> (bool, bool) {
+        self.hooks
+    }
+
     /// Stop capture and join the pump thread.
     pub fn stop(&mut self) {
-        if self.thread_id != 0 {
-            // SAFETY: posts WM_QUIT to our own pump thread to break GetMessageW.
-            unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
-            }
-            self.thread_id = 0;
+        if let Some(event) = self.stop.take() {
+            // SAFETY: the recorder owns a live event until after this call.
+            let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
         }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -189,5 +231,35 @@ impl InputRecorder {
 impl Drop for InputRecorder {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_checks_are_bounded_even_during_a_drag() {
+        assert_eq!(shape_wait(false, Duration::MAX), INFINITE);
+        assert_eq!(shape_wait(true, Duration::from_micros(24_999)), 1);
+        assert_eq!(shape_wait(true, Duration::from_millis(25)), 0);
+    }
+
+    #[test]
+    fn stop_wakes_the_pump_without_a_posted_message() {
+        let event = stop_event().unwrap();
+        // SAFETY: the event stays live for the test.
+        unsafe { SetEvent(HANDLE(event.as_raw_handle())) }.unwrap();
+        assert!(!pump_ready(&event, 100));
+    }
+
+    #[test]
+    fn missing_keyboard_hook_is_reported_separately() {
+        let recorder = InputRecorder {
+            stop: None,
+            hooks: (true, false),
+            handle: None,
+        };
+        assert_eq!(recorder.hook_status(), (true, false));
     }
 }

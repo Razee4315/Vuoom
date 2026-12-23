@@ -247,11 +247,11 @@ const RECYCLE_CAP: usize = 2;
 /// Frames buffered between the capture thread and the disk-drain consumer. Small on
 /// purpose: it only needs to absorb brief write jitter, and each slot is a full BGRA screen
 /// (several MB), so a large bound would be a large RAM ceiling.
-fn queue_capacity(crop: Option<CropRegion>) -> usize {
-    // Full displays and resizable windows have no fixed dimensions until capture opens.
-    let (w, h) = crop.map_or((3840, 2160), |r| (r.w, r.h));
+fn queue_capacity(w: u32, h: u32, crop: Option<CropRegion>) -> usize {
+    // Four whole screens up to 5K, and never fewer than two: one to write, one to wait.
+    let (w, h, budget, ceiling) = crop.map_or((w, h, 256 << 20, 4), |r| (r.w, r.h, 128 << 20, 24));
     let bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
-    ((128 << 20) / bytes.max(1)).clamp(4, 24) as usize
+    (budget / bytes.max(1)).clamp(2, ceiling) as usize
 }
 
 /// Spawn display capture on a background thread; returns the frame receiver and a
@@ -267,7 +267,8 @@ pub fn spawn_capture(
 ) -> (Receiver<CapturedFrame>, CaptureHandle) {
     // Bounded so a stalled/dead drain applies backpressure (drop-newest, see the handler)
     // instead of growing RAM without limit, each buffered frame is a full BGRA screen.
-    let (tx, rx) = sync_channel(queue_capacity(crop));
+    // The worker discovers the source size before it reports readiness.
+    let (queue_tx, queue_rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     // Shared drop counter: the handler increments it whenever the bounded channel is full and
     // the caller reads it back through the returned `CaptureHandle` to warn about a choppy take.
@@ -279,10 +280,14 @@ pub fn spawn_capture(
     let failure = Arc::new(std::sync::Mutex::new(None));
     let thread_failure = Arc::clone(&failure);
     let worker = std::thread::spawn(move || {
-        let out = Output {
-            tx,
-            dropped,
-            recycle,
+        let out = move |w, h| {
+            let (tx, rx) = sync_channel(queue_capacity(w, h, crop));
+            let _ = queue_tx.send(rx);
+            Output {
+                tx,
+                dropped,
+                recycle,
+            }
         };
         let result = crate::os::run(&source, out, stop, crop, opts, &ready_tx);
         if let Err(e) = result {
@@ -299,6 +304,8 @@ pub fn spawn_capture(
             .get_or_insert_with(|| format!("capture startup: {e}"));
         Backend::Unavailable
     });
+    // A failed or timed-out open can leave us without a queue. Return a closed one.
+    let rx = queue_rx.try_recv().unwrap_or_else(|_| channel().1);
     let handle = CaptureHandle {
         stop: stop_handle,
         dropped: dropped_handle,
@@ -340,6 +347,21 @@ mod tests {
             v.extend_from_slice(&[i as u8, 0, 0, 255]);
         }
         v
+    }
+
+    #[test]
+    fn the_queue_shrinks_for_8k_and_grows_for_a_small_region() {
+        assert_eq!(queue_capacity(7680, 4320, None), 2);
+        assert_eq!(queue_capacity(5120, 2880, None), 4);
+        assert_eq!(queue_capacity(3840, 2160, None), 4);
+        let crop = CropRegion {
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 480,
+        };
+        assert_eq!(queue_capacity(7680, 4320, Some(crop)), 24);
+        assert_eq!(queue_capacity(u32::MAX, u32::MAX, None), 2);
     }
 
     #[test]

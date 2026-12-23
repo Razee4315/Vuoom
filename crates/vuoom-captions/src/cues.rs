@@ -36,47 +36,88 @@ fn unspaced(c: char) -> bool {
     matches!(u32::from(c), 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFF60)
 }
 
+fn wide(c: char) -> bool {
+    unspaced(c) || matches!(u32::from(c), 0x1100..=0x11FF | 0xAC00..=0xD7AF)
+}
+
+fn punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | '!' | '?' | ':' | ';' | '。' | '，' | '！' | '？'
+    )
+}
+
 /// Group words, in order, into cues.
 #[must_use]
 pub fn group(words: &[Word]) -> Vec<Cue> {
     let mut cues: Vec<Cue> = Vec::new();
-    let mut cur: Option<Cue> = None;
-    for w in words {
-        let text = w.text.trim();
+    let mut words = words.iter().peekable();
+    while let Some(w) = words.next() {
+        let mut text = std::borrow::Cow::from(w.text.trim());
         if text.is_empty() {
             continue;
         }
-        if let Some(c) = cur.as_mut() {
-            // A continuation (no leading space) always stays with its word. Chinese and
-            // Japanese never have spaces, so there a token with none is a word of its own.
-            let cjk = text.chars().next().is_some_and(unspaced);
-            if !cjk && !w.text.starts_with(char::is_whitespace) {
-                c.text.push_str(text);
-                c.end = c.end.max(w.end);
-                continue;
-            }
-            let len = c.text.chars().count() + 1 + text.chars().count();
-            let limit = if cjk { MAX_CJK_CHARS } else { MAX_CHARS };
-            let fits = len <= limit && w.end - c.start <= MAX_SECS;
-            let sentence_ended = c.text.ends_with(['.', '?', '!', '。', '？', '！']);
-            let paused = w.start - c.end >= PAUSE_SECS;
-            if fits && !sentence_ended && !paused {
-                if !cjk {
-                    c.text.push(' ');
-                }
-                c.text.push_str(text);
-                c.end = c.end.max(w.end);
-                continue;
-            }
-            cues.extend(cur.take());
+        // Count trailing punctuation with its word before deciding where to wrap.
+        let mut end = w.end;
+        if let Some(next) =
+            words.next_if(|n| n.text.chars().count() == 1 && n.text.chars().all(punctuation))
+        {
+            text.to_mut().push_str(&next.text);
+            end = end.max(next.end);
         }
-        cur = Some(Cue {
-            start: w.start,
-            end: w.end,
-            text: text.to_string(),
-        });
+
+        let wide_word = text.chars().any(wide);
+        let limit = if wide_word { MAX_CJK_CHARS } else { MAX_CHARS };
+        let separate = text.chars().next().is_some_and(unspaced);
+        let spaced = !separate && w.text.starts_with(char::is_whitespace);
+        let continuation = !separate && !spaced;
+        let count = text.chars().count();
+        let duration = (end - w.start).max(0.0);
+        // A single long identifier may itself span several cues.
+        let per_cue = ((MAX_SECS / duration * count as f64) as usize).clamp(1, limit);
+        let mut rest = text.as_ref();
+        let mut used = 0;
+        while used < count {
+            let mut take = (count - used).min(per_cue);
+            if take > 1 && count - used == take + 1 && rest.ends_with(punctuation) {
+                take -= 1;
+            }
+            let cut = rest.char_indices().nth(take).map_or(rest.len(), |(i, _)| i);
+            let (part, tail) = rest.split_at(cut);
+            let start = w.start + duration * used as f64 / count as f64;
+            let stop =
+                (w.start + duration * (used + take) as f64 / count as f64).min(start + MAX_SECS);
+            let space = spaced && used == 0;
+            used += take;
+            rest = tail;
+            if let Some(c) = cues.last_mut() {
+                let limit = if c.text.chars().any(wide) {
+                    MAX_CJK_CHARS
+                } else {
+                    limit
+                };
+                let len = c.text.chars().count() + usize::from(space) + take;
+                let sentence_ended = c.text.ends_with(['.', '?', '!', '。', '？', '！']);
+                let paused = start - c.end >= PAUSE_SECS;
+                if len <= limit
+                    && stop - c.start <= MAX_SECS
+                    && (continuation || (!sentence_ended && !paused))
+                {
+                    if space {
+                        c.text.push(' ');
+                    }
+                    c.text.push_str(part);
+                    c.end = c.end.max(stop);
+                    continue;
+                }
+            }
+            cues.push(Cue {
+                start,
+                end: stop,
+                text: part.to_string(),
+            });
+        }
     }
-    cues.extend(cur);
     hold(&mut cues);
     cues
 }
@@ -106,6 +147,26 @@ mod tests {
 
     fn texts(cues: &[Cue]) -> Vec<&str> {
         cues.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    #[test]
+    fn korean_keeps_spaces_and_uses_the_wide_limit() {
+        let word = "한글";
+        let words: Vec<_> = (0..12).map(|_| w(&format!(" {word}"), 0.0, 0.1)).collect();
+        let cues = group(&words);
+        assert!(cues.len() > 1);
+        assert!(cues[0].text.contains(' '));
+        assert!(cues.iter().all(|c| c.text.chars().count() <= MAX_CJK_CHARS));
+    }
+
+    #[test]
+    fn continuations_obey_both_limits_and_keep_punctuation() {
+        let id = "a".repeat(MAX_CHARS * 2);
+        let cues = group(&[w(&id, 0.0, 2.0), w(",", 2.0, 2.1), w("tail", 2.1, 7.5)]);
+        assert_eq!(texts(&cues).concat(), format!("{id},tail"));
+        assert!(cues.iter().all(|c| c.text.chars().count() <= MAX_CHARS));
+        assert!(cues.iter().all(|c| c.end - c.start <= MAX_SECS));
+        assert!(!texts(&cues).contains(&","));
     }
 
     #[test]

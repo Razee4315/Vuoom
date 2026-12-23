@@ -21,6 +21,11 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use vuoom_input::mac::Display;
+
+// The editor has one region selector. Global pixel rectangles can overlap across scales.
+static COVERED: Mutex<Option<(u32, i32, i32)>> = Mutex::new(None);
 
 /// `NSScreenSaverWindowLevel`: above the menu bar, the Dock and other apps' panels.
 const COVER_LEVEL: isize = 1000;
@@ -79,26 +84,23 @@ fn cocoa_rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
     CGRect::new(CGPoint::new(x, main_h - (y + h)), CGSize::new(w, h))
 }
 
-/// The display (points) whose pixel origin and size match a Tauri monitor's.
-fn monitor_points(m: &tauri::Monitor) -> Option<(f64, f64, f64, f64)> {
-    let key = crate::displays::monitor_key(m)?;
-    let d = vuoom_input::mac::displays()
-        .into_iter()
-        .find(|d| d.id.to_string() == key)?;
-    Some((d.x, d.y, d.w, d.h))
-}
-
 /// Lay the window over the whole of `monitor` (menu bar and Dock included), on every Space,
 /// borderless and unmovable: the region selector's canvas.
 pub fn cover_display(window: &tauri::WebviewWindow, monitor: Option<&tauri::Monitor>) {
-    let area = monitor.and_then(monitor_points).or_else(|| {
-        vuoom_input::mac::displays()
-            .into_iter()
-            .find(|d| d.primary)
-            .map(|d| (d.x, d.y, d.w, d.h))
+    let key = monitor
+        .and_then(crate::displays::monitor_key)
+        .and_then(|key| key.parse::<u32>().ok());
+    let list = vuoom_input::mac::displays();
+    let area = list
+        .iter()
+        .find(|d| key == Some(d.id))
+        .or_else(|| list.iter().find(|d| d.primary));
+    *COVERED.lock().unwrap_or_else(|p| p.into_inner()) = area.map(|d| {
+        let (x, y) = monitor.map_or((0, 0), |m| (m.position().x, m.position().y));
+        (d.id, x, y)
     });
-    let Some((x, y, w, h)) = area else { return };
-    let frame = cocoa_rect(x, y, w, h);
+    let Some(d) = area else { return };
+    let frame = cocoa_rect(d.x, d.y, d.w, d.h);
     with_ns(window, move |ns, _| {
         remember_style(ns);
         ns.setStyleMask(NSWindowStyleMask::Borderless);
@@ -161,27 +163,22 @@ pub struct RegionBorder {
     id: u64,
 }
 
+fn border_points(d: &Display, x: i32, y: i32, w: i32, h: i32) -> (f64, f64, f64, f64) {
+    (
+        d.x + f64::from(x) / d.scale,
+        d.y + f64::from(y) / d.scale,
+        f64::from(w) / d.scale,
+        f64::from(h) / d.scale,
+    )
+}
+
 impl RegionBorder {
     /// Frame the rect `x, y, w, h` (pixels, the space input events use).
     pub fn show(x: i32, y: i32, w: i32, h: i32) -> Option<Self> {
         let list = vuoom_input::mac::displays();
-        let (cx, cy) = (f64::from(x + w / 2), f64::from(y + h / 2));
-        // The display holding the rect's center gives the pixel → point scale.
-        let d = list
-            .iter()
-            .find(|d| {
-                let (ox, oy) = d.pixel_origin();
-                let (ox, oy) = (f64::from(ox), f64::from(oy));
-                cx >= ox && cx < ox + f64::from(d.px_w) && cy >= oy && cy < oy + f64::from(d.px_h)
-            })
-            .or_else(|| list.iter().find(|d| d.primary))?;
-        let s = d.scale;
-        let (px, py, pw, ph) = (
-            f64::from(x) / s,
-            f64::from(y) / s,
-            f64::from(w) / s,
-            f64::from(h) / s,
-        );
+        let (display, ox, oy) = (*COVERED.lock().ok()?)?;
+        let d = list.iter().find(|d| d.id == display)?;
+        let (px, py, pw, ph) = border_points(d, x.checked_sub(ox)?, y.checked_sub(oy)?, w, h);
         let t = THICKNESS;
         let strips = [
             (px - t, py - t, pw + 2.0 * t, t),  // top
@@ -249,5 +246,29 @@ impl Drop for RegionBorder {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_pixel_ranges_use_the_selected_display() {
+        let right = Display {
+            id: 2,
+            x: 1440.0,
+            y: 0.0,
+            w: 1024.0,
+            h: 768.0,
+            px_w: 1024,
+            px_h: 768,
+            scale: 1.0,
+            primary: false,
+        };
+        assert_eq!(
+            border_points(&right, 160, 40, 80, 60),
+            (1600.0, 40.0, 80.0, 60.0)
+        );
     }
 }

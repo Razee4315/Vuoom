@@ -67,6 +67,9 @@ pub async fn download(
         .and_then(reqwest::Response::error_for_status)
         .map_err(offline)?;
 
+    if res.content_length().is_some_and(|size| too_large(0, size)) {
+        return Err(DAMAGED.into());
+    }
     let part = path.with_extension("bin.part");
     let mut file = std::fs::File::create(&part).map_err(save_err)?;
     let mut hasher = Sha256::new();
@@ -81,6 +84,9 @@ pub async fn download(
             Ok(None) => break Ok(()),
             Err(e) => break Err(offline(e)),
         };
+        if too_large(done, chunk.len() as u64) {
+            break Err(DAMAGED.into());
+        }
         if let Err(e) = file.write_all(&chunk) {
             break Err(save_err(e));
         }
@@ -108,4 +114,21 @@ pub async fn download(
         let _ = std::fs::remove_file(&part);
     }
     kept
+}
+
+fn too_large(done: u64, next: u64) -> bool {
+    next > MODEL.bytes.saturating_sub(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_oversized_headers_and_chunks_before_writing() {
+        assert!(too_large(0, MODEL.bytes + 1));
+        assert!(!too_large(MODEL.bytes - 1, 1));
+        assert!(too_large(MODEL.bytes - 1, 2));
+        assert!(too_large(1, u64::MAX));
+    }
 }

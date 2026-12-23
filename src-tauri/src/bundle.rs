@@ -47,22 +47,144 @@ pub fn check_space(free: u64, need: u64, what: &str) -> Result<(), String> {
     ))
 }
 
+const INTERRUPTED: &str = "Vuoom couldn't finish an earlier save of this project. Close \
+     anything that is using its folder and try again.";
+const SAVE_FOLDER: &str = "Vuoom can't write to that folder. Choose another one.";
+
+/// Whether `name` is one [`reserve_folder`] gives a folder beside `dir`. The record of a save
+/// travels with a project's folder, so it may come from someone else: it must never be able to
+/// point at anything but our own leftovers.
+fn is_reserved(dir: &Path, name: &str, tag: &str) -> bool {
+    let base = dir.file_name().unwrap_or_default().to_string_lossy();
+    let id = name.strip_prefix(&format!("{base}.{tag}-"));
+    let real = |path: PathBuf| std::fs::symlink_metadata(path).map_or(true, |m| m.is_dir());
+    id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        && real(dir.with_file_name(name))
+}
+
+/// Finish a save that was cut off between its renames (a power cut, Vuoom ended by force).
+/// The new save was complete before the first of them, so going forward is always possible.
+fn finish_swap(dir: &Path) -> Result<(), String> {
+    let marker = sibling(dir, "swap")?;
+    if !marker.try_exists().map_err(|_| SAVE_FOLDER)? {
+        return Ok(());
+    }
+    let record = std::fs::read_to_string(&marker).map_err(|_| INTERRUPTED)?;
+    // Written out in full before anything moved: a torn record means nothing had.
+    let names: Vec<_> = record.split_terminator('\n').collect();
+    let ([old, staging], true) = (names.as_slice(), record.ends_with('\n')) else {
+        return std::fs::remove_file(&marker).map_err(|_| INTERRUPTED.into());
+    };
+    if !is_reserved(dir, old, "old") || !is_reserved(dir, staging, "saving") {
+        tracing::warn!("ignoring a save record that names other folders");
+        return Ok(());
+    }
+    let (old, staging) = (dir.with_file_name(old), dir.with_file_name(staging));
+    if staging.join("project.json").is_file() {
+        std::fs::create_dir_all(&old).map_err(|_| INTERRUPTED)?;
+        // Frames are the first entry to be placed and the last to be taken back: while they
+        // are in the staging folder, whatever `dir` holds is the earlier save.
+        let placing = !staging.join("frames").exists();
+        for name in ENTRIES.into_iter().filter(|_| !placing) {
+            let (from, to) = (dir.join(name), old.join(name));
+            if from.exists() && !to.exists() {
+                std::fs::rename(from, to).map_err(|_| INTERRUPTED)?;
+            }
+        }
+        std::fs::create_dir_all(dir).map_err(|_| INTERRUPTED)?;
+        for name in ENTRIES {
+            let from = staging.join(name);
+            if from.exists() {
+                std::fs::rename(from, dir.join(name)).map_err(|_| INTERRUPTED)?;
+            }
+        }
+    }
+    // The manifest goes last, so with it in place the new save is whole. The earlier one is
+    // only deleted once the frames are seen to be there too.
+    if !dir.join("project.json").is_file() || !dir.join("frames").is_dir() {
+        return Err(INTERRUPTED.into());
+    }
+    std::fs::remove_file(&marker).map_err(|_| INTERRUPTED)?;
+    let _ = std::fs::remove_dir_all(old);
+    let _ = std::fs::remove_dir_all(staging);
+    Ok(())
+}
+
+/// Versions before 2.9 kept the earlier save in `<name>.old` while swapping, with no record.
+/// If one was cut off while still setting it aside, put the pieces back.
+fn restore_legacy_backup(dir: &Path) {
+    let Ok(old) = sibling(dir, "old") else {
+        return;
+    };
+    let cut_off = dir.join("project.json").is_file()
+        && !dir.join("frames").exists()
+        && old.join("frames").is_dir();
+    if cut_off {
+        for name in ENTRIES {
+            let (from, to) = (old.join(name), dir.join(name));
+            if from.exists() && !to.exists() {
+                let _ = std::fs::rename(from, to);
+            }
+        }
+        let _ = std::fs::remove_dir(old); // only if nothing is left in it
+    }
+}
+
+/// Create a folder of our own beside `dir`, named `<dir name>.<tag>-<id>`: never one that is
+/// already there, whoever made it.
+pub fn reserve_folder(dir: &Path, tag: &str) -> Result<PathBuf, String> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| SAVE_FOLDER)?;
+    }
+    loop {
+        let path = sibling(dir, &format!("{tag}-{:x}", crate::session::short_id()))?;
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(SAVE_FOLDER.into()),
+        }
+    }
+}
+
 /// Move a fully written project from `staging` into `dir`, replacing whatever an earlier
 /// save left there. Entries move one at a time (renames on one drive: milliseconds, and
 /// they work while the folder is open in Explorer), the manifest last. If a move fails,
-/// the earlier save is put back and `dir` is left as it was. `staging` is removed either way.
+/// the earlier save is put back. A failed rollback keeps both folders.
 pub fn swap_in(staging: &Path, dir: &Path) -> Result<(), String> {
+    if !staging.join("frames").is_dir() || !staging.join("project.json").is_file() {
+        return Err(SAVE_FOLDER.into());
+    }
+    finish_swap(dir)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("save folder: {e}"))?;
-    let old = sibling(dir, "old")?;
-    let _ = std::fs::remove_dir_all(&old);
-    std::fs::create_dir_all(&old).map_err(|e| format!("save folder: {e}"))?;
-    let moved = move_entries(staging, dir, &old);
-    let _ = std::fs::remove_dir_all(staging);
-    if moved.is_ok() {
-        let _ = std::fs::remove_dir_all(&old);
-    } else {
-        // Only if it's empty: a failed put-back must not delete the earlier save.
+    let old = reserve_folder(dir, "old")?;
+    let marker = sibling(dir, "swap")?;
+    // On record before even the first entry moves, so `finish_swap` can pick it up.
+    let mut record = std::fs::File::create_new(&marker).map_err(|_| {
         let _ = std::fs::remove_dir(&old);
+        INTERRUPTED
+    })?;
+    use std::io::Write;
+    let name = |p: &Path| {
+        let name = p.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    let written =
+        writeln!(record, "{}\n{}", name(&old), name(staging)).and_then(|()| record.sync_all());
+    drop(record);
+    if written.is_err() {
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_dir(&old);
+        return Err(SAVE_FOLDER.into());
+    }
+    let moved = move_entries(staging, dir, &old);
+    if moved.is_ok() {
+        std::fs::remove_file(marker).map_err(|_| INTERRUPTED)?;
+        let _ = std::fs::remove_dir_all(&old);
+        let _ = std::fs::remove_dir_all(staging);
+    } else if std::fs::remove_dir(&old).is_ok() {
+        // An empty backup means rollback succeeded. Keep an incomplete one intact.
+        let _ = std::fs::remove_file(marker);
+        let _ = std::fs::remove_dir_all(staging);
     }
     moved
 }
@@ -87,10 +209,15 @@ fn move_entries(staging: &Path, dir: &Path, old: &Path) -> Result<(), String> {
             continue;
         }
         if let Err(e) = std::fs::rename(&from, dir.join(name)) {
-            for placed_name in &placed {
-                remove_entry(&dir.join(placed_name));
+            // Back into the staging folder, never deleted: cut off in here, one whole save has
+            // to be left for `finish_swap` to find.
+            let taken_back = placed
+                .iter()
+                .rev()
+                .all(|name: &&str| std::fs::rename(dir.join(name), staging.join(name)).is_ok());
+            if taken_back {
+                restore(old, dir, &aside);
             }
-            restore(old, dir, &aside);
             return Err(format!(
                 "couldn't move the new save into place ({name}): {e}"
             ));
@@ -107,20 +234,14 @@ fn restore(old: &Path, dir: &Path, names: &[&str]) {
     }
 }
 
-fn remove_entry(path: &Path) {
-    if path.is_dir() {
-        let _ = std::fs::remove_dir_all(path);
-    } else {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
 /// Read a project folder's manifest, saying in plain words why a folder can't be opened.
 pub fn read_manifest(dir: &Path) -> Result<Project, String> {
     if !dir.is_dir() {
         let shown = dir.display();
         return Err(format!("This project folder no longer exists: {shown}"));
     }
+    finish_swap(dir)?;
+    restore_legacy_backup(dir);
     let json = match std::fs::read_to_string(dir.join("project.json")) {
         Ok(json) => json,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(missing_manifest(dir)),
@@ -197,6 +318,105 @@ mod tests {
         assert!(err.contains("300 MB"), "{err}");
         // The margin counts: exactly the size free is not enough.
         assert!(check_space(500, 500, "save").is_err());
+    }
+
+    /// Wherever a save is cut off between its renames, the next look at the folder finds the
+    /// new save, whole.
+    #[test]
+    fn a_save_cut_off_at_any_point_is_finished() {
+        // How many of the earlier save's entries were set aside, and of the new one's placed.
+        for (aside, placed) in [(0, 0), (1, 0), (3, 0), (3, 1), (3, 2), (3, 3)] {
+            let root = tmp_root("cut-off");
+            let dir = root.join("demo.vuoom");
+            let old = reserve_folder(&dir, "old").unwrap();
+            let staging = reserve_folder(&dir, "saving").unwrap();
+            assert_ne!(old, reserve_folder(&dir, "old").unwrap());
+            let entries = ["frames/f", "audio/mic.wav", "project.json"];
+            for (i, name) in entries.iter().enumerate() {
+                let was = if i < aside { &old } else { &dir };
+                // Setting aside finishes before placing starts.
+                put(&was.join(name), "earlier");
+                let new = if i < placed { &dir } else { &staging };
+                put(&new.join(name), "new");
+            }
+            let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+            let record = format!("{}\n{}\n", name(&old), name(&staging));
+            put(&sibling(&dir, "swap").unwrap(), &record);
+
+            finish_swap(&dir).unwrap();
+
+            for name in entries {
+                assert_eq!(read(&dir.join(name)), "new", "{aside} {placed} {name}");
+            }
+            assert!(!old.exists() && !staging.exists());
+            assert!(!sibling(&dir, "swap").unwrap().exists());
+            finish_swap(&dir).unwrap(); // nothing left to do
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// A project from someone else can come with a record of its own beside it.
+    #[test]
+    fn a_save_record_cannot_name_other_folders() {
+        let root = tmp_root("foreign");
+        let dir = root.join("demo.vuoom");
+        put(&dir.join("frames/f"), "frames");
+        put(&dir.join("project.json"), "p");
+        put(&root.join("photos/a.jpg"), "photo");
+        put(&root.join("demo.vuoom.old-1/notes"), "ours");
+        let marker = sibling(&dir, "swap").unwrap();
+        for record in [
+            "photos\nphotos\n",
+            "demo.vuoom.old-1\nphotos\n",
+            "demo.vuoom.old-1\ndemo.vuoom.saving-1/../photos\n",
+            "demo.vuoom.old-\ndemo.vuoom.saving-1\n",
+        ] {
+            put(&marker, record);
+            finish_swap(&dir).unwrap();
+            assert_eq!(read(&root.join("photos/a.jpg")), "photo", "{record}");
+            assert_eq!(read(&root.join("demo.vuoom.old-1/notes")), "ours");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Whatever happens to the frames, the earlier save outlives a new one without them.
+    #[test]
+    fn the_earlier_save_is_kept_when_the_new_frames_are_missing() {
+        let root = tmp_root("no-frames");
+        let dir = root.join("demo.vuoom");
+        put(&root.join("demo.vuoom.old-1/frames/f"), "earlier");
+        put(&root.join("demo.vuoom.saving-2/project.json"), "new");
+        put(
+            &sibling(&dir, "swap").unwrap(),
+            "demo.vuoom.old-1\ndemo.vuoom.saving-2\n",
+        );
+        assert!(finish_swap(&dir).is_err());
+        assert_eq!(read(&root.join("demo.vuoom.old-1/frames/f")), "earlier");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_torn_record_or_a_legacy_backup_leaves_the_earlier_save() {
+        let root = tmp_root("torn");
+        let dir = root.join("demo.vuoom");
+        put(&dir.join("frames/f"), "earlier");
+        put(&dir.join("project.json"), "earlier");
+        put(
+            &sibling(&dir, "swap").unwrap(),
+            "demo.vuoom.old-1\ndemo.vuo",
+        );
+        finish_swap(&dir).unwrap();
+        assert_eq!(read(&dir.join("frames/f")), "earlier");
+        assert!(!sibling(&dir, "swap").unwrap().exists());
+
+        // 2.8 ended while it had only moved the frames aside.
+        let old = sibling(&dir, "old").unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::rename(dir.join("frames"), old.join("frames")).unwrap();
+        restore_legacy_backup(&dir);
+        assert_eq!(read(&dir.join("frames/f")), "earlier");
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

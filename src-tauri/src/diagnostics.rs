@@ -56,12 +56,12 @@ pub fn report(version: &str, gpu: &str, log_dir: &Path) -> String {
 
     match newest_log(log_dir) {
         Some(path) => {
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let text = read_end(&path, 512 * 1024).unwrap_or_default();
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
             let name = name.unwrap_or_default();
             out.push_str(&format!("\nLast {LOG_LINES} log lines ({name}):\n"));
             for line in tail(&text, LOG_LINES) {
-                out.push_str(line);
+                out.push_str(&without_paths(line));
                 out.push('\n');
             }
         }
@@ -91,6 +91,92 @@ fn without_home(out: String) -> String {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn hide_home(text: &str, home: &str) -> String {
     text.replace(home, "%USERPROFILE%")
+}
+
+/// The last `max` bytes of a file, from the start of a line.
+fn read_end(path: &Path, max: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let from = file.metadata()?.len().saturating_sub(max);
+    file.seek(SeekFrom::Start(from))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let whole = if from == 0 {
+        &*text
+    } else {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    };
+    Ok(whole.to_owned())
+}
+
+/// A log line with every file path cut down to what kind of file it is: the report is meant
+/// for a public bug tracker, and folder and project names can be anyone's business.
+fn without_paths(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let starts = |i: usize| {
+        let after_word = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+        let drive =
+            matches!(bytes.get(i..i + 3), Some([d, b':', b'\\' | b'/']) if d.is_ascii_alphabetic());
+        let share = bytes[i..].starts_with(br"\\");
+        let unix = [&b"/Users/"[..], b"/Volumes/", b"/home/"]
+            .iter()
+            .any(|p| bytes[i..].starts_with(p));
+        !after_word && (drive || share || unix)
+    };
+    let mut out = String::with_capacity(line.len());
+    let mut rest = 0;
+    while let Some(i) = (rest..bytes.len()).find(|&i| line.is_char_boundary(i) && starts(i)) {
+        out.push_str(&line[rest..i]);
+        // Names can hold spaces, commas, quotes and brackets, so a path runs to a character no
+        // name can have. That may hide a few words after it, never a part of the path.
+        let body = i + 2;
+        let end = line[body..]
+            .find(['"', '<', '>', '|', ':', '\n'])
+            .map_or(line.len(), |n| body + n);
+        // The colon of the next path's drive: that path starts at its letter.
+        let next = end
+            .checked_sub(1)
+            .filter(|&n| n > i && line.is_char_boundary(n) && starts(n));
+        let end = next.unwrap_or(end);
+        let kind = Path::new(line[i..end].trim_end())
+            .extension()
+            .map(|e| format!(" .{}", e.to_string_lossy()))
+            .filter(|e| e.len() <= 8 && !e.trim().contains(' '))
+            .unwrap_or_default();
+        out.push_str(&format!("<path{kind}>"));
+        rest = end;
+    }
+    out.push_str(&line[rest..]);
+    out
+}
+
+#[test]
+fn reports_name_no_files_or_folders() {
+    let cases = [
+        (
+            r#"could not write D:\Clients\Acme Corp\demo.gif: denied"#,
+            "could not write <path .gif>: denied",
+        ),
+        (
+            r#"opening "\\server\private\plan.vuoom" failed"#,
+            r#"opening "<path .vuoom>" failed"#,
+        ),
+        ("saved /Users/ann/Movies/a.mp4", "saved <path .mp4>"),
+        (
+            "GET https://example.com/model.bin at 12:30:01",
+            "GET https://example.com/model.bin at 12:30:01",
+        ),
+        ("kept C:\\takes\\1, C:\\takes\\2", "kept <path><path>"),
+        (
+            r"failed D:\Clients\O'Brien, Inc (new)\private.vuoom",
+            "failed <path .vuoom>",
+        ),
+        ("é C:\\ü.png", "é <path .png>"),
+    ];
+    for (line, hidden) in cases {
+        assert_eq!(without_paths(line), hidden);
+    }
 }
 
 /// The last `n` lines of `text`.

@@ -40,6 +40,7 @@ use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use std::cell::RefCell;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// The soundtrack's sample rate (the mixer's output rate).
@@ -302,11 +303,18 @@ impl Mp4Encoder {
     }
 
     /// Wait until `input` takes more data (or the writer fails).
-    fn wait_ready(&self, input: &AVAssetWriterInput) -> Result<(), String> {
+    fn wait_ready(
+        &self,
+        input: &AVAssetWriterInput,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
         let start = Instant::now();
         // SAFETY: plain property reads.
         unsafe {
             while !input.isReadyForMoreMediaData() {
+                if let Some(flag) = cancel {
+                    super::check_cancel(flag)?;
+                }
                 if self.writer.status() == AVAssetWriterStatus::Failed {
                     return Err(writer_error(&self.writer));
                 }
@@ -327,7 +335,7 @@ impl Mp4Encoder {
         fill: impl FnOnce(&mut [u8], usize, &mut [u8], usize),
     ) -> Result<(), String> {
         let (w, h) = (self.w as usize, self.h as usize);
-        self.wait_ready(&self.video)?;
+        self.wait_ready(&self.video, None)?;
         // SAFETY: the pool's buffer is locked while its strided planes are written within
         // bounds, unlocked before tagging/submission, and retained only after unlock.
         unsafe {
@@ -443,7 +451,7 @@ impl Mp4Encoder {
         let Some(buffer) = last.as_ref() else {
             return Err("no previous frame to repeat".into());
         };
-        self.wait_ready(&self.video)?;
+        self.wait_ready(&self.video, None)?;
         // SAFETY: re-appending an immutable, already-unlocked retained CVPixelBuffer.
         unsafe {
             let at = CMTime::new(i64::from(index), self.fps as i32);
@@ -460,7 +468,12 @@ impl Mp4Encoder {
         Ok(())
     }
 
-    fn flush_audio_samples(&self, samples: &[i16], start: u64) -> Result<(), String> {
+    fn flush_audio_samples(
+        &self,
+        samples: &[i16],
+        start: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
         let Some((input, format)) = &self.audio else {
             return Ok(());
         };
@@ -479,7 +492,7 @@ impl Mp4Encoder {
         let bytes_owned: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         #[cfg(not(target_endian = "little"))]
         let bytes: &[u8] = &bytes_owned;
-        self.wait_ready(input)?;
+        self.wait_ready(input, cancel)?;
         // SAFETY: the block buffer owns a copy of `bytes`; the sample buffer retains it.
         unsafe {
             let block = block_buffer(bytes)?;
@@ -521,7 +534,7 @@ impl Mp4Encoder {
         if !contiguous {
             let (p_start, p_buf) = (pending.0, std::mem::take(&mut pending.1));
             drop(pending);
-            self.flush_audio_samples(&p_buf, p_start)?;
+            self.flush_audio_samples(&p_buf, p_start, None)?;
             pending = self.audio_pending.borrow_mut();
         }
         if pending.1.is_empty() {
@@ -531,7 +544,7 @@ impl Mp4Encoder {
         if pending.1.len() >= BATCH_SAMPLES {
             let (p_start, p_buf) = (pending.0, std::mem::take(&mut pending.1));
             drop(pending);
-            self.flush_audio_samples(&p_buf, p_start)?;
+            self.flush_audio_samples(&p_buf, p_start, None)?;
         }
         Ok(())
     }
@@ -539,22 +552,22 @@ impl Mp4Encoder {
     /// The whole soundtrack has been written. Flushes any coalesced audio samples, then
     /// marks the audio input finished so `AVAssetWriter` lets the remaining video frames
     /// through without waiting on more audio.
-    pub fn end_audio(&self) {
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.finish_audio(None)
+    }
+
+    fn finish_audio(&self, cancel: Option<&AtomicBool>) -> Result<(), String> {
         if let Some((input, _)) = &self.audio {
-            if !self.audio_ended.replace(true) {
-                let (p_start, p_buf) = {
-                    let mut pending = self.audio_pending.borrow_mut();
-                    (pending.0, std::mem::take(&mut pending.1))
-                };
-                if !p_buf.is_empty() {
-                    if let Err(e) = self.flush_audio_samples(&p_buf, p_start) {
-                        tracing::warn!("failed flushing final audio samples: {e}");
-                    }
-                }
+            if !self.audio_ended.get() {
+                super::flush_pending(&self.audio_pending, |samples, start| {
+                    self.flush_audio_samples(samples, start, cancel)
+                })?;
                 // SAFETY: finishing an input of a writer that is writing.
                 unsafe { input.markAsFinished() };
+                self.audio_ended.set(true);
             }
         }
+        Ok(())
     }
 
     /// Abort an in-progress export cleanly and stop CoreMedia/VideoToolbox background work.
@@ -565,9 +578,12 @@ impl Mp4Encoder {
 
     /// Flush the encoder and finalize the MP4 container. Allows up to 10 minutes for large
     /// multi-GB 4K `shouldOptimizeForNetworkUse` rewrites while checking writer failure every 250 ms.
-    pub fn finish(self) -> Result<(), String> {
+    pub fn finish(self, cancel: &AtomicBool) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        self.end_audio();
+        if let Err(e) = super::check_cancel(cancel).and_then(|()| self.finish_audio(Some(cancel))) {
+            self.cancel();
+            return Err(e);
+        }
         // SAFETY: finishing a writer we began writing on.
         unsafe {
             self.video.markAsFinished();
@@ -578,6 +594,10 @@ impl Mp4Encoder {
             let started = Instant::now();
             let max_wait = Duration::from_secs(600);
             loop {
+                if let Err(e) = super::check_cancel(cancel) {
+                    self.cancel();
+                    return Err(e);
+                }
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -592,6 +612,7 @@ impl Mp4Encoder {
                     }
                 }
             }
+            super::check_cancel(cancel)?;
             if self.writer.status() == AVAssetWriterStatus::Completed {
                 Ok(())
             } else {

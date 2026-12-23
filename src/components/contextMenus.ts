@@ -6,6 +6,9 @@ import { TOOLS } from "../shortcuts";
 import type { Kind } from "../types";
 import { type MenuItem, openContextMenu } from "../ui";
 
+const selectionTitle = (ed: Editor) =>
+  ed.selCount() > 1 ? t("{count} selected", { count: ed.selCount() }) : ed.inspTitle();
+
 function annotationItems(ed: Editor): MenuItem[] {
   return [
     { label: t("Duplicate"), icon: "duplicate", kbd: "Ctrl+D", onSelect: () => void ed.duplicateSelected() },
@@ -27,7 +30,7 @@ function annotationItems(ed: Editor): MenuItem[] {
 
 function insertItems(ed: Editor): MenuItem[] {
   return [
-    { label: t("Zoom here"), icon: "zoomIn", kbd: "Z", onSelect: () => void ed.addZoomAt() },
+    { label: t("Zoom here"), icon: "zoomIn", onSelect: () => void ed.addZoomAt() },
     { label: t("Speed up here"), icon: "speed", kbd: "X", onSelect: () => void ed.addSpeedAtPlayhead() },
     { label: t("Cut here"), icon: "cut", kbd: "C", onSelect: () => void ed.addCutAtPlayhead() },
   ];
@@ -45,7 +48,7 @@ export function stageMenu(ed: Editor, e: MouseEvent): void {
       ed.clearExtra();
       ed.setSelected(hit);
     }
-    openContextMenu(e, [{ heading: ed.selCount() > 1 ? t("{count} selected", { count: ed.selCount() }) : ed.inspTitle() }, ...annotationItems(ed)]);
+    openContextMenu(e, [{ heading: selectionTitle(ed) }, ...annotationItems(ed)]);
     return;
   }
   openContextMenu(e, [
@@ -140,7 +143,7 @@ export function annBarMenu(ed: Editor, e: MouseEvent, kind: Kind, id: number): v
     ed.clearExtra();
     ed.setSelected({ kind, id });
   }
-  openContextMenu(e, [{ heading: ed.inspTitle() }, ...annotationItems(ed)]);
+  openContextMenu(e, [{ heading: selectionTitle(ed) }, ...annotationItems(ed)]);
 }
 
 /** Right-click on a caption cue bar. */

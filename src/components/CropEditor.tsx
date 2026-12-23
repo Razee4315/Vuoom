@@ -3,6 +3,7 @@
 import { createSignal, For, onCleanup, onMount } from "solid-js";
 import { useEditor } from "../editor/context";
 import type { Editor } from "../editor/createEditor";
+import { lockedRect } from "../geometry";
 import { t } from "../i18n";
 import { Icon } from "../icons";
 import ScrubField from "../ScrubField";
@@ -65,7 +66,7 @@ function applyCropDelta(
   dy: number,
   ratio: number | null,
   src: number,
-): CropRect | null {
+): CropRect {
   if (hx === 0 && hy === 0) {
     return {
       ...orig,
@@ -82,18 +83,14 @@ function applyCropDelta(
   if (hy < 0) y0 = clamp(orig.y + dy, 0, y1 - MIN);
   if (hy > 0) y1 = clamp(y1 + dy, y0 + MIN, 1);
   if (ratio) {
-    // Keep the ratio: whichever axis actually moved drives; the other grows away from its anchor.
-    let w = x1 - x0;
-    let h = y1 - y0;
+    // Keep the ratio: whichever axis actually moved drives, the opposite side stays put, and
+    // the rect grows until it meets the edge of the frame.
+    const shape = ratio / src;
     const driveX = hx !== 0 && (hy === 0 || Math.abs(dx) >= Math.abs(dy));
-    if (driveX) h = (w * src) / ratio;
-    else w = (h * ratio) / src;
-    if (w < MIN || h < MIN) return null;
-    if (hy < 0) y0 = y1 - h;
-    else y1 = y0 + h;
-    if (hx < 0) x0 = x1 - w;
-    else x1 = x0 + w;
-    if (x0 < 0 || y0 < 0 || x1 > 1 || y1 > 1) return null;
+    const wanted = Math.max(MIN, MIN * shape, driveX ? x1 - x0 : (y1 - y0) * shape);
+    const ax = hx < 0 ? x1 : hx > 0 ? x0 : (x0 + x1) / 2;
+    const ay = hy < 0 ? y1 : hy > 0 ? y0 : (y0 + y1) / 2;
+    return lockedRect(ax, ay, hx, hy, wanted, shape, 1, 1);
   }
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
@@ -109,8 +106,7 @@ export default function CropEditor(props: { lock: number | null; sourcePx: { w: 
     if (!drag) return;
     const p = ed.norm(e);
     const { hx, hy, orig } = drag;
-    const next = applyCropDelta(orig, hx, hy, p.x - drag.start.x, p.y - drag.start.y, props.lock, ed.frameAspect());
-    if (next) ed.setCropDraft(next);
+    ed.setCropDraft(applyCropDelta(orig, hx, hy, p.x - drag.start.x, p.y - drag.start.y, props.lock, ed.frameAspect()));
   };
   const onDown = (hx: number, hy: number) => (e: PointerEvent) => {
     e.stopPropagation();
@@ -168,8 +164,7 @@ export default function CropEditor(props: { lock: number | null; sourcePx: { w: 
       if (hx === 0 && dy === 0) return;
       if (hy === 0 && dx === 0) return;
     }
-    const next = applyCropDelta(r(), hx, hy, dx, dy, props.lock, ed.frameAspect());
-    if (next) ed.setCropDraft(next);
+    ed.setCropDraft(applyCropDelta(r(), hx, hy, dx, dy, props.lock, ed.frameAspect()));
   };
   const cursor = (hx: number, hy: number) =>
     hx === 0 ? "ns-resize" : hy === 0 ? "ew-resize" : hx === hy ? "nwse-resize" : "nesw-resize";

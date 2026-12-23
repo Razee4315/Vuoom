@@ -233,6 +233,8 @@ class MockEngine {
   private redoStack: Snapshot[] = [];
   private lastTag = "";
   private lastTagAt = 0;
+  /** The undo tag the running command was sent with; it goes before the command's own. */
+  tagOverride: string | undefined;
   private exporting = false;
   private cancelRequested = false;
   private progressCbs = new Set<(p: { done: number; total: number }) => void>();
@@ -289,7 +291,8 @@ class MockEngine {
       captionStyle: this.captionStyle,
     });
   }
-  private mutate(tag?: string, fn?: () => void) {
+  private mutate(own?: string, fn?: () => void) {
+    const tag = this.tagOverride ?? own;
     const now = Date.now();
     const coalesce = tag && tag === this.lastTag && now - this.lastTagAt < 1200;
     this.lastTag = tag ?? "";
@@ -772,15 +775,15 @@ class MockEngine {
     });
     return id;
   }
-  addArrow(a: { fx: number; fy: number; tx: number; ty: number; t: number }): number {
+  addArrow(a: { fx: number; fy: number; tx: number; ty: number; t: number; color?: Color; thickness?: number }): number {
     const id = this.nextAnnId();
     this.mutate(undefined, () => {
       this.anns.arrows.push({
         id,
         from: [a.fx, a.fy],
         to: [a.tx, a.ty],
-        color: color("#e5484d"),
-        thickness: 0.005,
+        color: a.color ?? color("#e5484d"),
+        thickness: a.thickness ?? 0.005,
         style: "Arrow",
         range: range(Math.max(0, a.t - 0.2), Math.min(this.duration, a.t + 2.8)),
       });
@@ -938,36 +941,6 @@ class MockEngine {
         fade_out: Math.min(Math.max(0, fadeOut), half),
       };
     });
-  }
-  duplicateAnn(id: number): number {
-    const newId = this.nextAnnId();
-    this.mutate(undefined, () => {
-      const t = this.anns.texts.find((x) => x.id === id);
-      if (t) this.anns.texts.push({ ...structuredClone(t), id: newId, pos: [t.pos[0] + 0.04, t.pos[1] + 0.05] });
-      const a = this.anns.arrows.find((x) => x.id === id);
-      if (a)
-        this.anns.arrows.push({
-          ...structuredClone(a),
-          id: newId,
-          from: [a.from[0] + 0.04, a.from[1] + 0.05],
-          to: [a.to[0] + 0.04, a.to[1] + 0.05],
-        });
-      const b = this.anns.highlights.find((x) => x.id === id);
-      if (b)
-        this.anns.highlights.push({
-          ...structuredClone(b),
-          id: newId,
-          rect: { ...b.rect, x: b.rect.x + 0.04, y: b.rect.y + 0.05 },
-        });
-      const st = this.anns.strokes.find((x) => x.id === id);
-      if (st)
-        this.anns.strokes.push({
-          ...structuredClone(st),
-          id: newId,
-          points: st.points.map(([x, y]) => [x + 0.04, y + 0.05]),
-        });
-    });
-    return newId;
   }
   pasteAnns(items: ClipItem[], at: number): { kind: string; id: number }[] {
     const refs: { kind: string; id: number }[] = [];

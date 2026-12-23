@@ -440,6 +440,17 @@ pub fn recover(dir: &Path, project: &mut Project, first_frame_qpc: i64) {
     }
 }
 
+/// When the last of a recovered take's sound ends, in seconds from its start.
+pub fn recorded_until(dir: &Path, tracks: &[AudioTrack]) -> f64 {
+    tracks
+        .iter()
+        .filter_map(|t| {
+            let wav = WavStream::open(&dir.join(t.kind.file_name())).ok()?;
+            Some(t.offset + wav.frames as f64 / f64::from(wav.rate))
+        })
+        .fold(0.0, f64::max)
+}
+
 /// A seekable PCM WAV. Keep at most one page of input plus one interpolation frame.
 struct WavStream {
     file: File,
@@ -895,6 +906,25 @@ mod tests {
             fps: 30.0,
             duration: 4.0,
         })
+    }
+
+    #[test]
+    fn a_recovered_take_lasts_as_long_as_its_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcm = Pcm {
+            rate: 8_000,
+            channels: 1,
+            samples: vec![1; 16_000],
+        };
+        fs::write(dir.path().join("mic.wav"), vuoom_audio::wav::encode(&pcm)).unwrap();
+        let mic = AudioTrack {
+            offset: 0.5,
+            ..AudioTrack::new(AudioKind::Mic)
+        };
+        // The system track is listed but its file is gone: it adds nothing.
+        let tracks = [mic, AudioTrack::new(AudioKind::System)];
+        assert!((recorded_until(dir.path(), &tracks) - 2.5).abs() < 1e-9);
+        assert!(recorded_until(dir.path(), &[]).abs() < 1e-9);
     }
 
     #[test]

@@ -6,6 +6,7 @@ import { createSignal, For, Show } from "solid-js";
 import { useEditor } from "../editor/context";
 import { t } from "../i18n";
 import { Icon, type IconName } from "../icons";
+import { shortcutCode } from "../keys";
 import { CROP_KEY, TOOLS } from "../shortcuts";
 import type { Tool } from "../types";
 import { createRovingTabindex } from "../ui";
@@ -100,9 +101,15 @@ export default function ToolRail() {
                   onDblClick={() => id !== "select" && id !== "crop" && ed.lockTool(id)}
                   onKeyDown={(e) => {
                     if (id === "select" || id === "crop") return;
+                    // L is the Spotlight tool everywhere else, so it only locks a tool that was
+                    // reached with the keyboard: a clicked one keeps the focus too.
                     if (
                       (e.key === "Enter" && e.shiftKey) ||
-                      (e.code === "KeyL" && !e.ctrlKey && !e.metaKey && !e.altKey)
+                      (shortcutCode(e) === "KeyL" &&
+                        !e.ctrlKey &&
+                        !e.metaKey &&
+                        !e.altKey &&
+                        e.currentTarget.matches(":focus-visible"))
                     ) {
                       e.preventDefault();
                       e.stopPropagation();

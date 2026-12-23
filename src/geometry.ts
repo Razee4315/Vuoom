@@ -194,3 +194,37 @@ export function roundedRectPath(x: number, y: number, w: number, h: number, r: n
     `v${-(h - 2 * k)}a${k} ${k} 0 0 1 ${k} ${-k}Z`
   );
 }
+
+/**
+ * A rectangle of a locked shape (`ratio` = width / height), sized from a point that stays put:
+ * (`ax`, `ay`), growing right or down for 1, left or up for -1, and both ways for 0 (an edge
+ * handle leaves that side free, so it may slide). At most `width` wide and never outside a
+ * `vw` x `vh` area, which would cut it out of shape.
+ */
+export function lockedRect(
+  ax: number,
+  ay: number,
+  hx: number,
+  hy: number,
+  width: number,
+  ratio: number,
+  vw: number,
+  vh: number,
+): { x: number; y: number; w: number; h: number } {
+  const roomX = hx > 0 ? vw - ax : hx < 0 ? ax : vw;
+  const roomY = hy > 0 ? vh - ay : hy < 0 ? ay : vh;
+  const w = Math.max(0, Math.min(width, roomX, roomY * ratio));
+  const h = w / ratio;
+  const slide = (center: number, size: number, most: number) =>
+    Math.max(0, Math.min(most - size, center - size / 2));
+  return {
+    x: hx > 0 ? ax : hx < 0 ? ax - w : slide(ax, w, vw),
+    y: hy > 0 ? ay : hy < 0 ? ay - h : slide(ay, h, vh),
+    w,
+    h,
+  };
+}
+
+/** Where a move by `d` along one axis stops, for something spanning `from`..`to` that has to
+ *  stay within 0..1. */
+export const keepWithin = (d: number, from: number, to: number) => Math.min(Math.max(d, -from), 1 - to);

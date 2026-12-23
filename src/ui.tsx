@@ -702,6 +702,8 @@ export function TooltipLayer(): JSX.Element {
   };
   const show = (el: HTMLElement) => {
     if (current !== el || !el.isConnected || !el.dataset.tip) return;
+    // Its own menu is open right there: the hint would cover it.
+    if (el.getAttribute("aria-expanded") === "true" && el.hasAttribute("aria-haspopup")) return;
     if (window.innerHeight < 110) return;
     const r = el.getBoundingClientRect();
     const below = r.top < 64;

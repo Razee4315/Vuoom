@@ -543,6 +543,43 @@ pub fn clear_kept(dir: &Path) {
     let _ = fs::remove_file(dir.join(KEPT_MARKER));
 }
 
+/// Marks a scratch folder whose project has edits that its own folder doesn't hold.
+const EDITED_MARKER: &str = "edited";
+
+/// The project copied into `dir` has edits that were backed up there but not saved.
+pub fn mark_edited(dir: &Path) {
+    let marker = dir.join(EDITED_MARKER);
+    if is_scratch(dir) && !marker.exists() {
+        let _ = fs::write(marker, b"");
+    }
+}
+
+/// Those edits were saved, or the user let go of them.
+pub fn clear_edited(dir: &Path) {
+    let _ = fs::remove_file(dir.join(EDITED_MARKER));
+}
+
+/// Clear the copies the last run made of opened projects (gigabytes). One with edits that
+/// were never saved, because Vuoom or the computer went down, is offered as a take to recover
+/// instead. Run at startup, when none can be in use.
+pub fn settle_scratch() {
+    for dir in scratch_dirs() {
+        if dir.join(EDITED_MARKER).is_file() && holds_frames(&dir) {
+            match promote_to_session(&dir) {
+                Ok(take) => {
+                    clear_edited(&take);
+                    // An earlier save doesn't hold these edits.
+                    clear_kept(&take);
+                }
+                // Left where it is, for the next start to try again.
+                Err(e) => tracing::error!("unsaved edits could not be set aside: {e}"),
+            }
+        } else {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// A private sibling for writes that must leave the original intact on failure.
 pub(crate) struct Staging(pub PathBuf);
 
@@ -1819,6 +1856,34 @@ mod tests {
         new_session_dir(None);
         assert_eq!([1, 2, 3, 4].map(holds), [false, true, false, true]);
         assert_eq!(take_at_risk(None), Some(root.join("2")));
+    }
+
+    #[test]
+    fn unsaved_edits_of_an_opened_project_outlive_a_crash() {
+        let [first, second] = scratch_dirs();
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(raw_path(dir), b"pixels").unwrap();
+            mark_kept(dir);
+        }
+        // Only the second was edited after it was opened.
+        mark_edited(&second);
+        settle_scratch();
+        assert!(!first.exists() && !second.exists());
+        let takes = session_dirs();
+        assert_eq!(takes.len(), 1);
+        assert_eq!(fs::read(raw_path(&takes[0])).unwrap(), b"pixels");
+        assert!(!takes[0].join(EDITED_MARKER).exists());
+        assert!(!takes[0].join(KEPT_MARKER).exists(), "not saved anywhere");
+
+        // Saved, or let go of: nothing to bring back.
+        fs::create_dir_all(&first).unwrap();
+        fs::write(raw_path(&first), b"pixels").unwrap();
+        mark_edited(&first);
+        clear_edited(&first);
+        settle_scratch();
+        assert!(!first.exists());
+        assert_eq!(session_dirs().len(), 1);
     }
 
     #[test]

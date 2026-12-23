@@ -1,12 +1,13 @@
 import { batch, createEffect, createSignal, on, onCleanup, Show, untrack, type JSX } from "solid-js";
-import { invoke, listen, revealItemInDir } from "./bridge";
+import { ask, invoke, listen, revealItemInDir } from "./bridge";
 import { t } from "./i18n";
+import { fileStem } from "./fileName";
 import { pickSavePath } from "./saveDir";
 import { Icon } from "./icons";
 import { type ExportFormat, prefs } from "./prefs";
 import { ChoiceCard, Field, IconButton, Seg, Slider, Switch, toast } from "./ui";
 import { dialogA11y } from "./dialog";
-import { fmtBytes, friendlyError, timeLeft } from "./format";
+import { baseName, fmtBytes, friendlyError, timeLeft } from "./format";
 import { outputDuration } from "./geometry";
 import { createSyncSlot } from "./sync";
 import type { ClipState, SpeedRegion, Trim } from "./types";
@@ -394,13 +395,7 @@ export function ExportDialog(props: {
     cancelEstimate();
     const f = format();
     const label = formatLabel(f);
-    const safe =
-      Array.from(props.name, (ch) => (ch.charCodeAt(0) < 32 ? "-" : ch))
-        .join("")
-        .replace(/[<>:"/\\|?*]+/g, "-")
-        .replace(/\s+/g, " ")
-        .trim()
-        .replace(/^[.-]+|[.-]+$/g, "") || "vuoom";
+    const safe = fileStem(props.name);
     setPhase("starting"); // dialog locks while the OS save dialog is open
     try {
       const path = await pickSavePath(
@@ -439,18 +434,27 @@ export function ExportDialog(props: {
         // Cancelled while the last edits were still landing: the engine starts every export
         // afresh, so it would not know.
         if (cancelling()) throw "export cancelled";
-        await invoke(cmd, {
+        const written = (await invoke<string | null>(cmd, {
           path,
           fps: fps(),
           width: outWidth(),
           quality: quality(),
           ...extra,
-        });
-        setOutPath(path);
+        })) ?? path;
+        setOutPath(written);
         setPhase("done");
         props.onExported(revision);
-        props.onStatus(t("Exported {path}", { path }));
-        toast(t("{format} exported", { format: label }), "success");
+        props.onStatus(t("Exported {path}", { path: written }));
+        if (baseName(written) === baseName(path)) {
+          toast(t("{format} exported", { format: label }), "success");
+        } else {
+          // The file it was to replace is in use (open in a player, usually).
+          toast(
+            t('"{name}" is in use, so the export was saved as "{other}".', { name: baseName(path), other: baseName(written) }),
+            "info",
+            9000,
+          );
+        }
       } catch (e) {
         const msg = String(e);
         props.onStatus(
@@ -533,10 +537,26 @@ export function ExportDialog(props: {
   const saveSrt = async () => {
     if (savingSrt()) return;
     setSavingSrt(true);
-    const path = `${outPath().replace(/\.[^.\\/]+$/, "")}.srt`;
+    const stem = outPath().replace(/\.[^.\\/]+$/, "");
+    const path = `${stem}.srt`;
+    const [dir, name] = [stem.replace(/[\\/][^\\/]*$/, ""), baseName(stem)];
     try {
+      // It has to have the video's name for players to find it, so an earlier file (perhaps
+      // corrected by hand) is only replaced after asking.
+      const free = await invoke<string>("next_save_path", { dir, name, ext: "srt" }).catch(() => path);
+      if (
+        baseName(free) !== `${name}.srt` &&
+        !(await ask(t('"{name}" is already in that folder. Replace it?', { name: `${name}.srt` }), {
+          title: t("Replace the captions file?"),
+          kind: "warning",
+          okLabel: t("Replace"),
+          cancelLabel: t("Cancel"),
+        }))
+      ) {
+        return;
+      }
       await invoke("export_srt", { path });
-      setSrtSaved(path.split(/[\\/]/).pop() ?? path);
+      setSrtSaved(baseName(path));
     } catch (e) {
       toast(friendlyError(e), "error");
     } finally {

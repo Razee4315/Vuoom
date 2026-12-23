@@ -133,7 +133,6 @@
   "Burst": "迸发",
   "Camera": "摄像头",
   "Camera change failed: {why}": "摄像头设置失败：{why}",
-  "Camera off": "摄像头已关闭",
   "Camera shape": "摄像头形状",
   "Camera size": "摄像头大小",
   "camera unavailable": "摄像头不可用",
@@ -1220,5 +1219,19 @@
   "The graphics card stopped responding. Try again.": "显卡停止响应。请重试。",
   "This picture is too large for the graphics card. Try a smaller size.": "画面对显卡来说太大。请尝试更小的尺寸。",
   "The text is too large for the graphics card. Try a smaller text or output size.": "文字对显卡来说太大。请减小文字或输出尺寸。",
-  "There are too many drawings on screen at once.": "屏幕上同时显示的绘图太多。"
+  "There are too many drawings on screen at once.": "屏幕上同时显示的绘图太多。",
+  "The update is ready. Press Update when you want to install it.": "更新已就绪。想安装时请点击“更新”。",
+  "Duplicated {n} annotations. Drag the copies into place.": "已创建 {n} 个标注的副本。请将它们拖动到合适的位置。",
+  "Recovered take": "恢复的录制",
+  "\"{name}\" is already in that folder. Replace it?": "该文件夹中已有“{name}”。要替换吗？",
+  "Replace the captions file?": "替换字幕文件？",
+  "Replace": "替换",
+  "Windows doesn't let Vuoom use the microphone, turn it on for desktop apps in Settings > Privacy & security > Microphone": "Windows 不允许 Vuoom 使用麦克风，请在“设置 > 隐私和安全性 > 麦克风”中允许桌面应用访问",
+  "Windows doesn't let Vuoom use the camera, turn it on for desktop apps in Settings > Privacy & security > Camera": "Windows 不允许 Vuoom 使用摄像头，请在“设置 > 隐私和安全性 > 摄像头”中允许桌面应用访问",
+  "the disk is full": "磁盘已满",
+  "This project was saved by a newer Vuoom. Update Vuoom to open it.": "此项目由更新版本的 Vuoom 保存。请更新 Vuoom 后再打开。",
+  "The speech model didn't download correctly. Please try again.": "语音模型未能正确下载。请重试。",
+  "the clipboard refused the file": "剪贴板拒绝了该文件",
+  "The window changed its size during the recording. The video keeps the size it had at the start.": "录制期间窗口大小发生了变化。视频保持开始录制时的大小。",
+  "\"{name}\" is in use, so the export was saved as \"{other}\".": "“{name}”正在使用中，因此导出的文件已另存为“{other}”。"
 }

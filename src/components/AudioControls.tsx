@@ -3,11 +3,12 @@
 // picks a microphone and system sound.
 import { createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { invoke } from "../bridge";
+import { friendlyError } from "../format";
 import { t } from "../i18n";
 import { Icon } from "../icons";
 import { prefs } from "../prefs";
 import type { AudioDevices } from "../types";
-import { Menu, type MenuItem } from "../ui";
+import { Menu, type MenuItem, toast } from "../ui";
 
 const NO_DEVICES: AudioDevices = { inputs: [], has_output: false };
 const [devices, setDevices] = createSignal<AudioDevices>(NO_DEVICES);
@@ -194,7 +195,10 @@ export function useMicCheck(on: () => boolean): void {
   createEffect(() => {
     const active = on();
     const device = prefs.micDevice();
-    void invoke("set_mic_check", { on: active, device }).catch(() => undefined);
+    void invoke("set_mic_check", { on: active, device }).catch((e) => {
+      // Said while there is still time to do something about it, not after a silent take.
+      if (active) toast(friendlyError(`audio: ${String(e)}`), "error", 9000);
+    });
   });
   onCleanup(() => {
     void invoke("set_mic_check", { on: false, device: null }).catch(() => undefined);

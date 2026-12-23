@@ -54,7 +54,6 @@ const FRIENDLY: [string, () => string][] = [
   ],
   ["no GPU compositor", gpuFailedMsg],
   ["no recording", () => t("Record something or open a project first.")],
-  ["it sent no frames", () => t("The camera was not recorded (it sent no frames).")],
   ["no frames", () => t("This clip has no frames to work with.")],
   ["no such", () => t("That item is gone. It may have been undone or deleted.")],
   ["already recording", () => t("A recording is already running.")],
@@ -66,9 +65,46 @@ const FRIENDLY: [string, () => string][] = [
   ["os error 32", () => t("Another program has that file open. Close it and try again.")],
 ];
 
+/// Why a microphone or a camera couldn't be used. "Access is denied" is Windows' privacy
+/// setting here, not a folder that can't be written to.
+const deviceWhy = (why: string, setting: () => string) =>
+  /Access is denied|0x80070005/i.test(why) ? setting() : friendlyError(why);
+const micSetting = () =>
+  t("Windows doesn't let Vuoom use the microphone, turn it on for desktop apps in Settings > Privacy & security > Microphone");
+const cameraSetting = () =>
+  t("Windows doesn't let Vuoom use the camera, turn it on for desktop apps in Settings > Privacy & security > Camera");
+/// Why a take ended early, inside "Recording was cut short…, {why}".
+const cutShortWhy = (why: string) =>
+  /There is not enough space|os error 112/.test(why) ? t("the disk is full") : why;
+
+/// Messages about a take, tried before the general ones above: what happened to the take
+/// matters more than the system's reason inside them.
+const TAKE_PATTERNS: [RegExp, (m: RegExpExecArray) => string][] = [
+  [
+    /^Recording was cut short to protect your disk, low on space, ~(\d+) MB left\. Kept the (\d+) frames captured before that\.$/,
+    (m) => t("Recording was cut short to protect your disk, low on space, ~{left} MB left. Kept the {frames} frames captured before that.", { left: m[1], frames: m[2] }),
+  ],
+  [
+    /^Recording was cut short to protect your disk, (.+)\. Kept the (\d+) frames captured before that\.$/,
+    (m) => t("Recording was cut short to protect your disk, {why}. Kept the {frames} frames captured before that.", { why: cutShortWhy(m[1]), frames: m[2] }),
+  ],
+  [/^Audio was not recorded: (.+)\.$/, (m) => t("Audio was not recorded: {why}.", { why: deviceWhy(m[1], micSetting) })],
+  [/^The camera was not recorded \((.+)\)\.$/, (m) => t("The camera was not recorded ({why}).", { why: deviceWhy(m[1], cameraSetting) })],
+  [/^The camera stopped early \((.+)\)\.$/, (m) => t("The camera stopped early ({why}).", { why: deviceWhy(m[1], cameraSetting) })],
+  [/^camera: (.+)$/, (m) => t("Camera: {why}", { why: deviceWhy(m[1], cameraSetting) })],
+  [/^audio: (.+)$/, (m) => t("Audio: {why}", { why: deviceWhy(m[1], micSetting) })],
+];
+
 /// Engine messages with values in them: each pattern pulls the values out of the English and
 /// hands them to a whole translated sentence.
 const ENGINE_PATTERNS: [RegExp, (m: RegExpExecArray) => string][] = [
+  // It arrives wrapped in "This project's file is damaged (…)", which it isn't.
+  [/this project was saved by a newer Vuoom/, () => t("This project was saved by a newer Vuoom. Update Vuoom to open it.")],
+  [
+    /^selected display .+ is no longer (?:available|connected)$/,
+    () => t("That display isn't connected any more. Choose what to record again."),
+  ],
+  [/^.+ doesn't exist$/, () => t("That file isn't there any more. It may have been moved or deleted.")],
   [
     /^Not enough disk space to record: only (.+) GB free, need at least (.+) GB\. A busy screen can write up to ~(\d+) MB\/s at this size, free up space and try again\.$/,
     (m) => t("Not enough disk space to record: only {free} GB free, need at least {need} GB. A busy screen can write up to ~{rate} MB/s at this size, free up space and try again.", { free: m[1], need: m[2], rate: m[3] }),
@@ -86,25 +122,12 @@ const ENGINE_PATTERNS: [RegExp, (m: RegExpExecArray) => string][] = [
     (m) => t("Heads up: your disk was low on space when recording started, about {minutes} min fits ({free} GB free). Vuoom stops automatically before the disk fills.", { minutes: m[1], free: m[2] }),
   ],
   [
-    /^Recording was cut short to protect your disk, low on space, ~(\d+) MB left\. Kept the (\d+) frames captured before that\.$/,
-    (m) => t("Recording was cut short to protect your disk, low on space, ~{left} MB left. Kept the {frames} frames captured before that.", { left: m[1], frames: m[2] }),
-  ],
-  [
-    /^Recording was cut short to protect your disk, (.+)\. Kept the (\d+) frames captured before that\.$/,
-    (m) => t("Recording was cut short to protect your disk, {why}. Kept the {frames} frames captured before that.", { why: m[1], frames: m[2] }),
-  ],
-  [
     /^Capture couldn't keep up, dropped (\d+) frames \((.+)%\)\. Try 30 fps, a smaller region or a less busy disk\.$/,
     (m) => t("Capture couldn't keep up, dropped {dropped} frames ({percent}%). Try 30 fps, a smaller region or a less busy disk.", { dropped: m[1], percent: m[2] }),
   ],
-  [/^Audio was not recorded: (.+)\.$/, (m) => t("Audio was not recorded: {why}.", { why: friendlyError(m[1]) })],
-  [/^The camera was not recorded \((.+)\)\.$/, (m) => t("The camera was not recorded ({why}).", { why: friendlyError(m[1]) })],
-  [/^The camera stopped early \((.+)\)\.$/, (m) => t("The camera stopped early ({why}).", { why: friendlyError(m[1]) })],
   [/^(.+) is unavailable \((.+)\)$/, (m) => t("{camera} is unavailable ({why})", { camera: m[1], why: m[2] })],
   [/^(.+) has no usable format \((.+)\)$/, (m) => t("{camera} has no usable format ({why})", { camera: m[1], why: m[2] })],
   [/^microphone unavailable \((.+)\)$/, () => t("the microphone isn't available, choose another one")],
-  [/^camera: (.+)$/, (m) => t("Camera: {why}", { why: friendlyError(m[1]) })],
-  [/^audio: (.+)$/, (m) => t("Audio: {why}", { why: friendlyError(m[1]) })],
   [/^captions: (.+)$/, (m) => t("Captions: {why}", { why: friendlyError(m[1]) })],
   [/^couldn't load the speech model: (.+)$/, (m) => t("Couldn't load the speech model: {why}", { why: m[1] })],
   [/^couldn't save the speech model: (.+)$/, (m) => t("Couldn't save the speech model: {why}", { why: m[1] })],
@@ -172,6 +195,9 @@ const ENGINE_SENTENCES = new Set([
   tk("Captions need a newer processor (most PCs from 2015 on)."),
   tk("Captions need a newer processor (with AVX2, most PCs from 2015 on)"),
   tk("Couldn't download the speech model. Check your internet connection and try again."),
+  tk("The speech model didn't download correctly. Please try again."),
+  tk("The camera was not recorded (it sent no frames)."),
+  tk("the clipboard refused the file"),
   tk("There are no captions in the part of the video that plays."),
   tk("trim range too short"),
   tk("no room for a zoom segment here"),
@@ -193,6 +219,7 @@ const ENGINE_SENTENCES = new Set([
   tk("The picture is no longer being recorded. Stop the recording, then check your disk space and what you chose to record."),
   tk("Vuoom couldn't write to the recording drive. Check that it has free space."),
   tk("Vuoom couldn't keep a safety copy of this take. Save it as a project before you close Vuoom."),
+  tk("The window changed its size during the recording. The video keeps the size it had at the start."),
   tk("The microphone stopped early, so part of its sound is missing."),
   tk("The computer's sound stopped early, so part of it is missing."),
   tk("the audio device was disconnected"),
@@ -226,15 +253,21 @@ export function friendlyError(e: unknown): string {
   return lines.length > 1 ? lines.map(friendlyLine).join(" ") : friendlyLine(lines[0]);
 }
 
-function friendlyLine(msg: string): string {
-  const friendly = FRIENDLY.find(([key]) => msg.includes(key));
-  if (friendly) return friendly[1]();
-  if (ENGINE_SENTENCES.has(msg)) return t(msg);
-  for (const [pattern, say] of ENGINE_PATTERNS) {
+const matched = (patterns: [RegExp, (m: RegExpExecArray) => string][], msg: string): string | null => {
+  for (const [pattern, say] of patterns) {
     const m = pattern.exec(msg);
     if (m) return say(m);
   }
-  return msg;
+  return null;
+};
+
+function friendlyLine(msg: string): string {
+  if (ENGINE_SENTENCES.has(msg)) return t(msg);
+  const take = matched(TAKE_PATTERNS, msg);
+  if (take !== null) return take;
+  const friendly = FRIENDLY.find(([key]) => msg.includes(key));
+  if (friendly) return friendly[1]();
+  return matched(ENGINE_PATTERNS, msg) ?? msg;
 }
 
 /// How long something has left, in words: "About 2 min left", or "" until there's a fair

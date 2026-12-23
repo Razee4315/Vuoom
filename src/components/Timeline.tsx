@@ -252,7 +252,7 @@ export default function Timeline() {
           <div class="tl-insert-compact">
             <Menu
               items={() => [
-                { label: t("Zoom"), icon: "zoomIn", kbd: "Z", onSelect: () => void ed.addZoomAt() },
+                { label: t("Zoom"), icon: "zoomIn", onSelect: () => void ed.addZoomAt() },
                 { label: t("Speed"), icon: "speed", kbd: "X", onSelect: () => void ed.addSpeedAtPlayhead() },
                 { label: t("Cut"), icon: "cut", kbd: "C", onSelect: () => void ed.addCutAtPlayhead() },
               ]}
@@ -363,7 +363,12 @@ export default function Timeline() {
           >
             {t("Fit")}
           </button>
-          <IconButton icon="plus" tip={t("Zoom timeline in (Ctrl+scroll)")} onClick={() => ed.zoomTimeline(1)} />
+          <IconButton
+            icon="plus"
+            tip={t("Zoom timeline in (Ctrl+scroll)")}
+            disabled={ed.tlZoomedIn()}
+            onClick={() => ed.zoomTimeline(1)}
+          />
           <span class="tl-sep" />
           <IconButton
             icon={open() ? "chevronDown" : "chevronUp"}

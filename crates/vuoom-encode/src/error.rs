@@ -15,6 +15,9 @@ pub enum EncodeError {
     /// Native (pure-Rust) GIF encoding failed.
     #[error("gif encoding failed: {0}")]
     Gif(String),
+    /// The animation would leave too little room for final assembly.
+    #[error("This is too much for one WebP file. Shorten the clip or make it narrower.")]
+    WebpTooLarge,
     /// Animated WebP encoding failed.
     #[error("webp encoding failed: {0}")]
     Webp(String),

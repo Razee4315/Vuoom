@@ -22,7 +22,7 @@ use glyphon::{
 };
 use rayon::prelude::*;
 use std::mem::MaybeUninit;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use vuoom_project::{Color, PointerLook};
 
@@ -125,7 +125,7 @@ struct TextState {
     atlas: TextAtlas,
     viewport: Viewport,
     renderer: TextRenderer,
-    label_cache: Vec<(LabelKey, TextBuffer)>,
+    label_cache: Vec<(LabelKey, TextBuffer, LabelSize)>,
     label_cache_gen: u64,
     caption_cache: Option<(CaptionKey, CaptionText)>,
     caption_gen: u64,
@@ -141,7 +141,7 @@ pub enum RenderQuality {
     /// Low-latency interactive preview (no motion blur, 4-tap area filter + mipmaps).
     Preview,
     /// Full cinematic export quality (default): IGN-jittered adaptive motion blur,
-    /// anti-ringed Catmull-Rom upscale, precomputed linear-light Lanczos-2 + mipmaps.
+    /// anti-ringed Catmull-Rom upscale, linear-light area filtering + mipmaps.
     #[default]
     Export,
 }
@@ -223,9 +223,9 @@ struct Uniforms {
     taps: [f32; 2],
     /// Source texture dimensions (pixels).
     src_dims: [f32; 2],
-    /// CPU-precomputed normalized Lanczos-2 weights along X and Y.
-    lanczos_wx: [f32; 4],
-    lanczos_wy: [f32; 4],
+    /// Symmetric sample offsets and weights along X and Y (see area_kernel).
+    kernel_x: [f32; 4],
+    kernel_y: [f32; 4],
     /// Rects (x, y, w, h in output pixels) where the picture shows as blocks.
     mosaic: [[f32; 4]; MAX_MOSAICS],
     mosaic_count: f32,
@@ -406,6 +406,12 @@ impl ReadbackSlotPool {
     }
 }
 
+impl SlotLease {
+    fn buffer<T>(&self, slots: &mut [Option<Arc<T>>; 2], make: impl FnOnce() -> T) -> Arc<T> {
+        Arc::clone(slots[self.slot].get_or_insert_with(|| Arc::new(make())))
+    }
+}
+
 impl Drop for SlotLease {
     fn drop(&mut self) {
         if let Ok(mut busy) = self.pool.busy.lock() {
@@ -423,61 +429,41 @@ const MAX_TAPS_BLURRED: f64 = 2.0;
 
 /// How many samples, across and down, cover the source pixels behind one output pixel when
 /// `crop` (a normalized part) of a `src`-pixel-wide axis is drawn `dst` pixels wide.
-/// Engages 3 taps above 1.15× so 1.25×–2.25× downscales (1440p/4K → 1080p) evaluate
-/// Lanczos-2's negative sharpening lobe instead of collapsing into a 2×2 box filter.
 fn area_taps(crop: f64, src: u32, dst: f64, max: f64) -> f32 {
     let footprint = crop * f64::from(src) / dst.max(1e-6);
     let raw: f64 = if footprint <= 1.03 {
         1.0
     } else if footprint <= 1.15 {
         2.0
-    } else if footprint <= 2.5 {
-        3.0
     } else {
         4.0
     };
     raw.min(max) as f32
 }
 
-/// 1D Lanczos-2 kernel weight for normalized distance `x` in `[0, 2)`.
-fn lanczos2_cpu(x: f32) -> f32 {
-    let ax = x.abs();
-    if ax < 1e-4 {
-        return 1.0;
-    }
-    if ax >= 2.0 {
-        return 0.0;
-    }
-    let pix = std::f32::consts::PI * ax;
-    (pix.sin() / pix) * ((pix * 0.5).sin() / (pix * 0.5))
-}
+/// How far out the sharpening samples sit (in output pixels), and what each takes away: the
+/// value of a Lanczos-2 kernel at that distance.
+const LOBE_AT: f32 = 1.08;
+const LOBE: f32 = 0.047;
 
-/// Precompute normalized 1D Lanczos-2 weights for `taps` (`1..=4`) once per frame on CPU,
-/// eliminating per-pixel `sin()` calls in `composite.wgsl`.
-/// Extents must match `composite.wgsl`: `1 -> 0.0`, `2 -> 1.0`, `3 -> 3.24`, `4 -> 2.9`.
-fn lanczos_weights(taps: u32) -> [f32; 4] {
-    let t = taps.clamp(1, 4) as usize;
-    if t == 1 {
-        return [1.0, 0.0, 0.0, 0.0];
+/// Sample offsets (in output pixels) and weights along one axis, for `span` recording pixels
+/// behind each output pixel: `[outer offset, inner offset, outer weight, inner weight]`, each
+/// pair mirrored about the pixel's center.
+///
+/// The inner pair, a quarter pixel out, averages everything the pixel covers, so fine lines
+/// keep an even weight at any reduction (one sample in the middle lets some through and drops
+/// others). The outer pair takes back a little from the neighbors, which keeps text crisp.
+/// Both ease in, so nothing jumps while a zoom sweeps through these sizes.
+fn area_kernel(taps: u32, span: f64) -> [f32; 4] {
+    let ramp = |lo: f64, hi: f64| ((span - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+    match taps {
+        1 => [0.0, 0.0, 1.0, 0.0],
+        2 => [0.25 * ramp(1.03, 1.15), 0.0, 0.5, 0.0],
+        _ => {
+            let lobe = LOBE * ramp(1.15, 1.4);
+            [LOBE_AT, 0.25, -lobe, 0.5 + lobe]
+        }
     }
-    let extent = match t {
-        2 => 1.0_f32,
-        3 => 3.24_f32,
-        _ => 2.9_f32,
-    };
-    let mut w = [0.0_f32; 4];
-    let mut sum = 0.0_f32;
-    for (i, slot) in w.iter_mut().take(t).enumerate() {
-        let u = ((i as f32 + 0.5) / t as f32 - 0.5) * extent;
-        let v = lanczos2_cpu(u);
-        *slot = v;
-        sum += v;
-    }
-    let inv = 1.0 / sum.max(1e-5);
-    for slot in w.iter_mut().take(t) {
-        *slot *= inv;
-    }
-    w
 }
 
 /// Map a `BgFill::Blur { radius }` parameter (either normalized `0..=1` or pixel radius)
@@ -897,7 +883,7 @@ struct TargetCache {
     target_view: wgpu::TextureView,
     /// Double-buffered readback staging buffers so `ExportStream` can overlap GPU render +
     /// readback of frame N+1 with CPU encode of frame N.
-    readback: [Arc<wgpu::Buffer>; 2],
+    readback: [Option<Arc<wgpu::Buffer>>; 2],
     /// `bytes_per_row` of `readback`, rounded up to `COPY_BYTES_PER_ROW_ALIGNMENT` (256).
     padded_bpr: u32,
 }
@@ -913,8 +899,68 @@ struct CacheState {
     pointer_layer: Option<PointerLayer>,
 }
 
+const GPU_FAILURE: &str = "The graphics card stopped responding. Try again.";
+const SIZE_FAILURE: &str = "This picture is too large for the graphics card. Try a smaller size.";
+const FRAME_FAILURE: &str = "A frame of this recording is damaged.";
+const TEXT_FAILURE: &str =
+    "The text is too large for the graphics card. Try a smaller text or output size.";
+const VERTEX_FAILURE: &str = "There are too many drawings on screen at once.";
+
+fn frame_fits(limits: &wgpu::Limits, w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || w.max(h) > limits.max_texture_dimension_2d {
+        return false;
+    }
+    let Some(stride) = w
+        .checked_mul(4)
+        .and_then(|n| n.checked_next_multiple_of(256))
+    else {
+        return false;
+    };
+    let bytes = u64::from(stride) * u64::from(h);
+    bytes <= limits.max_buffer_size && bytes <= (isize::MAX as u64 - READBACK_SPARE as u64)
+}
+
+fn vertices_fit(count: usize, max: u64) -> bool {
+    u32::try_from(count).is_ok() && count as u64 <= max / size_of::<ShapeVertex>() as u64
+}
+
+#[derive(Default)]
+struct RenderFailures {
+    first: Mutex<Option<&'static str>>,
+    lost: AtomicBool,
+}
+
+impl RenderFailures {
+    fn record(&self, message: &'static str) {
+        self.first.lock().unwrap().get_or_insert(message);
+    }
+
+    fn device_failed(&self) {
+        self.lost.store(true, Ordering::Release);
+        self.record(GPU_FAILURE);
+    }
+
+    fn take(&self) -> Option<String> {
+        self.first.lock().unwrap().take().map(String::from)
+    }
+
+    fn text_failed<T>(&self, key: &mut Option<T>) {
+        *key = None;
+        self.record(TEXT_FAILURE);
+    }
+
+    fn mapped(&self, status: u8) -> bool {
+        if status != 1 || self.lost.load(Ordering::Acquire) {
+            self.record(GPU_FAILURE);
+            return false;
+        }
+        true
+    }
+}
+
 /// A headless GPU compositor.
 pub struct Compositor {
+    failures: Arc<RenderFailures>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
@@ -1056,7 +1102,38 @@ fn describe_adapter(info: &wgpu::AdapterInfo) -> String {
     )
 }
 
-async fn pick_adapter() -> Option<wgpu::Adapter> {
+fn software_last(kind: wgpu::DeviceType) -> bool {
+    kind == wgpu::DeviceType::Cpu
+}
+
+async fn open_adapter(
+    adapter: &wgpu::Adapter,
+) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+    let info = adapter.get_info();
+    // Everything the GPU can do on texture and buffer size: the defaults stop at 8192
+    // pixels a side, under a framed 8K take or a very wide multi-monitor region.
+    let most = adapter.limits();
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: most.max_texture_dimension_2d,
+        max_buffer_size: most.max_buffer_size,
+        ..wgpu::Limits::default()
+    };
+    match adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            required_limits: limits,
+            ..wgpu::DeviceDescriptor::default()
+        })
+        .await
+    {
+        Ok((device, queue)) => Some((adapter.clone(), device, queue)),
+        Err(e) => {
+            eprintln!("Could not open {}: {e}", describe_adapter(&info));
+            None
+        }
+    }
+}
+
+async fn pick_device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let primary_backends = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
     let primary = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: primary_backends,
@@ -1068,34 +1145,80 @@ async fn pick_adapter() -> Option<wgpu::Adapter> {
         compatible_surface: None,
     };
     let best = primary.request_adapter(&opts).await.ok();
-    if best
+    if let Some(hw) = best
         .as_ref()
-        .is_some_and(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
+        .filter(|a| !software_last(a.get_info().device_type))
     {
-        return best;
-    }
-    if primary_backends != wgpu::Backends::all() {
-        let all = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        if let Ok(hw) = all.request_adapter(&opts).await {
-            if hw.get_info().device_type != wgpu::DeviceType::Cpu {
-                return Some(hw);
-            }
+        if let Some(pair) = open_adapter(hw).await {
+            return Some(pair);
         }
     }
-    if best.is_some() {
-        return best;
+
+    // Enumerate only on failure: another GPU on the same backend can still work.
+    let all = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    let mut candidates = all.enumerate_adapters(wgpu::Backends::all());
+    candidates.sort_by_key(|a| software_last(a.get_info().device_type));
+    for adapter in candidates {
+        if let Some(pair) = open_adapter(&adapter).await {
+            return Some(pair);
+        }
     }
-    primary
+    if let Some(cpu) = best.filter(|a| software_last(a.get_info().device_type)) {
+        if let Some(pair) = open_adapter(&cpu).await {
+            return Some(pair);
+        }
+    }
+    let fallback = primary
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: true,
             compatible_surface: None,
         })
         .await
-        .ok()
+        .ok()?;
+    open_adapter(&fallback).await
 }
 
 impl Compositor {
+    /// Check the texture and padded transfer sizes before starting a render.
+    pub fn check_size(&self, src_w: u32, src_h: u32, out_w: u32, out_h: u32) -> Result<(), String> {
+        let limits = self.device.limits();
+        if frame_fits(&limits, src_w, src_h) && frame_fits(&limits, out_w, out_h) {
+            Ok(())
+        } else {
+            Err(SIZE_FAILURE.into())
+        }
+    }
+
+    fn valid_frame(&self, pixels: &[u8], w: u32, h: u32) -> bool {
+        if self.is_lost() {
+            self.failures.record(GPU_FAILURE);
+            return false;
+        }
+        if !frame_fits(&self.device.limits(), w, h) {
+            self.failures.record(SIZE_FAILURE);
+            return false;
+        }
+        if pixels.len() < w as usize * h as usize * 4 {
+            self.failures.record(FRAME_FAILURE);
+            return false;
+        }
+        true
+    }
+
+    /// Why the last frame came back empty. The `composite_*` functions return no pixels when a
+    /// frame couldn't be drawn; a stream keeps its own (see [`ExportStream::take_failure`]).
+    #[must_use]
+    pub fn take_failure(&self) -> String {
+        self.failures.take().unwrap_or_else(|| GPU_FAILURE.into())
+    }
+
+    /// A failed device must be replaced even after the error has been taken.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        self.failures.lost.load(Ordering::Acquire)
+    }
+
     /// The GPU this compositor renders on (name, graphics API, type, driver).
     #[must_use]
     pub fn adapter(&self) -> &str {
@@ -1137,7 +1260,7 @@ impl Compositor {
             load_bundled_fonts(&mut fs);
             fs
         });
-        let adapter = match pick_adapter().await {
+        let (adapter, device, queue) = match pick_device().await {
             Some(a) => a,
             None => {
                 let _ = font_thread.join();
@@ -1147,21 +1270,11 @@ impl Compositor {
         let info = adapter.get_info();
         let is_software = info.device_type == wgpu::DeviceType::Cpu;
         let adapter_desc = describe_adapter(&info);
-        // Everything the GPU can do on texture and buffer size: the defaults stop at 8192
-        // pixels a side, under a framed 8K take or a very wide multi-monitor region.
-        let most = adapter.limits();
-        let limits = wgpu::Limits {
-            max_texture_dimension_2d: most.max_texture_dimension_2d,
-            max_buffer_size: most.max_buffer_size,
-            ..wgpu::Limits::default()
-        };
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_limits: limits,
-                ..wgpu::DeviceDescriptor::default()
-            })
-            .await
-            .ok()?;
+        let failures = Arc::new(RenderFailures::default());
+        let lost = Arc::clone(&failures);
+        device.set_device_lost_callback(move |_, _| lost.device_failed());
+        let uncaptured = Arc::clone(&failures);
+        device.on_uncaptured_error(Box::new(move |_| uncaptured.device_failed()));
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vuoom-composite"),
@@ -1581,6 +1694,7 @@ impl Compositor {
             0,
         );
         Some(Self {
+            failures,
             adapter: adapter_desc,
             is_software,
             device,
@@ -1745,7 +1859,9 @@ impl Compositor {
         let bytes: &[u8] = bytemuck::cast_slice(verts);
         let needed = bytes.len() as u64;
         if slot.as_ref().is_none_or(|(_, cap)| *cap < needed) {
-            let cap = needed.max(4096);
+            // Doubling: a growing drawing doesn't reallocate on every frame.
+            let max = self.device.limits().max_buffer_size;
+            let cap = needed.max(4096).next_power_of_two().min(max);
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: cap,
@@ -1847,19 +1963,37 @@ impl Compositor {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = buffer.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(wgpu::PollType::Wait);
-
-        let data = slice.get_mapped_range();
-        let mut out = Vec::with_capacity((unpadded * height) as usize);
-        for row in 0..height {
-            let start = (row * padded) as usize;
-            out.extend_from_slice(&data[start..start + unpadded as usize]);
-        }
-        drop(data);
+        let status = self.map_readback(&buffer);
+        let out = if self.poll(wgpu::PollType::Wait)
+            && self.failures.mapped(status.load(Ordering::Acquire))
+        {
+            self.extract_mapped_rgba(&buffer, padded, width, height)
+        } else {
+            Vec::new()
+        };
         buffer.unmap();
         out
+    }
+
+    fn poll(&self, mode: wgpu::PollType) -> bool {
+        if self.device.poll(mode).is_err() {
+            self.failures.device_failed();
+            return false;
+        }
+        true
+    }
+
+    fn map_readback(&self, buffer: &wgpu::Buffer) -> Arc<AtomicU8> {
+        let status = Arc::new(AtomicU8::new(0));
+        let ready = Arc::clone(&status);
+        let failures = Arc::clone(&self.failures);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if res.is_err() {
+                failures.record(GPU_FAILURE);
+            }
+            ready.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
+        });
+        status
     }
 
     fn take_spare_buffer(&self, len: usize) -> Vec<u8> {
@@ -2050,18 +2184,6 @@ impl Compositor {
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
         let padded_bpr = (out_w * 4).div_ceil(256) * 256;
-        let make_readback = |label| {
-            Arc::new(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: u64::from(padded_bpr) * u64::from(out_h),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }))
-        };
-        let readback = [
-            make_readback("vuoom-readback-0"),
-            make_readback("vuoom-readback-1"),
-        ];
 
         TargetCache {
             out_w,
@@ -2079,7 +2201,7 @@ impl Compositor {
             layer_vbuf: None,
             target,
             target_view,
-            readback,
+            readback: [None, None],
             padded_bpr,
         }
     }
@@ -2199,12 +2321,7 @@ impl Compositor {
             );
             cache.mips_valid = false;
         }
-        let regen_mips = if self.mip_blit.is_some() && cache.mip_levels > 1 && !cache.mips_valid {
-            cache.mips_valid = true;
-            true
-        } else {
-            false
-        };
+        let regen_mips = self.mip_blit.is_some() && cache.mip_levels > 1 && !cache.mips_valid;
         let aspect = bubble.w / bubble.h.max(1e-9);
         let (uv_min, uv_size) = camera_crop(img.width, img.height, aspect, bubble.mirror);
         let uniforms = CameraUniforms {
@@ -2216,7 +2333,7 @@ impl Compositor {
             radius: bubble.radius as f32,
             shadow: (bubble.h * 0.06).max(2.0) as f32,
             cam_dims: [img.width as f32, img.height as f32],
-            use_mips: if cache.mips_valid && cache.mip_levels > 1 {
+            use_mips: if regen_mips || cache.mips_valid {
                 (cache.mip_levels - 1) as f32
             } else {
                 0.0
@@ -2233,6 +2350,10 @@ impl Compositor {
     #[cfg(test)]
     #[must_use]
     pub fn clear_to_rgba(&self, width: u32, height: u32, color: [f64; 4]) -> Vec<u8> {
+        if self.check_size(width, height, width, height).is_err() {
+            self.failures.record(SIZE_FAILURE);
+            return Vec::new();
+        }
         let texture = self.offscreen(width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
@@ -2764,7 +2885,7 @@ struct PendingReadback {
     buf: Arc<wgpu::Buffer>,
     sub_idx: wgpu::SubmissionIndex,
     /// `0` = pending, `1` = mapped ok, `2` = mapping failed.
-    status: Arc<std::sync::atomic::AtomicU8>,
+    status: Arc<AtomicU8>,
     padded_bpr: u32,
     width: u32,
     height: u32,
@@ -2778,9 +2899,21 @@ pub struct ExportStream<'a> {
     pending: Option<PendingReadback>,
     last_dims: Option<(u32, u32, u32, u32)>,
     quality: RenderQuality,
+    failure: Option<String>,
 }
 
 impl<'a> ExportStream<'a> {
+    /// Why a frame pushed so far never reached `emit`, if one didn't. Check it after every
+    /// push and flush: past a lost frame, the ones that follow no longer line up with time.
+    pub fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
+    }
+
+    fn lost_frame(&mut self) {
+        let why = self.compositor.take_failure();
+        self.failure.get_or_insert(why);
+    }
+
     /// Override the rendering quality used for frames pushed through this stream
     /// (defaults to [`RenderQuality::Export`]).
     #[must_use]
@@ -2797,7 +2930,9 @@ impl<'a> ExportStream<'a> {
     /// Wait for the currently in-flight GPU frame (if any) and pass its RGBA bytes to `emit`.
     pub fn flush<E>(&mut self, emit: &mut dyn FnMut(Vec<u8>) -> Result<(), E>) -> Result<(), E> {
         if let Some(p) = self.pending.take() {
-            consume_pending(self.compositor, p, emit)?;
+            if !consume_pending(self.compositor, p, emit)? {
+                self.lost_frame();
+            }
         }
         Ok(())
     }
@@ -2818,7 +2953,9 @@ impl<'a> ExportStream<'a> {
         F: FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
     {
         if let Some(p) = self.pending.take() {
-            consume_pending_mapped(self.compositor, p, emit)?;
+            if !consume_pending_mapped(self.compositor, p, emit)? {
+                self.lost_frame();
+            }
         }
         Ok(())
     }
@@ -2842,6 +2979,10 @@ impl<'a> ExportStream<'a> {
     ) -> Result<(), E> {
         if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
             self.flush(emit)?;
+            if !self.compositor.valid_frame(source_bgra, src_w, src_h) {
+                self.lost_frame();
+                return Ok(());
+            }
             let rgba = self.compositor.fast_plain_bgra_to_rgba_with_cursor(
                 source_bgra,
                 out_w,
@@ -2872,10 +3013,15 @@ impl<'a> ExportStream<'a> {
             camera,
             self.quality,
         );
-        self.pending = Some(next);
+        if next.is_none() {
+            self.lost_frame();
+        }
+        self.pending = next;
         self.slot ^= 1;
         if let Some(prev) = prev {
-            consume_pending(self.compositor, prev, emit)?;
+            if !consume_pending(self.compositor, prev, emit)? {
+                self.lost_frame();
+            }
         }
         Ok(())
     }
@@ -2903,6 +3049,10 @@ impl<'a> ExportStream<'a> {
     {
         if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
             self.flush_mapped(emit)?;
+            if !self.compositor.valid_frame(source_bgra, src_w, src_h) {
+                self.lost_frame();
+                return Ok(());
+            }
             let rgba = self.compositor.fast_plain_bgra_to_rgba_with_cursor(
                 source_bgra,
                 out_w,
@@ -2935,10 +3085,15 @@ impl<'a> ExportStream<'a> {
             camera,
             self.quality,
         );
-        self.pending = Some(next);
+        if next.is_none() {
+            self.lost_frame();
+        }
+        self.pending = next;
         self.slot ^= 1;
         if let Some(prev) = prev {
-            consume_pending_mapped(self.compositor, prev, emit)?;
+            if !consume_pending_mapped(self.compositor, prev, emit)? {
+                self.lost_frame();
+            }
         }
         Ok(())
     }
@@ -2956,12 +3111,15 @@ impl Drop for ExportStream<'_> {
 /// Wait specifically for `p.sub_idx` and drive its `map_async` callback without issuing a
 /// global `PollType::Wait` stall while frame `N + 1` is still running on the GPU.
 fn wait_for_pending(compositor: &Compositor, p: &PendingReadback) -> bool {
-    let _ = compositor
-        .device
-        .poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx.clone()));
+    let wait = || compositor.poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx.clone()));
+    if !wait() {
+        return false;
+    }
     if p.status.load(Ordering::Acquire) == 0 {
         for attempt in 0..64 {
-            let _ = compositor.device.poll(wgpu::PollType::Poll);
+            if !compositor.poll(wgpu::PollType::Poll) {
+                return false;
+            }
             if p.status.load(Ordering::Acquire) != 0 {
                 break;
             }
@@ -2970,42 +3128,34 @@ fn wait_for_pending(compositor: &Compositor, p: &PendingReadback) -> bool {
             }
         }
     }
-    if p.status.load(Ordering::Acquire) == 0 {
-        let _ = compositor
-            .device
-            .poll(wgpu::PollType::WaitForSubmissionIndex(p.sub_idx.clone()));
-        let _ = compositor.device.poll(wgpu::PollType::Poll);
+    if p.status.load(Ordering::Acquire) == 0 && (!wait() || !compositor.poll(wgpu::PollType::Poll))
+    {
+        return false;
     }
-    if p.status.load(Ordering::Acquire) == 0 {
-        let _ = compositor.device.poll(wgpu::PollType::Wait);
+    if p.status.load(Ordering::Acquire) == 0 && !compositor.poll(wgpu::PollType::Wait) {
+        return false;
     }
-    p.status.load(Ordering::Acquire) == 1
+    compositor.failures.mapped(p.status.load(Ordering::Acquire))
 }
 
+/// Hand a finished frame to `emit`. `false` when there is none: the readback failed.
 fn consume_pending<E>(
     compositor: &Compositor,
     p: PendingReadback,
     emit: &mut dyn FnMut(Vec<u8>) -> Result<(), E>,
-) -> Result<(), E> {
-    let ok = wait_for_pending(compositor, &p);
-    let rgba = if ok {
-        compositor.extract_mapped_rgba(&p.buf, p.padded_bpr, p.width, p.height)
-    } else {
-        let len = (p.width as usize) * (p.height as usize) * 4;
-        let mut fallback = compositor.take_spare_buffer(len);
-        fallback.resize(len, 0);
-        fallback
-    };
-    p.buf.unmap();
-    drop(p._lease);
-    emit(rgba)
+) -> Result<bool, E> {
+    let rgba = compositor.finish_single_readback(p);
+    if rgba.is_empty() {
+        return Ok(false);
+    }
+    emit(rgba).map(|()| true)
 }
 
 fn consume_pending_mapped<E, F>(
     compositor: &Compositor,
     p: PendingReadback,
     emit: &mut F,
-) -> Result<(), E>
+) -> Result<bool, E>
 where
     F: FnMut(&[u8], u32, u32, u32) -> Result<(), E>,
 {
@@ -3015,14 +3165,9 @@ where
         let data = slice.get_mapped_range();
         let r = emit(&data, p.padded_bpr, p.width, p.height);
         drop(data);
-        r
+        r.map(|()| true)
     } else {
-        let len = (p.width as usize) * (p.height as usize) * 4;
-        let mut fallback = compositor.take_spare_buffer(len);
-        fallback.resize(len, 0);
-        let r = emit(&fallback, p.width * 4, p.width, p.height);
-        compositor.recycle(fallback);
-        r
+        Ok(false)
     };
     p.buf.unmap();
     drop(p._lease);
@@ -3040,6 +3185,7 @@ impl Compositor {
             pending: None,
             last_dims: None,
             quality: RenderQuality::Export,
+            failure: None,
         }
     }
 
@@ -3188,6 +3334,9 @@ impl Compositor {
         quality: RenderQuality,
     ) -> Vec<u8> {
         if is_plain_1to1_with_cursor(src_w, src_h, out_w, out_h, scene, camera) {
+            if !self.valid_frame(source_bgra, src_w, src_h) {
+                return Vec::new();
+            }
             return self.fast_plain_bgra_to_rgba_with_cursor(source_bgra, out_w, out_h, scene);
         }
         let pending = self.submit_render_and_copy(
@@ -3203,10 +3352,10 @@ impl Compositor {
             camera,
             quality,
         );
-        self.finish_single_readback(pending, out_w, out_h)
+        pending.map_or_else(Vec::new, |p| self.finish_single_readback(p))
     }
 
-    fn finish_single_readback(&self, pending: PendingReadback, out_w: u32, out_h: u32) -> Vec<u8> {
+    fn finish_single_readback(&self, pending: PendingReadback) -> Vec<u8> {
         let ok = wait_for_pending(self, &pending);
         let out = if ok {
             self.extract_mapped_rgba(
@@ -3216,10 +3365,7 @@ impl Compositor {
                 pending.height,
             )
         } else {
-            let len = (out_w as usize) * (out_h as usize) * 4;
-            let mut fallback = self.take_spare_buffer(len);
-            fallback.resize(len, 0);
-            fallback
+            Vec::new()
         };
         pending.buf.unmap();
         drop(pending._lease);
@@ -3240,9 +3386,17 @@ impl Compositor {
         bg: BgFill,
         camera: Option<CameraImage<'_>>,
         quality: RenderQuality,
-    ) -> PendingReadback {
+    ) -> Option<PendingReadback> {
+        if !self.valid_frame(source_bgra, src_w, src_h)
+            || camera.is_some_and(|img| !self.valid_frame(img.bgra, img.width, img.height))
+        {
+            return None;
+        }
+        if !frame_fits(&self.device.limits(), out_w, out_h) {
+            self.failures.record(SIZE_FAILURE);
+            return None;
+        }
         let lease = self.readback_slots.acquire(preferred_slot);
-        let slot = lease.slot;
         let layout = &scene.layout;
 
         let mut cache_guard = self.cache.lock().expect("composite cache poisoned");
@@ -3360,7 +3514,6 @@ impl Compositor {
         let mip_pass_range = if self.mip_blit.is_some() && needed_mips > source.valid_mips {
             let start = source.valid_mips.saturating_sub(1) as usize;
             let end = needed_mips.saturating_sub(1) as usize;
-            source.valid_mips = needed_mips;
             Some(start..end)
         } else {
             None
@@ -3380,8 +3533,8 @@ impl Compositor {
                 area_taps(src.h, src_h, dst.h, max_taps),
             ]
         };
-        let lanczos_wx = lanczos_weights(taps[0] as u32);
-        let lanczos_wy = lanczos_weights(taps[1] as u32);
+        let kernel_x = area_kernel(taps[0] as u32, src.w * f64::from(src_w) / dst.w.max(1e-6));
+        let kernel_y = area_kernel(taps[1] as u32, src.h * f64::from(src_h) / dst.h.max(1e-6));
         let quality_mode = if self.is_software {
             2.0
         } else if is_preview {
@@ -3427,7 +3580,7 @@ impl Compositor {
             bg: bg_c0,
             bg2: bg_c1,
             bg_dir,
-            use_mips: source.valid_mips.saturating_sub(1) as f32,
+            use_mips: source.valid_mips.max(needed_mips).saturating_sub(1) as f32,
             bg_use_mips: if backdrop.has_mips { 1.0 } else { 0.0 },
             prev_min: [prev_rect.x as f32, prev_rect.y as f32],
             prev_size: [prev_rect.w as f32, prev_rect.h as f32],
@@ -3448,8 +3601,8 @@ impl Compositor {
             ],
             taps,
             src_dims: [src_w as f32, src_h as f32],
-            lanczos_wx,
-            lanczos_wy,
+            kernel_x,
+            kernel_y,
             mosaic: {
                 let mut rects = [[0.0; 4]; MAX_MOSAICS];
                 for (m_slot, rect) in rects.iter_mut().zip(&scene.mosaics) {
@@ -3477,7 +3630,8 @@ impl Compositor {
             None
         };
         let mut caption_plate = None;
-        let mut label_indices: Vec<usize> = Vec::new();
+        let mut highlights = std::borrow::Cow::Borrowed(scene.highlights.as_slice());
+        let mut key_shift = 0.0;
         let mut prepared_key: Option<PreparedTextKey> = None;
         if let Some(text_guard) = text_guard.as_deref_mut() {
             let TextState {
@@ -3491,45 +3645,54 @@ impl Compositor {
             let label_count = scene.texts.len() + scene.key_texts.len();
             let mut areas = Vec::with_capacity(label_count);
             if label_count > 0 {
-                label_indices.reserve(label_count);
                 let any_miss = scene
                     .texts
                     .iter()
                     .chain(&scene.key_texts)
-                    .any(|label| !label_cache.iter().any(|(k, _)| k.matches(label)));
+                    .any(|label| !label_cache.iter().any(|(k, _, _)| k.matches(label)));
                 if label_cache.len() > MAX_LABEL_CACHE && any_miss {
                     label_cache.clear();
                     *label_cache_gen += 1;
                 }
                 for label in scene.texts.iter().chain(&scene.key_texts) {
-                    let idx =
-                        if let Some(pos) = label_cache.iter().position(|(k, _)| k.matches(label)) {
-                            pos
+                    let idx = if let Some(pos) =
+                        label_cache.iter().position(|(k, _, _)| k.matches(label))
+                    {
+                        pos
+                    } else {
+                        let metrics =
+                            Metrics::new(label.font_px as f32, label.font_px as f32 * 1.25);
+                        let mut buf = TextBuffer::new(font_system, metrics);
+                        let family = if label.font.is_empty() {
+                            Family::SansSerif
                         } else {
-                            let metrics =
-                                Metrics::new(label.font_px as f32, label.font_px as f32 * 1.25);
-                            let mut buf = TextBuffer::new(font_system, metrics);
-                            let family = if label.font.is_empty() {
-                                Family::SansSerif
-                            } else {
-                                Family::Name(label.font.as_str())
-                            };
-                            let mut attrs = Attrs::new().family(family);
-                            if label.bold {
-                                attrs = attrs.weight(Weight::BOLD);
-                            }
-                            if label.italic {
-                                attrs = attrs.style(Style::Italic);
-                            }
-                            buf.set_text(font_system, &label.text, &attrs, Shaping::Advanced);
-                            label_cache.push((LabelKey::from_label(label), buf));
-                            label_cache.len() - 1
+                            Family::Name(label.font.as_str())
                         };
-                    label_indices.push(idx);
+                        let mut attrs = Attrs::new().family(family);
+                        if label.bold {
+                            attrs = attrs.weight(Weight::BOLD);
+                        }
+                        if label.italic {
+                            attrs = attrs.style(Style::Italic);
+                        }
+                        buf.set_text(font_system, &label.text, &attrs, Shaping::Advanced);
+                        let size = label_size(&buf, f64::from(metrics.line_height));
+                        label_cache.push((LabelKey::from_label(label), buf, size));
+                        label_cache.len() - 1
+                    };
+                    let (mut left, mut top) = (label.x, label.y);
+                    if let Some(i) = label.backing {
+                        let size = label_cache[idx].2;
+                        if let Some(disc) = highlights.get(i).filter(|h| h.ellipse) {
+                            (left, top) = size.centered(disc);
+                        } else if let Some(plate) = highlights.to_mut().get_mut(i) {
+                            size.fit_plate(plate, label.font_px);
+                        }
+                    }
                     areas.push(TextAreaSig {
                         label_idx: idx,
-                        left_bits: (label.x as f32).to_bits(),
-                        top_bits: (label.y as f32).to_bits(),
+                        left_bits: (left as f32).to_bits(),
+                        top_bits: (top as f32).to_bits(),
                         rgba: [
                             (label.color.r * 255.0) as u8,
                             (label.color.g * 255.0) as u8,
@@ -3553,6 +3716,15 @@ impl Compositor {
                     *caption_gen += 1;
                 }
                 caption_plate = caption_cache.as_ref().map(|(_, ct)| ct.plate);
+                if !c.from_top {
+                    if let (Some(plate), Some(chip)) = (caption_plate, scene.key_chips.first()) {
+                        key_shift = chip_shift(chip, plate.y, f64::from(out_h));
+                        for area in &mut areas[scene.texts.len()..] {
+                            let y = f32::from_bits(area.top_bits);
+                            area.top_bits = (y + key_shift as f32).to_bits();
+                        }
+                    }
+                }
                 Some(*caption_gen)
             } else {
                 None
@@ -3571,6 +3743,8 @@ impl Compositor {
         fill_shape_vertices(
             &mut target.shape_verts,
             scene,
+            &highlights,
+            key_shift,
             caption_plate.as_ref(),
             (out_w, out_h),
         );
@@ -3607,6 +3781,13 @@ impl Compositor {
             }
         }
 
+        let max = self.device.limits().max_buffer_size;
+        if !vertices_fit(target.shape_verts.len(), max)
+            || !vertices_fit(target.layer_verts.len(), max)
+        {
+            self.failures.record(VERTEX_FAILURE);
+            return None;
+        }
         let shape_bytes = self.upload_vertices(
             &mut target.shape_vbuf,
             "vuoom-shape-verts",
@@ -3638,29 +3819,27 @@ impl Compositor {
                         height: out_h,
                     },
                 );
-                let mut text_areas: Vec<TextArea> = label_indices
+                let mut text_areas: Vec<TextArea> = key
+                    .areas
                     .iter()
-                    .zip(scene.texts.iter().chain(&scene.key_texts))
-                    .filter_map(|(&idx, label)| {
-                        label_cache.get(idx).map(|(_, buf)| TextArea {
-                            buffer: buf,
-                            left: label.x as f32,
-                            top: label.y as f32,
-                            scale: 1.0,
-                            bounds: TextBounds {
-                                left: 0,
-                                top: 0,
-                                right: out_w as i32,
-                                bottom: out_h as i32,
-                            },
-                            default_color: GlyphColor::rgba(
-                                (label.color.r * 255.0) as u8,
-                                (label.color.g * 255.0) as u8,
-                                (label.color.b * 255.0) as u8,
-                                (label.color.a * 255.0) as u8,
-                            ),
-                            custom_glyphs: &[],
-                        })
+                    .map(|area| TextArea {
+                        buffer: &label_cache[area.label_idx].1,
+                        left: f32::from_bits(area.left_bits),
+                        top: f32::from_bits(area.top_bits),
+                        scale: 1.0,
+                        bounds: TextBounds {
+                            left: 0,
+                            top: 0,
+                            right: out_w as i32,
+                            bottom: out_h as i32,
+                        },
+                        default_color: GlyphColor::rgba(
+                            area.rgba[0],
+                            area.rgba[1],
+                            area.rgba[2],
+                            area.rgba[3],
+                        ),
+                        custom_glyphs: &[],
                     })
                     .collect();
                 if scene.caption.is_some() {
@@ -3681,20 +3860,27 @@ impl Compositor {
                         });
                     }
                 }
-                if renderer
-                    .prepare(
-                        &self.device,
-                        &self.queue,
-                        font_system,
-                        atlas,
-                        viewport,
-                        text_areas,
-                        swash_cache,
-                    )
-                    .is_ok()
-                {
-                    *last_text_key = Some(key);
+                let prepared = prepare_with_retry(|retry| {
+                    if retry {
+                        atlas.trim();
+                    }
+                    renderer
+                        .prepare(
+                            &self.device,
+                            &self.queue,
+                            font_system,
+                            atlas,
+                            viewport,
+                            text_areas.iter().cloned(),
+                            swash_cache,
+                        )
+                        .is_ok()
+                });
+                if !prepared {
+                    self.failures.text_failed(last_text_key);
+                    return None;
                 }
+                *last_text_key = Some(key);
             }
         }
 
@@ -3772,14 +3958,27 @@ impl Compositor {
                 pass.draw(0..6, 0..1);
             }
             if let Some(text_guard) = text_guard.as_deref_mut() {
-                let _ =
-                    text_guard
-                        .renderer
-                        .render(&text_guard.atlas, &text_guard.viewport, &mut pass);
+                if text_guard
+                    .renderer
+                    .render(&text_guard.atlas, &text_guard.viewport, &mut pass)
+                    .is_err()
+                {
+                    self.failures.text_failed(&mut text_guard.last_text_key);
+                    return None;
+                }
             }
         }
 
-        let buf = Arc::clone(&target.readback[slot & 1]);
+        // Single-frame previews usually need only one slot.
+        let size = u64::from(target.padded_bpr) * u64::from(out_h);
+        let buf = lease.buffer(&mut target.readback, || {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vuoom-readback"),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target.target,
@@ -3802,6 +4001,13 @@ impl Compositor {
             },
         );
         let sub_idx = self.queue.submit(Some(encoder.finish()));
+        // A rejected frame never submitted its mip passes.
+        source.valid_mips = source.valid_mips.max(needed_mips);
+        if regen_cam_mips {
+            if let Some(cam) = camera_guard.as_mut() {
+                cam.mips_valid = true;
+            }
+        }
         if let Some(text_guard) = text_guard.as_deref_mut() {
             text_guard.frames_since_trim += 1;
             if text_guard.frames_since_trim >= ATLAS_TRIM_INTERVAL {
@@ -3811,12 +4017,8 @@ impl Compositor {
             }
         }
 
-        let status = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let status_cb = Arc::clone(&status);
-        buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {
-            status_cb.store(if res.is_ok() { 1 } else { 2 }, Ordering::Release);
-        });
-        PendingReadback {
+        let status = self.map_readback(&buf);
+        Some(PendingReadback {
             _lease: lease,
             buf,
             sub_idx,
@@ -3824,7 +4026,7 @@ impl Compositor {
             padded_bpr: target.padded_bpr,
             width: out_w,
             height: out_h,
-        }
+        })
     }
 }
 
@@ -3834,6 +4036,49 @@ struct CaptionText {
     plate: ResolvedHighlight,
     left: f32,
     top: f32,
+}
+
+// Glyphon can run out of atlas space while earlier frames still pin their glyphs.
+fn prepare_with_retry(mut prepare: impl FnMut(bool) -> bool) -> bool {
+    prepare(false) || prepare(true)
+}
+
+#[derive(Clone, Copy)]
+struct LabelSize {
+    w: f64,
+    h: f64,
+}
+
+impl LabelSize {
+    fn centered(self, disc: &ResolvedHighlight) -> (f64, f64) {
+        (
+            disc.x + (disc.w - self.w) / 2.0,
+            disc.y + (disc.h - self.h) / 2.0,
+        )
+    }
+
+    fn fit_plate(self, plate: &mut ResolvedHighlight, font: f64) {
+        plate.w = self.w + font * 0.6;
+        plate.h = self.h + font * 0.32;
+        plate.corner_radius_px = (font * 0.25).min(plate.h * 0.45);
+    }
+}
+
+fn label_size(buffer: &TextBuffer, line_h: f64) -> LabelSize {
+    let mut widest = 0.0_f64;
+    let mut lines = 0_u32;
+    for run in buffer.layout_runs() {
+        widest = widest.max(f64::from(run.line_w));
+        lines += 1;
+    }
+    LabelSize {
+        w: widest,
+        h: f64::from(lines.max(1)) * line_h,
+    }
+}
+
+fn chip_shift(chip: &ResolvedHighlight, plate_top: f64, oh: f64) -> f64 {
+    (oh * 0.94).min(plate_top - 0.012 * oh) - (chip.y + chip.h)
 }
 
 /// Wrap a caption to its width, center every line, and measure it to size its plate.
@@ -3849,13 +4094,10 @@ fn shape_caption(fs: &mut FontSystem, c: &ResolvedCaption) -> CaptionText {
         line.set_align(Some(glyphon::cosmic_text::Align::Center));
     }
     buffer.shape_until_scroll(fs, false);
-    let mut widest = 0.0_f64;
-    let mut lines = 0_u32;
-    for run in buffer.layout_runs() {
-        widest = widest.max(f64::from(run.line_w));
-        lines += 1;
-    }
-    let text_h = f64::from(lines.max(1)) * line_h;
+    let LabelSize {
+        w: widest,
+        h: text_h,
+    } = label_size(&buffer, line_h);
     let pad_x = c.font_px * ResolvedCaption::PAD_X;
     let pad_y = c.font_px * ResolvedCaption::PAD_Y;
     let top = if c.from_top {
@@ -3891,6 +4133,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn measured_labels_fit_proportional_text_and_center_badges() {
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        load_bundled_fonts(&mut fs);
+        let mut buf = TextBuffer::new(&mut fs, Metrics::new(20.0, 25.0));
+        let attrs = Attrs::new()
+            .family(Family::Name("Poppins"))
+            .weight(Weight::BOLD);
+        buf.set_text(&mut fs, "iiii", &attrs, Shaping::Advanced);
+        let narrow = label_size(&buf, 25.0);
+        buf.set_text(&mut fs, "iiii\nWWWW", &attrs, Shaping::Advanced);
+        let wide = label_size(&buf, 25.0);
+        assert!(wide.w > narrow.w);
+        assert_eq!(wide.h, 50.0);
+        let mut plate = sample_plate();
+        wide.fit_plate(&mut plate, 20.0);
+        assert_eq!(plate.w, wide.w + 12.0);
+        assert_eq!(plate.h, 56.4);
+        let (x, y) = narrow.centered(&plate);
+        assert!((x + narrow.w / 2.0 - (plate.x + plate.w / 2.0)).abs() < 1e-6);
+        assert_eq!(y + narrow.h / 2.0, plate.y + plate.h / 2.0);
+    }
+
+    fn sample_plate() -> ResolvedHighlight {
+        ResolvedHighlight {
+            x: 100.0,
+            y: 800.0,
+            w: 100.0,
+            h: 50.0,
+            thickness_px: 0.0,
+            filled: true,
+            ellipse: false,
+            corner_radius_px: 0.0,
+            rim: true,
+            inverted: false,
+            color: Color::BLACK,
+        }
+    }
+
+    #[test]
+    fn chips_clear_all_four_lines_of_a_bottom_caption() {
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        load_bundled_fonts(&mut fs);
+        fs.db_mut().set_sans_serif_family("Poppins");
+        let caption = ResolvedCaption {
+            text: "one\ntwo\nthree\nfour".into(),
+            center_x: 500.0,
+            edge_y: 950.0,
+            from_top: false,
+            max_w: 800.0,
+            font_px: 40.0,
+        };
+        let plate = shape_caption(&mut fs, &caption).plate;
+        let chip = sample_plate();
+        let shift = chip_shift(&chip, plate.y, 1000.0);
+        assert_eq!(plate.h, 220.0);
+        assert_eq!(chip.y + chip.h + shift, plate.y - 12.0);
+    }
+
+    #[test]
+    fn glyph_failure_retries_once_and_invalidates_the_previous_key() {
+        let mut attempts = Vec::new();
+        assert!(!prepare_with_retry(|retry| {
+            attempts.push(retry);
+            false
+        }));
+        assert_eq!(attempts, [false, true]);
+        assert!(prepare_with_retry(|retry| retry));
+        let errors = RenderFailures::default();
+        let mut key = Some(1);
+        errors.text_failed(&mut key);
+        assert_eq!(key, None);
+        assert_eq!(errors.take().as_deref(), Some(TEXT_FAILURE));
+    }
+
+    #[test]
+    fn fallback_keeps_other_hardware_ahead_of_software() {
+        use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+        let mut devices = [DiscreteGpu, Cpu, IntegratedGpu];
+        devices.sort_by_key(|kind| software_last(*kind));
+        assert_eq!(devices, [DiscreteGpu, IntegratedGpu, Cpu]);
+    }
+
+    #[test]
+    fn staging_slots_allocate_only_on_use() {
+        let pool = ReadbackSlotPool::new();
+        let mut slots = [None, None];
+        let first = pool.acquire(0).buffer(&mut slots, || 1);
+        let lease = pool.acquire(0);
+        let again = lease.buffer(&mut slots, || panic!("already allocated"));
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(slots[1].is_none());
+        let other = pool.acquire(0).buffer(&mut slots, || 2);
+        assert_eq!(*other, 2);
+        assert!(slots[1].is_some());
+    }
+
+    #[test]
+    fn frame_and_vertex_limits_include_padding_and_overflow() {
+        let limits = wgpu::Limits {
+            max_texture_dimension_2d: u32::MAX,
+            max_buffer_size: 512,
+            ..Default::default()
+        };
+        assert!(frame_fits(&limits, 64, 2));
+        assert!(!frame_fits(&limits, 65, 2));
+        assert!(!frame_fits(&limits, 0, 1));
+        assert!(!frame_fits(&limits, u32::MAX, 1));
+        assert!(!frame_fits(&limits, u32::MAX / 4, 1));
+        assert!(!frame_fits(&wgpu::Limits::default(), 100_000, 1));
+        let stride = size_of::<ShapeVertex>() as u64;
+        assert!(vertices_fit(2, 2 * stride));
+        assert!(!vertices_fit(3, 2 * stride));
+        assert!(!vertices_fit(usize::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn failed_readbacks_stick_until_taken_and_device_loss_survives() {
+        let errors = RenderFailures::default();
+        assert!(errors.mapped(1));
+        for status in [0, 2] {
+            assert!(!errors.mapped(status));
+            assert_eq!(errors.take().as_deref(), Some(GPU_FAILURE));
+            assert_eq!(errors.take(), None);
+            assert!(errors.mapped(1));
+        }
+        errors.device_failed();
+        assert_eq!(errors.take().as_deref(), Some(GPU_FAILURE));
+        assert!(!errors.mapped(1));
+    }
+
+    #[test]
     fn a_smaller_picture_takes_more_samples() {
         // 1:1, magnified, and a hair over 1:1: a single sample.
         assert_eq!(area_taps(1.0, 1920, 1920.0, MAX_TAPS), 1.0);
@@ -3898,22 +4271,56 @@ mod tests {
         assert_eq!(area_taps(1.0, 1921, 1920.0, MAX_TAPS), 1.0);
         // Tiny shrink (1.03x..=1.15x): gentle 2-tap area filter.
         assert_eq!(area_taps(1.0, 1920, 1750.0, MAX_TAPS), 2.0);
-        // 1.15x..=2.5x (e.g. 1440p/4K -> 1080p): engages 3-tap Lanczos-2 sharpening.
-        assert_eq!(area_taps(1.0, 1920, 960.0, MAX_TAPS), 3.0);
-        assert_eq!(area_taps(1.0, 2560, 1920.0, MAX_TAPS), 3.0);
+        // Past that (e.g. 1440p/4K -> 1080p): the area samples and the sharpening pair.
+        assert_eq!(area_taps(1.0, 1920, 960.0, MAX_TAPS), 4.0);
+        assert_eq!(area_taps(1.0, 2560, 1920.0, MAX_TAPS), 4.0);
         // 4K down to 1000 px: capped.
         assert_eq!(area_taps(1.0, 3840, 1000.0, MAX_TAPS), 4.0);
         assert_eq!(area_taps(1.0, 3840, 1000.0, MAX_TAPS_BLURRED), 2.0);
-        // Precomputed Lanczos-2 weights normalize to 1.0 for every tap count and carry
-        // negative outer sharpening lobes for 3 and 4 taps.
-        for t in 1..=4 {
-            let w = lanczos_weights(t);
-            let sum: f32 = w.iter().sum();
-            assert!((sum - 1.0).abs() < 1e-5, "t={t} sum={sum}");
-            if t >= 3 {
-                assert!(w[0] < 0.0 && w[t as usize - 1] < 0.0, "t={t} w={w:?}");
-            }
+    }
+
+    #[test]
+    fn shrinking_keeps_brightness_even_lines_and_never_jumps() {
+        // One axis of the shader's sampler: `source` through bilinear taps about `at`.
+        let sample = |span: f64, at: f64, source: &dyn Fn(i64) -> f64| {
+            let n = area_taps(span, 1, 1.0, MAX_TAPS) as u32;
+            let kernel = area_kernel(n, span);
+            let bilinear = |x: f64| {
+                let (i, f) = ((x - 0.5).floor(), (x - 0.5).fract());
+                let f = if f < 0.0 { f + 1.0 } else { f };
+                source(i as i64) * (1.0 - f) + source(i as i64 + 1) * f
+            };
+            (0..n)
+                .map(|j| {
+                    let pair = j.min(n - 1 - j) as usize;
+                    let dir = f64::from((2 * j as i32 - (n as i32 - 1)).signum());
+                    let x = at + dir * f64::from(kernel[pair]) * span;
+                    f64::from(kernel[pair + 2]) * bilinear(x)
+                })
+                .sum::<f64>()
+        };
+        let white = |_: i64| 1.0;
+        let edge = |i: i64| f64::from(u8::from(i >= 10));
+        let mut before: Option<f64> = None;
+        for i in 1000..=2200 {
+            let span = f64::from(i) / 1000.0;
+            // Flat areas keep their brightness.
+            assert!((sample(span, 10.3, &white) - 1.0).abs() < 1e-5, "{span}");
+            // An edge changes smoothly as the reduction does.
+            let now = sample(span, 10.3, &edge);
+            assert!(before.is_none_or(|b| (now - b).abs() < 0.02), "{span}");
+            before = Some(now);
         }
+        // One-pixel stripes at 1.5x: two in three output pixels can't be alike, but no line
+        // may vanish or swallow its neighbor.
+        let stripes = |i: i64| (i.rem_euclid(2)) as f64;
+        for k in 4..16 {
+            let v = sample(1.5, (f64::from(k) + 0.5) * 1.5, &stripes);
+            assert!((0.25..=0.75).contains(&v), "pixel {k}: {v}");
+        }
+        // Exactly half size: each output pixel is the average of its two, slightly sharpened.
+        assert!((sample(2.0, 11.0, &edge) - 1.0).abs() < 0.11);
+        assert!(sample(2.0, 9.0, &edge).abs() < 0.11);
     }
 
     #[test]
@@ -4620,7 +5027,7 @@ mod tests {
                 None,
                 RenderQuality::Export,
             );
-            compositor.finish_single_readback(pending, 64, 64)
+            compositor.finish_single_readback(pending.unwrap())
         };
 
         // 1. Opaque & semi-transparent Dot cursor + click ripple: exact SDF match.

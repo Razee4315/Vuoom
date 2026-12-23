@@ -14,10 +14,12 @@ mod shapes;
 
 pub use compositor::{is_plain_1to1, BgFill, CameraImage, Compositor, ExportStream, RenderQuality};
 
+pub use cursor::DragIndex;
 pub use layout::{
     camera_src_rect, compute_layout, content_rect, CompositeLayout, NormRect, PxRect, PxShadow,
 };
 pub use scene::{
-    build_scene, build_scene_with_fps, shutter_dt, ResolvedArrow, ResolvedCamera, ResolvedCaption,
-    ResolvedCursor, ResolvedHighlight, ResolvedText, Scene, BLUR_EXPOSURE,
+    build_scene, build_scene_with_fps, build_scene_with_options, mask_view, shutter_dt, MaskView,
+    ResolvedArrow, ResolvedCamera, ResolvedCaption, ResolvedCursor, ResolvedHighlight,
+    ResolvedText, Scene, SceneOptions, BLUR_EXPOSURE,
 };

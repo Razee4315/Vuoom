@@ -214,32 +214,20 @@ fn highlight(out: &mut Vec<ShapeVertex>, h: &ResolvedHighlight, out_size: (u32, 
             );
         }
     } else {
-        push_quad(out, [[x, y], [x + w, y], [x + w, y + t], [x, y + t]], color);
-        push_quad(
-            out,
-            [
-                [x, y + hh - t],
-                [x + w, y + hh - t],
-                [x + w, y + hh],
-                [x, y + hh],
-            ],
-            color,
-        );
-        push_quad(
-            out,
-            [[x, y], [x + t, y], [x + t, y + hh], [x, y + hh]],
-            color,
-        );
-        push_quad(
-            out,
-            [
-                [x + w - t, y],
-                [x + w, y],
-                [x + w, y + hh],
-                [x + w - t, y + hh],
-            ],
-            color,
-        );
+        // Center the stroke on the path. Only the horizontal bars own the corners.
+        let half = t.min(w).min(hh).max(0.0) * 0.5;
+        let (x0, x1, x2, x3) = (x - half, x + half, x + w - half, x + w + half);
+        let (y0, y1, y2, y3) = (y - half, y + half, y + hh - half, y + hh + half);
+        for [l, top, r, bottom] in [
+            [x0, y0, x3, y1],
+            [x0, y2, x3, y3],
+            [x0, y1, x1, y2],
+            [x2, y1, x3, y2],
+        ] {
+            if r > l && bottom > top {
+                push_quad(out, [[l, top], [r, top], [r, bottom], [l, bottom]], color);
+            }
+        }
     }
 }
 
@@ -518,6 +506,23 @@ fn arrow_head(
     }
 }
 
+/// Stop inside the head even when one curve step is longer than the whole head.
+fn inset_shaft(points: &mut [[f64; 2]], mut inset: f64) -> &mut [[f64; 2]] {
+    for i in 1..points.len() {
+        let [x, y] = points[i - 1];
+        let dx = points[i][0] - x;
+        let dy = points[i][1] - y;
+        let step = dx.hypot(dy);
+        if step > inset {
+            let f = inset / step;
+            points[i - 1] = [x + f * dx, y + f * dy];
+            return &mut points[i - 1..];
+        }
+        inset -= step;
+    }
+    &mut []
+}
+
 /// A curved arrow: the line through the Bézier from `a` to `b` around `c`, stopping short of
 /// each end that carries a head, so the head isn't doubled over. Stack-allocated curve points.
 fn curved_arrow(out: &mut Vec<ShapeVertex>, a: &ResolvedArrow, ctrl: [f64; 2]) {
@@ -537,16 +542,16 @@ fn curved_arrow(out: &mut Vec<ShapeVertex>, a: &ResolvedArrow, ctrl: [f64; 2]) {
         .sum();
     let th = a.thickness_px.max(1.0);
     let head = (th * 4.0).max(10.0).min(len * 0.5);
-    let mut shaft_pts = [[0.0f64; 2]; CURVE_STEPS + 1];
-    let mut shaft_len = 0usize;
-    for &p in &pts {
-        let clear = |end: [f64; 2]| (p[0] - end[0]).hypot(p[1] - end[1]) >= head * 0.9;
-        if (!a.head_from || clear(p0)) && (!a.head_to || clear(p2)) {
-            shaft_pts[shaft_len] = p;
-            shaft_len += 1;
-        }
+    let mut shaft = &mut pts[..];
+    if a.head_from {
+        shaft = inset_shaft(shaft, head * 0.9);
     }
-    stroke_points(out, &shaft_pts[..shaft_len], th, a.color);
+    if a.head_to {
+        shaft.reverse();
+        shaft = inset_shaft(shaft, head * 0.9);
+        shaft.reverse();
+    }
+    stroke_points(out, shaft, th, a.color);
     let color = col(a.color);
     let size = (head as f32, head as f32 * 0.55);
     let unit = |from: [f64; 2], to: [f64; 2]| {
@@ -556,10 +561,10 @@ fn curved_arrow(out: &mut Vec<ShapeVertex>, a: &ResolvedArrow, ctrl: [f64; 2]) {
     };
     let tip = |p: [f64; 2]| [p[0] as f32, p[1] as f32];
     if a.head_to {
-        arrow_head(out, tip(p2), unit(pts[CURVE_STEPS - 4], p2), size, color);
+        arrow_head(out, tip(p2), unit(ctrl, p2), size, color);
     }
     if a.head_from {
-        arrow_head(out, tip(p0), unit(pts[4], p0), size, color);
+        arrow_head(out, tip(p0), unit(ctrl, p0), size, color);
     }
 }
 
@@ -877,6 +882,8 @@ fn fill_arrow_aa(
 pub fn fill_shape_vertices(
     out: &mut Vec<ShapeVertex>,
     scene: &Scene,
+    highlights: &[ResolvedHighlight],
+    key_shift: f64,
     plate: Option<&ResolvedHighlight>,
     out_size: (u32, u32),
 ) {
@@ -884,17 +891,17 @@ pub fn fill_shape_vertices(
     for c in &scene.spot_corners {
         corner_fill(out, c);
     }
-    for h in scene
-        .highlights
-        .iter()
-        .chain(&scene.ripples)
-        .chain(&scene.key_chips)
-    {
+    for h in highlights.iter().chain(&scene.ripples) {
         if h.ellipse {
             ellipse(out, h);
         } else {
             highlight(out, h, out_size);
         }
+    }
+    for chip in &scene.key_chips {
+        let mut shifted = *chip;
+        shifted.y += key_shift;
+        highlight(out, &shifted, out_size);
     }
     for s in &scene.strokes {
         stroke(out, s);
@@ -925,7 +932,7 @@ pub fn build_shape_vertices(
     out_size: (u32, u32),
 ) -> Vec<ShapeVertex> {
     let mut out = Vec::new();
-    fill_shape_vertices(&mut out, scene, plate, out_size);
+    fill_shape_vertices(&mut out, scene, &scene.highlights, 0.0, plate, out_size);
     out
 }
 
@@ -939,6 +946,17 @@ mod tests {
             thickness_px: 4.0,
             color: Color::WHITE,
         }
+    }
+
+    #[test]
+    fn a_thin_curved_shaft_meets_both_heads_between_samples() {
+        let mut points = [[0.0, 0.0], [50.0, 0.0], [100.0, 0.0]];
+        let shaft = inset_shaft(&mut points, 10.8);
+        assert!((shaft[0][0] - 10.8).abs() < 1e-9);
+        shaft.reverse();
+        let shaft = inset_shaft(shaft, 10.8);
+        assert!((shaft[0][0] - 89.2).abs() < 1e-9);
+        assert_eq!(shaft.len(), 3);
     }
 
     #[test]
@@ -1142,6 +1160,36 @@ mod tests {
         assert_eq!(verts.len(), 2 * SDF_QUAD);
         assert_eq!(verts[0].params[2], 3.0); // ring thickness
         assert_eq!(verts[SDF_QUAD].params[2], 0.0); // filled halo disc
+    }
+
+    #[test]
+    fn centered_rectangle_strokes_cover_the_corners_once() {
+        for thickness in [4.0, 80.0] {
+            let rect = ResolvedHighlight {
+                x: 20.0,
+                y: 30.0,
+                w: 100.0,
+                h: 40.0,
+                thickness_px: thickness,
+                filled: false,
+                ellipse: false,
+                corner_radius_px: 0.0,
+                rim: false,
+                inverted: false,
+                color: Color::rgba(1.0, 1.0, 1.0, 0.5),
+            };
+            let mut verts = Vec::new();
+            highlight(&mut verts, &rect, (200, 200));
+            let t = thickness.min(40.0) as f32;
+            assert_eq!(verts[0].pos, [20.0 - t / 2.0, 30.0 - t / 2.0]);
+            let area: f32 = verts
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|q| (q[2].pos[0] - q[0].pos[0]) * (q[2].pos[1] - q[0].pos[1]))
+                .sum();
+            assert_eq!(area, 2.0 * (100.0 + 40.0) * t);
+        }
     }
 
     #[test]

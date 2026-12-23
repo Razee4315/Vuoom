@@ -180,6 +180,10 @@ pub fn downscale_rgba(src: &RgbaImage, target_w: u32) -> RgbaImage {
     if target_w == 0 || target_w >= src.width || src.width == 0 || src.height == 0 {
         return src.clone();
     }
+    crate::export_work(|| scale_rows(src, target_w))
+}
+
+fn scale_rows(src: &RgbaImage, target_w: u32) -> RgbaImage {
     let (sw, sh) = (src.width as usize, src.height as usize);
     let dw = target_w as usize;
     let dh = ((u64::from(src.height) * u64::from(target_w)) / u64::from(src.width)).max(1) as usize;
@@ -454,6 +458,10 @@ impl GlobalQuantizer {
 
     /// Same as [`Self::index_frame`], writing into a caller-reused buffer `out`.
     fn index_frame_into(&self, img: &RgbaImage, dither: bool, out: &mut Vec<u8>) {
+        crate::export_work(|| self.index_rows(img, dither, out));
+    }
+
+    fn index_rows(&self, img: &RgbaImage, dither: bool, out: &mut Vec<u8>) {
         let len = img.pixels.len() / 4;
         let w = img.width.max(1) as usize;
         out.resize(len, 0);
@@ -566,28 +574,29 @@ fn diff_bbox(prev: &[u8], cur: &[u8], w: usize, h: usize) -> Option<(usize, usiz
         return None;
     }
     if w.saturating_mul(h) >= 262_144 {
-        let (x0, y0, x1, y1) = prev
-            .par_chunks_exact(w)
-            .zip(cur.par_chunks_exact(w))
-            .enumerate()
-            .fold(
-                || (w, h, 0usize, 0usize),
-                |(mut x0, mut y0, mut x1, mut y1), (y, (p, c))| {
-                    if let Some((first, last)) = diff_bbox_row(p, c, w) {
-                        x0 = x0.min(first);
-                        x1 = x1.max(last);
-                        y0 = y0.min(y);
-                        y1 = y1.max(y + 1);
-                    }
-                    (x0, y0, x1, y1)
-                },
-            )
-            .reduce(
-                || (w, h, 0usize, 0usize),
-                |(ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1)| {
-                    (ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1))
-                },
-            );
+        let (x0, y0, x1, y1) = crate::export_work(|| {
+            prev.par_chunks_exact(w)
+                .zip(cur.par_chunks_exact(w))
+                .enumerate()
+                .fold(
+                    || (w, h, 0usize, 0usize),
+                    |(mut x0, mut y0, mut x1, mut y1), (y, (p, c))| {
+                        if let Some((first, last)) = diff_bbox_row(p, c, w) {
+                            x0 = x0.min(first);
+                            x1 = x1.max(last);
+                            y0 = y0.min(y);
+                            y1 = y1.max(y + 1);
+                        }
+                        (x0, y0, x1, y1)
+                    },
+                )
+                .reduce(
+                    || (w, h, 0usize, 0usize),
+                    |(ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1)| {
+                        (ax0.min(bx0), ay0.min(by0), ax1.max(bx1), ay1.max(by1))
+                    },
+                )
+        });
         return (y1 > 0).then_some((x0, y0, x1, y1));
     }
     let (mut x0, mut x1, mut y0, mut y1) = (w, 0usize, h, 0usize);
@@ -648,8 +657,12 @@ pub fn export_gif_native(
     settings: &GifSettings,
     out: &Path,
 ) -> Result<(), EncodeError> {
-    let file = File::create(out)?;
-    export_gif_native_to_writer(frames, settings, BufWriter::new(file), || {})
+    export_gif_native_to_writer(
+        frames,
+        settings,
+        || Ok(BufWriter::new(File::create(out)?)),
+        || {},
+    )
 }
 
 /// Measure both the full encoded GIF size of `frames` and the encoded size right after
@@ -664,11 +677,16 @@ pub fn estimate_gif_native_window_and_key(
 ) -> Result<(u64, u64), EncodeError> {
     let written = std::cell::Cell::new(0u64);
     let mut key_bytes = 0u64;
-    export_gif_native_to_writer(frames, settings, SharedCounter(&written), || {
-        // Header + global palette + loop extension + frame 0 are now written; add 1 byte for
-        // the GIF trailer `0x3B` a standalone 1-frame encode would finish with.
-        key_bytes = written.get() + 1;
-    })?;
+    export_gif_native_to_writer(
+        frames,
+        settings,
+        || Ok(SharedCounter(&written)),
+        || {
+            // Header + global palette + loop extension + frame 0 are now written; add 1 byte for
+            // the GIF trailer `0x3B` a standalone 1-frame encode would finish with.
+            key_bytes = written.get() + 1;
+        },
+    )?;
     let total = written.get();
     Ok((total, key_bytes.min(total)))
 }
@@ -684,20 +702,29 @@ pub fn estimate_gif_native_bytes(
     estimate_gif_native_window_and_key(frames, settings).map(|(total, _)| total)
 }
 
+fn gif_frames(frames: &[RgbaImage], width: Option<u32>) -> std::borrow::Cow<'_, [RgbaImage]> {
+    match width {
+        Some(w) if w > 0 && frames.iter().any(|f| f.width > w) => {
+            std::borrow::Cow::Owned(frames.iter().map(|f| downscale_rgba(f, w)).collect())
+        }
+        _ => std::borrow::Cow::Borrowed(frames),
+    }
+}
+
 fn export_gif_native_to_writer<W: Write>(
     frames: &[RgbaImage],
     settings: &GifSettings,
-    writer: W,
+    writer: impl FnOnce() -> std::io::Result<W>,
     mut on_first_frame: impl FnMut(),
 ) -> Result<(), EncodeError> {
     if frames.is_empty() {
         return Err(EncodeError::NoFrames);
     }
 
-    let scaled: Vec<RgbaImage> = match settings.width {
-        Some(w) => frames.iter().map(|f| downscale_rgba(f, w)).collect(),
-        None => frames.to_vec(),
-    };
+    if frames.iter().any(|f| !f.is_valid()) {
+        return Err(EncodeError::Gif("frame dimensions differ".into()));
+    }
+    let scaled = gif_frames(frames, settings.width);
     let (w, h) = (scaled[0].width, scaled[0].height);
     if scaled.iter().any(|f| f.width != w || f.height != h) {
         return Err(EncodeError::Gif("frame dimensions differ".into()));
@@ -708,7 +735,7 @@ fn export_gif_native_to_writer<W: Write>(
     let quant = GlobalQuantizer::train(&scaled, quality_to_speed(settings.quality));
     let palette = quant.palette();
 
-    let mut encoder = gif::Encoder::new(writer, w16, h16, &palette)
+    let mut encoder = gif::Encoder::new(writer()?, w16, h16, &palette)
         .map_err(|e| EncodeError::Gif(e.to_string()))?;
     encoder
         .set_repeat(gif::Repeat::Infinite)
@@ -772,6 +799,10 @@ fn export_gif_native_to_writer<W: Write>(
         }
     }
     flush_pending(&mut encoder, &pending)?;
+    encoder
+        .into_inner()
+        .map_err(|e| EncodeError::Gif(e.to_string()))?
+        .flush()?;
     Ok(())
 }
 
@@ -964,6 +995,10 @@ where
                 buf.clear();
                 let _ = recycle_tx.try_send(buf);
             }
+            encoder
+                .into_inner()
+                .map_err(|e| EncodeError::Gif(e.to_string()))?
+                .flush()?;
             Ok(())
         });
 
@@ -1324,8 +1359,41 @@ mod tests {
     }
 
     #[test]
+    fn unscaled_gif_frames_are_borrowed() {
+        let frames = [solid(8, 8, [0; 4])];
+        for width in [None, Some(8), Some(10)] {
+            assert!(matches!(
+                gif_frames(&frames, width),
+                std::borrow::Cow::Borrowed(_)
+            ));
+        }
+        assert_eq!(gif_frames(&frames, Some(4))[0].width, 4);
+    }
+
+    #[test]
+    fn final_gif_flush_is_checked() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("full"))
+            }
+        }
+        let frames = [solid(8, 8, [0, 0, 0, 255])];
+        let result =
+            export_gif_native_to_writer(&frames, &GifSettings::readme(), || Ok(Full), || {});
+        assert!(matches!(result, Err(EncodeError::Io(_))));
+    }
+
+    #[test]
     fn no_frames_is_an_error() {
-        let err = export_gif_native(&[], &GifSettings::readme(), Path::new("x.gif"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.gif");
+        std::fs::write(&path, b"keep").unwrap();
+        let err = export_gif_native(&[], &GifSettings::readme(), &path);
+        assert_eq!(std::fs::read(path).unwrap(), b"keep");
         assert!(matches!(err, Err(EncodeError::NoFrames)));
     }
 

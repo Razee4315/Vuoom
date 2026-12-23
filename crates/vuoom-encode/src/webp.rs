@@ -2,7 +2,7 @@
 //!
 //! Produces significantly smaller, full-color (no 255-color palette or dithering bands)
 //! animated WebP files than GIF while streaming composited frames one at a time into the
-//! WebP animation encoder so memory usage stays bounded on long clips.
+//! WebP animation encoder. It holds the compressed animation until final assembly.
 
 use crate::error::EncodeError;
 use crate::image::RgbaImage;
@@ -18,6 +18,134 @@ use std::ptr;
 
 /// Maximum canvas side supported by the WebP bitstream (14-bit width/height minus 1).
 const WEBP_MAX_DIM: u32 = 16_383;
+
+// libwebp does not expose the running mux size. Watch process growth as well as
+// available memory, leaving room for the second copy made during assembly.
+#[cfg(windows)]
+fn memory() -> Option<(u64, u64)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        len: u32,
+        load: u32,
+        physical: u64,
+        available: u64,
+        page_file: u64,
+        commit_left: u64,
+        other: [u64; 3],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        len: u32,
+        faults: u32,
+        usage: [usize; 8],
+        private: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            handle: *mut std::ffi::c_void,
+            info: *mut Counters,
+            len: u32,
+        ) -> i32;
+    }
+    let mut status = Status {
+        len: size_of::<Status>() as u32,
+        ..Status::default()
+    };
+    let len = size_of::<Counters>() as u32;
+    let mut counters = Counters {
+        len,
+        ..Counters::default()
+    };
+    // SAFETY: initialized MEMORYSTATUSEX and PROCESS_MEMORY_COUNTERS_EX with their sizes.
+    unsafe {
+        if GlobalMemoryStatusEx(&mut status) == 0
+            || K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, len) == 0
+        {
+            return None;
+        }
+    }
+    // Low physical memory only means paging. What ends an export is having no more to commit.
+    Some((counters.private as u64, status.commit_left))
+}
+
+#[cfg(target_os = "macos")]
+fn memory() -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        static vm_page_size: usize;
+        fn mach_host_self() -> u32;
+        fn host_statistics64(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+        fn task_info(task: u32, flavor: u32, info: *mut i32, count: *mut u32) -> i32;
+    }
+    static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    // Counts are 32-bit words. Both buffers are aligned for the 64-bit fields.
+    let mut vm = [0u64; 64];
+    let mut task = [0u64; 16];
+    let mut vm_words = 128;
+    let mut task_words = 32;
+    // SAFETY: HOST_VM_INFO64 starts with free, active and inactive page counts.
+    // MACH_TASK_BASIC_INFO starts with virtual and resident byte counts.
+    unsafe {
+        let host = *HOST.get_or_init(|| mach_host_self());
+        if host_statistics64(host, 4, vm.as_mut_ptr().cast(), &mut vm_words) != 0
+            || task_info(
+                mach_task_self_,
+                20,
+                task.as_mut_ptr().cast(),
+                &mut task_words,
+            ) != 0
+        {
+            return None;
+        }
+        let pages = u64::from(vm[0] as u32) + u64::from(vm[1] as u32);
+        Some((task[1], pages * vm_page_size as u64))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn memory() -> Option<(u64, u64)> {
+    None
+}
+
+struct Budget {
+    initial: Option<u64>,
+    frame: u64,
+    estimate: u64,
+}
+
+impl Budget {
+    fn new(w: u32, h: u32) -> Result<Self, EncodeError> {
+        let snapshot = memory();
+        let budget = Self {
+            initial: snapshot.map(|m| m.0),
+            frame: u64::from(w) * u64::from(h) * 4,
+            estimate: 0,
+        };
+        budget.check(snapshot)?;
+        Ok(budget)
+    }
+
+    fn check(&self, snapshot: Option<(u64, u64)>) -> Result<(), EncodeError> {
+        let (used, free) = snapshot.unwrap_or((0, u64::MAX));
+        let growth = used.saturating_sub(self.initial.unwrap_or(used));
+        let bytes = self.estimate.max(growth);
+        if bytes > 1 << 30 || free < (128 << 20) + 6 * self.frame + bytes * 2 {
+            return Err(EncodeError::WebpTooLarge);
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, lossless: bool) -> Result<(), EncodeError> {
+        // Count only distinct frames. Keep a floor even if the OS reclaims pages.
+        self.estimate += 32 + self.frame / if lossless { 32 } else { 128 };
+        self.check(memory())
+    }
+}
 
 /// RAII wrapper around `libwebp_sys::WebPAnimEncoder`.
 struct OwnedAnimEncoder(*mut libwebp_sys::WebPAnimEncoder);
@@ -385,11 +513,13 @@ pub fn estimate_webp_bytes_fast(
     let (w, h) = (first.width, first.height);
     validate_dims(w, h)?;
 
+    let mut budget = Budget::new(w, h)?;
     let mut encoder = OwnedAnimEncoder::new(w, h, &opts)?;
     let mut pic = OwnedPicture::new(w, h)?;
     let mut prev_ts = frame_timestamp_ms(0, settings.fps, 0);
     pic.import_rgba(&first)?;
     encoder.add_frame(&mut pic, prev_ts, &cfg)?;
+    budget.add(settings.lossless)?;
 
     for (i, raw) in frames.iter().enumerate().skip(1) {
         let img = scale_ref(raw, settings.width);
@@ -399,6 +529,7 @@ pub fn estimate_webp_bytes_fast(
         let ts = frame_timestamp_ms(i, settings.fps, prev_ts);
         pic.import_rgba(&img)?;
         encoder.add_frame(&mut pic, ts, &cfg)?;
+        budget.add(settings.lossless)?;
         prev_ts = ts;
     }
 
@@ -546,12 +677,14 @@ where
     let (w, h) = (first.width, first.height);
     validate_dims(w, h)?;
 
+    let mut budget = Budget::new(w, h)?;
     let mut encoder = OwnedAnimEncoder::new(w, h, &opts)?;
     let mut pic = OwnedPicture::new(w, h)?;
     let mut prev_ts = frame_timestamp_ms(0, settings.fps, 0);
     pic.import_rgba(&first)?;
     on_release(first.pixels);
     encoder.add_frame(&mut pic, prev_ts, &cfg)?;
+    budget.add(settings.lossless)?;
     progress(1, total_work);
 
     for i in 1..count {
@@ -570,6 +703,7 @@ where
                 pic.import_rgba(&img)?;
                 on_release(img.pixels);
                 encoder.add_frame(&mut pic, ts, &cfg)?;
+                budget.add(settings.lossless)?;
                 prev_ts = ts;
             }
         }
@@ -630,6 +764,20 @@ mod tests {
             libwebp_sys::WebPAnimDecoderDelete(dec);
             (info, timestamps)
         }
+    }
+
+    #[test]
+    fn assembly_needs_headroom_and_a_bounded_animation() {
+        let mut budget = Budget {
+            initial: Some(100),
+            frame: 1 << 20,
+            estimate: 0,
+        };
+        assert!(budget.check(Some((100, 512 << 20))).is_ok());
+        assert!(budget.check(Some((200 << 20, 512 << 20))).is_err());
+        assert!(budget.check(Some((100, 64 << 20))).is_err());
+        budget.estimate = 2 << 30;
+        assert!(budget.check(None).is_err());
     }
 
     #[test]

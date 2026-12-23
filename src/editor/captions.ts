@@ -3,10 +3,11 @@
 // listens to the recording on this computer; both steps report progress and can be
 // cancelled. Captions are plain timed text afterwards: every word can be fixed by hand.
 import { createSignal } from "solid-js";
-import { invoke, listen, save } from "../bridge";
+import { invoke, listen } from "../bridge";
 import { friendlyError } from "../format";
 import { locale, t } from "../i18n";
 import { prefs } from "../prefs";
+import { pickSavePath } from "../saveDir";
 import { createSyncSlot } from "../sync";
 import type { Caption, CaptionStyle, CaptionsProgress, CaptionsStatus } from "../types";
 import { toast } from "../ui";
@@ -48,6 +49,10 @@ export const jobFraction = (j: CaptionsJob) => (j.total > 0 ? Math.min(1, j.done
 
 export function createCaptions(opts: {
   hasClip: () => boolean;
+  /** Which clip is open: it changes when another one is loaded. */
+  clipId: () => number;
+  /** The project's name, as a file name without an extension. */
+  fileName: () => string;
   /** Called after any change, to mark the project edited and repaint the preview. */
   onEdit: () => Promise<void> | void;
 }) {
@@ -56,6 +61,8 @@ export function createCaptions(opts: {
   const [status, setStatus] = createSignal<CaptionsStatus | null>(null);
   const [statusChecked, setStatusChecked] = createSignal(false);
   const [job, setJob] = createSignal<CaptionsJob | null>(null);
+  /** Cancel was pressed; the step in hand still has to finish. */
+  const [cancelling, setCancelling] = createSignal(false);
 
   /** Take the engine's captions (clip load, undo and redo re-sync through here). */
   const adopt = (captions: Caption[] | undefined, st: CaptionStyle | undefined) => {
@@ -81,41 +88,65 @@ export function createCaptions(opts: {
   const generate = async () => {
     if (job() || !opts.hasClip()) return;
     setJob({ step: "start", done: 0, total: 0 });
-    const unlisten = await listen<CaptionsProgress>("captions-progress", (p) => {
-      if (job()) setJob({ step: p.step, done: p.done, total: p.total });
-    });
+    setCancelling(false);
+    const forClip = opts.clipId();
+    let unlisten: (() => void) | undefined;
     try {
+      unlisten = await listen<CaptionsProgress>("captions-progress", (p) => {
+        if (job()) setJob({ step: p.step, done: p.done, total: p.total });
+      });
       const made = await invoke<Caption[]>("generate_captions", { language: prefs.captionLanguage() });
+      // Another clip was opened meanwhile: these belong to the one before.
+      if (opts.clipId() !== forClip) return;
       setList(made);
       await edited();
       toast(t("{count} captions added. Click one on the timeline to fix a word.", { count: made.length }), "success");
     } catch (e) {
       if (!String(e).includes("cancelled")) toast(friendlyError(e), "error", 6000);
     } finally {
-      unlisten();
+      unlisten?.();
       setJob(null);
+      setCancelling(false);
       void loadStatus();
     }
   };
 
   const cancel = () => {
-    if (job()) void invoke("cancel_captions").catch(() => undefined);
+    if (!job() || cancelling()) return;
+    setCancelling(true);
+    void invoke("cancel_captions").catch(() => setCancelling(false));
   };
 
-  const run = async (what: string, fn: () => Promise<unknown>) => {
+  /** Run an edit whose result is already on screen. If the engine refuses it, say so and show
+   *  what it really has. Resolves whether it went through. */
+  const run = async (what: string, fn: () => Promise<unknown>): Promise<boolean> => {
+    let ok = true;
     try {
       await fn();
     } catch (e) {
+      ok = false;
       toast(t("{what}: {why}", { what, why: friendlyError(e) }), "error");
+      await invoke<{ captions?: Caption[]; caption_style?: CaptionStyle }>("clip_state")
+        .then((cs) => adopt(cs.captions, cs.caption_style))
+        .catch(() => undefined);
     }
     await edited();
+    return ok;
   };
 
   // Typing lands locally at once; the engine gets the latest text.
-  const textSync = createSyncSlot<{ id: number; text: string }>();
+  // One slot per caption: the last word of one must not be dropped for the first of the next.
+  const textSync = new Map<number, ReturnType<typeof createSyncSlot<string>>>();
   const setText = (id: number, text: string) => {
     setList(list().map((c) => (c.id === id ? { ...c, text } : c)));
-    textSync.push({ id, text }, (v) => run(t("Caption edit failed"), () => invoke("set_caption_text", v)));
+    let slot = textSync.get(id);
+    if (!slot) {
+      slot = createSyncSlot<string>();
+      textSync.set(id, slot);
+    }
+    slot.push(text, async (v) => {
+      await run(t("Caption edit failed"), () => invoke("set_caption_text", { id, text: v }));
+    });
   };
 
   const setRange = async (id: number, start: number, end: number) => {
@@ -129,9 +160,9 @@ export function createCaptions(opts: {
     await run(t("Caption timing failed"), () => invoke("set_caption_range", { id, start: lo, end: hi }));
   };
 
-  const remove = async (id: number) => {
+  const remove = async (id: number): Promise<boolean> => {
     setList(list().filter((c) => c.id !== id));
-    await run(t("Delete caption failed"), () => invoke("delete_caption", { id }));
+    return run(t("Delete caption failed"), () => invoke("delete_caption", { id }));
   };
 
   const clear = async () => {
@@ -158,15 +189,14 @@ export function createCaptions(opts: {
   const updateStyle = (patch: Partial<CaptionStyle>) => {
     const next = { ...style(), ...patch };
     setStyle(next);
-    styleSync.push(next, (v) => run(t("Caption style failed"), () => invoke("set_caption_style", { style: v })));
+    styleSync.push(next, async (v) => {
+      await run(t("Caption style failed"), () => invoke("set_caption_style", { style: v }));
+    });
   };
 
   /** Save the captions as an .srt subtitle file, timed to the exported video. */
   const saveSrt = async () => {
-    const path = await save({
-      defaultPath: "captions.srt",
-      filters: [{ name: t("Subtitles"), extensions: ["srt"] }],
-    });
+    const path = await pickSavePath(opts.fileName(), "srt", { name: t("Subtitles"), extensions: ["srt"] });
     if (!path) return;
     try {
       await invoke("export_srt", { path });
@@ -192,6 +222,7 @@ export function createCaptions(opts: {
     status,
     statusChecked,
     job,
+    cancelling,
     adopt,
     loadStatus,
     generate,

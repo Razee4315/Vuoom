@@ -19,6 +19,25 @@ export const distToSeg = (p: Vec2, a: Vec2, b: Vec2) => {
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 };
 
+/** Distance from `p` to the quadratic curve `a`-`ctrl`-`b` (a bowed arrow), close enough to
+ *  click on: the curve is walked in short straight steps. */
+export const distToCurve = (p: Vec2, a: Vec2, ctrl: Vec2, b: Vec2) => {
+  const STEPS = 16;
+  let best = Number.POSITIVE_INFINITY;
+  let prev = a;
+  for (let i = 1; i <= STEPS; i++) {
+    const t = i / STEPS;
+    const u = 1 - t;
+    const next = {
+      x: u * u * a.x + 2 * u * t * ctrl.x + t * t * b.x,
+      y: u * u * a.y + 2 * u * t * ctrl.y + t * t * b.y,
+    };
+    best = Math.min(best, distToSeg(p, prev, next));
+    prev = next;
+  }
+  return best;
+};
+
 /** Annotation opacity at time `t` in 0..1, mirroring vuoom_project::timing::TimeRange::opacity_at. */
 export function rangeOpacity(r: TimeRange, t: number): number {
   if (t < r.start || t >= r.end) return 0;

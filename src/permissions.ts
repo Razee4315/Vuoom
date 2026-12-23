@@ -56,6 +56,8 @@ export const permsReady = () => {
 };
 
 let inFlight: Promise<Permissions | null> | null = null;
+/** A switch changed while an answer was on its way: that answer may be out of date. */
+let askAgain = false;
 let listening = false;
 
 /** Ask the engine what Vuoom may do now. Calls made while one is running share its answer. */
@@ -65,7 +67,10 @@ export function checkPermissions(): Promise<Permissions | null> {
     // The engine watches System Settings after a request and says when a switch is turned
     // on. Subscribed on first use: at import time the bridge isn't ready yet.
     listening = true;
-    void listen("permissions-changed", () => void checkPermissions());
+    void listen("permissions-changed", () => {
+      askAgain = inFlight !== null;
+      void checkPermissions();
+    });
   }
   inFlight ??= invoke<Permissions>("permissions")
     .then((next) => {
@@ -84,6 +89,9 @@ export function checkPermissions(): Promise<Permissions | null> {
     })
     .finally(() => {
       inFlight = null;
+      if (!askAgain) return;
+      askAgain = false;
+      void checkPermissions();
     });
   return inFlight;
 }
@@ -129,6 +137,10 @@ export async function ensureScreenAccess(): Promise<boolean> {
     return false;
   }
   await requestPermission("screen");
+  if (askFailed() === "screen") {
+    toast(t("Couldn't open System Settings. Open it yourself, then Privacy & Security > Screen Recording."), "error", 9000);
+    return false;
+  }
   toast(t("Switch Vuoom on under Screen Recording in System Settings. Vuoom notices by itself."), "info", 9000);
   return false;
 }

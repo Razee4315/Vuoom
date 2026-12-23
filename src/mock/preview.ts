@@ -19,12 +19,10 @@ export class MockPreviewClient implements PreviewSource {
   private lastVersion = -1;
   private unlistenDirty: (() => void) | null = null;
 
-  constructor() {
-    // A paint skipped while the page was hidden is retried once it is visible again.
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && this.dirty) this.schedulePaint();
-    });
-  }
+  // A paint skipped while the page was hidden is retried once it is visible again.
+  private onVisibility = () => {
+    if (!document.hidden && this.dirty) this.schedulePaint();
+  };
 
   attach(canvas: HTMLCanvasElement): void {
     this.canvas = canvas;
@@ -55,6 +53,7 @@ export class MockPreviewClient implements PreviewSource {
       this.onAspect?.(16 / 9);
     }
     this.dirty = true;
+    document.addEventListener("visibilitychange", this.onVisibility);
     this.unlistenDirty = mockEngine.onDirty(() => {
       this.dirty = true;
       // Live recording keeps a continuous ~12fps loop; idle mode paints on change only.
@@ -82,6 +81,7 @@ export class MockPreviewClient implements PreviewSource {
     }
     this.unlistenDirty?.();
     this.unlistenDirty = null;
+    document.removeEventListener("visibilitychange", this.onVisibility);
   }
   private schedulePaint(): void {
     if (this.raf || !this.canvas) return;

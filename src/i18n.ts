@@ -19,9 +19,12 @@ const load = async (l: Locale) => {
   if (l === "zh-CN") dict = (await import("./locales/zh-CN.json")).default;
 };
 
+let latest = 0;
 async function apply(l: Locale): Promise<void> {
+  const mine = ++latest;
   // A dictionary that can't be fetched leaves the interface in English.
   await load(l).catch(() => undefined);
+  if (mine !== latest) return; // switched again while this one was loading
   setActive(l);
   document.documentElement.lang = l;
 }

@@ -9,7 +9,7 @@ import { onCleanup } from "solid-js";
  *  a `superseded()` probe so it can skip a rollback when a newer push already replaced
  *  the desired state. Rapid clicks therefore collapse into at most one in-flight engine
  *  call plus the trailing latest one, and an older failure can never undo a newer click. */
-export function createSyncSlot<T>() {
+export function createSyncSlot<T>(opts: { edits?: boolean } = {}) {
   let pending = false;
   let desired: T | null = null;
   return {
@@ -17,7 +17,7 @@ export function createSyncSlot<T>() {
       desired = v;
       if (pending) return;
       pending = true;
-      void (async () => {
+      const drained = (async () => {
         while (desired !== null) {
           const val = desired;
           desired = null;
@@ -29,8 +29,21 @@ export function createSyncSlot<T>() {
         }
         pending = false;
       })();
+      // A slot that only asks questions (a size estimate) is nobody's to wait for.
+      if (opts.edits === false) return;
+      draining.add(drained);
+      void drained.finally(() => draining.delete(drained));
     },
   };
+}
+
+/** Slots with an edit still on its way to the engine. */
+const draining = new Set<Promise<void>>();
+
+/** Resolves once every slot's latest value has reached the engine. Saving, exporting and undo
+ *  wait for this, or they would work from the value before the last drag. */
+export async function syncSlotsDrained(): Promise<void> {
+  while (draining.size > 0) await Promise.all(draining);
 }
 
 /** Coalesce pointermove storms into one handler call per animation frame. Each owner

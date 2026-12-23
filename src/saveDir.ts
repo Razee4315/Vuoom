@@ -3,13 +3,19 @@
 // folder; off, exports go straight into it under a name no earlier file uses.
 import { createResource } from "solid-js";
 import { invoke, open, save } from "./bridge";
+import { friendlyError } from "./format";
 import { t } from "./i18n";
 import { prefs } from "./prefs";
+import { toast } from "./ui";
 
 let fallback: Promise<string> | null = null;
-/** Videos\Vuoom, asked of the engine once. Empty if it could not be resolved. */
+/** Videos\Vuoom, asked of the engine once. Empty if it could not be resolved (asked again
+ *  next time: the engine may only have been starting). */
 const defaultDir = (): Promise<string> =>
-  (fallback ??= invoke<string>("default_save_dir").catch(() => ""));
+  (fallback ??= invoke<string>("default_save_dir").catch(() => {
+    fallback = null;
+    return "";
+  }));
 
 /** The folder new files are saved in. */
 export async function saveDir(): Promise<string> {
@@ -61,5 +67,10 @@ export async function chooseSaveDir(): Promise<void> {
 /** Open the save folder in File Explorer (created if missing). */
 export async function openSaveDir(): Promise<void> {
   const dir = await saveDir();
-  if (dir) await invoke("open_folder", { dir });
+  if (!dir) return;
+  try {
+    await invoke("open_folder", { dir });
+  } catch (e) {
+    toast(friendlyError(e), "error");
+  }
 }

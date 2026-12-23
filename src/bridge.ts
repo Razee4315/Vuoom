@@ -8,7 +8,7 @@
 
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
-import { save as tauriSave, open as tauriOpen, ask as tauriAsk } from "@tauri-apps/plugin-dialog";
+import { save as tauriSave, open as tauriOpen, ask as tauriAsk, message as tauriMessage } from "@tauri-apps/plugin-dialog";
 import { check as tauriCheck, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch as tauriRelaunch } from "@tauri-apps/plugin-process";
 import { openUrl as tauriOpenUrl, revealItemInDir as tauriReveal } from "@tauri-apps/plugin-opener";
@@ -76,6 +76,21 @@ export function ask(
 ): Promise<boolean> {
   if (!isMock) return tauriAsk(message, options);
   return Promise.resolve(true);
+}
+/** Save, don't save, or stay: the question before unsaved edits would go. The mock saves. */
+export async function askToSave(
+  text: string,
+  labels: { title: string; save: string; discard: string; cancel: string },
+): Promise<"save" | "discard" | "cancel"> {
+  if (isMock) return "save";
+  const answer = await tauriMessage(text, {
+    title: labels.title,
+    kind: "warning",
+    buttons: { yes: labels.save, no: labels.discard, cancel: labels.cancel },
+  });
+  // Custom buttons answer with their label, the plain ones with their name.
+  if (answer === labels.save || answer === "Yes") return "save";
+  return answer === labels.discard || answer === "No" ? "discard" : "cancel";
 }
 export function check(): Promise<Update | null> {
   if (!isMock) return tauriCheck();

@@ -135,6 +135,7 @@ export class PreviewClient implements PreviewSource {
   private aspect = 0;
   private onAspect: ((aspect: number) => void) | null = null;
   private onReconnectCb: (() => void) | null = null;
+  private onReplaced: ((canvas: HTMLCanvasElement) => void) | null = null;
   private port = 0;
   private token = "";
   private reconnectTimer: number | undefined;
@@ -185,15 +186,30 @@ export class PreviewClient implements PreviewSource {
 
   private onContextRestored = (): void => {
     this.glLost = false;
-    if (this.gl && this.initGLResources(this.gl)) {
-      this.onReconnectCb?.();
-      return;
-    }
+    if (!this.gl || !this.initGLResources(this.gl)) this.fallBackTo2D();
+    // The new surface is empty, and the engine skips a frame it has already sent. A fresh
+    // connection starts with the latest one.
+    if (!this.closed && !document.hidden) this.open();
+    else this.needsRefresh = true;
+  };
+
+  /** Give up on WebGL. A canvas that once had a WebGL context can never get a 2D one, so an
+   *  identical canvas takes its place. */
+  private fallBackTo2D(): void {
     webgl2Usable = false;
     this.teardownGL();
-    if (this.canvas) this.init2D(this.canvas);
-    this.onReconnectCb?.();
-  };
+    this.glLost = false;
+    const old = this.canvas;
+    if (!old) return;
+    const watched = this.canvasObserved;
+    this.unbindCanvasWatchers();
+    const fresh = old.cloneNode(false) as HTMLCanvasElement;
+    old.replaceWith(fresh);
+    this.canvas = fresh;
+    this.init2D(fresh);
+    if (watched) this.bindCanvasWatchers();
+    this.onReplaced?.(fresh);
+  }
 
   /** Bind the canvas frames will be drawn into. */
   attach(canvas: HTMLCanvasElement): void {
@@ -204,9 +220,8 @@ export class PreviewClient implements PreviewSource {
     this.detach();
     this.canvas = canvas;
     this.shrinkAllowed = false;
-    if (!this.initWebGL2(canvas)) {
-      this.init2D(canvas);
-    }
+    if (!canUseWebGL2()) this.init2D(canvas);
+    else if (!this.initWebGL2(canvas)) this.fallBackTo2D();
     if (!this.closed) this.bindCanvasWatchers();
     if (this.pending && !document.hidden && !this.raf) {
       this.scheduleDraw();
@@ -237,8 +252,12 @@ export class PreviewClient implements PreviewSource {
     this.onReconnectCb = cb;
   }
 
+  /** Told when the canvas had to be swapped for a fresh one (see `fallBackTo2D`). */
+  onCanvasReplaced(cb: (canvas: HTMLCanvasElement) => void): void {
+    this.onReplaced = cb;
+  }
+
   private initWebGL2(canvas: HTMLCanvasElement): boolean {
-    if (!canUseWebGL2()) return false;
     const baseOpts: WebGLContextAttributes = {
       alpha: false,
       antialias: false,
@@ -255,11 +274,7 @@ export class PreviewClient implements PreviewSource {
       gl = null;
     }
     if (!gl) return false;
-    if (!this.initGLResources(gl)) {
-      webgl2Usable = false;
-      this.teardownGL();
-      return false;
-    }
+    if (!this.initGLResources(gl)) return false;
     this.gl = gl;
     this.glLost = false;
     return true;
@@ -525,9 +540,7 @@ export class PreviewClient implements PreviewSource {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return true;
     } catch {
-      webgl2Usable = false;
-      this.teardownGL();
-      this.init2D(canvas);
+      this.fallBackTo2D();
       return false;
     }
   }
@@ -574,6 +587,7 @@ export interface PreviewSource {
   detach?(): void;
   onAspectChange(cb: (aspect: number) => void): void;
   onReconnect?(cb: () => void): void;
+  onCanvasReplaced?(cb: (canvas: HTMLCanvasElement) => void): void;
   connect(port: number, token: string): void;
   disconnect(): void;
 }

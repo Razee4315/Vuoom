@@ -78,17 +78,21 @@ export default function App() {
   // Workspace-level shortcuts: the palette, settings, and panel toggles.
   const onKey = (e: KeyboardEvent) => {
     if (!mod(e) || e.altKey) return;
+    // A hotkey being typed in Settings takes every chord, these included.
+    if ("hotkeyCapture" in document.documentElement.dataset) return;
+    // Each opens over the editor and closes itself, never on top of another dialog, a
+    // recording being set up or a loading veil.
     if (e.code === "KeyK" && !e.shiftKey) {
       e.preventDefault();
-      ed.setShowPalette(!ed.showPalette());
+      if (ed.showPalette() || !ed.keysTaken()) ed.setShowPalette(!ed.showPalette());
       return;
     }
     if (e.code === "Comma" && !e.shiftKey) {
       e.preventDefault();
-      ed.setSettingsTab(ed.settingsTab() ? null : "general");
+      if (ed.settingsTab() !== null || !ed.keysTaken()) ed.setSettingsTab(ed.settingsTab() ? null : "general");
       return;
     }
-    if (ed.isModal() || e.shiftKey) return;
+    if (ed.keysTaken() || e.shiftKey) return;
     const toggles: Record<string, () => void> = {
       Digit2: () => layout.inspectorOpen.set(!layout.inspectorOpen()),
       Digit3: () => layout.timelineOpen.set(!layout.timelineOpen()),
@@ -137,6 +141,9 @@ export default function App() {
             onClose={() => ed.setShowExport(false)}
             onStatus={ed.setStatus}
             onExported={ed.markExported}
+            revision={ed.exportRevision}
+            onExporting={ed.setExporting}
+            settle={ed.flushEdits}
           />
         </Suspense>
       </Show>

@@ -51,7 +51,13 @@ export function ExportDialog(props: {
   hasCaptions?: boolean;
   onClose: () => void;
   onStatus: (s: string) => void;
-  onExported: () => void;
+  /** Called with the `revision` taken when the export began. */
+  onExported: (rev: { clip: number; version: number }) => void;
+  revision: () => { clip: number; version: number };
+  /** Whether a file is being written right now. */
+  onExporting: (on: boolean) => void;
+  /** Wait for edits still on their way to the engine. */
+  settle: () => Promise<void>;
 }): JSX.Element {
   const [format, setFormat] = createSignal<ExportFormat>(prefs.exportFormat());
   const [preset, setPreset] = createSignal<"readme" | "hq" | "custom">("readme");
@@ -185,7 +191,7 @@ export function ExportDialog(props: {
     gen: number;
     cmd: "estimate_gif" | "estimate_webp";
     args: Record<string, unknown>;
-  }>();
+  }>({ edits: false });
   createEffect(() => {
     if (phase() !== "configure") return;
     const f = format();
@@ -321,11 +327,14 @@ export function ExportDialog(props: {
     }, { defer: true }),
   );
 
+  const budgetOk = () => budgetMb().trim() !== "" && Number(budgetMb()) >= 0.2;
   const fitToBudget = async () => {
     const mb = Number(budgetMb());
     const f = format();
-    if (!Number.isFinite(mb) || mb < 0.2 || (f !== "gif" && f !== "webp")) return;
+    if (!budgetOk() || (f !== "gif" && f !== "webp")) return;
     cancelFit();
+    // The engine runs one estimate at a time: a live one starting now would abort the search's.
+    cancelEstimate();
     const ctrl = new AbortController();
     fitAbort = ctrl;
     const snapFps = fps();
@@ -410,9 +419,12 @@ export function ExportDialog(props: {
       setStartedAt(Date.now());
       setNow(Date.now());
       setPhase("exporting");
+      setCancelling(false);
       setProgress(0);
       props.onStatus(t("Exporting {format}...", { format: label }));
       // The listener is registered INSIDE the guarded flow and always cleaned up.
+      await props.settle();
+      const revision = props.revision();
       const unlisten = await listen<{ done: number; total: number }>("export-progress", (p) => {
         setProgress(p.total > 0 ? p.done / p.total : 0);
       });
@@ -433,7 +445,7 @@ export function ExportDialog(props: {
         });
         setOutPath(path);
         setPhase("done");
-        props.onExported();
+        props.onExported(revision);
         props.onStatus(t("Exported {path}", { path }));
         toast(t("{format} exported", { format: label }), "success");
       } catch (e) {
@@ -459,7 +471,13 @@ export function ExportDialog(props: {
 
   // Abort an in-flight export. The backend loop bails at its next frame check, deletes the
   // partial file, and the invoke rejects with "export cancelled" (handled in doExport).
-  const cancelExport = () => void invoke("cancel_export").catch(() => undefined);
+  // Stopping takes a moment (the frame in hand is finished first), so say it was heard.
+  const [cancelling, setCancelling] = createSignal(false);
+  const cancelExport = () => {
+    if (cancelling()) return;
+    setCancelling(true);
+    void invoke("cancel_export").catch(() => setCancelling(false));
+  };
 
   const copyFile = async () => {
     try {
@@ -487,7 +505,10 @@ export function ExportDialog(props: {
       setCopied(t("Could not copy the path."));
     }
   };
-  const reveal = () => void revealItemInDir(outPath()).catch(() => undefined);
+  const reveal = () =>
+    void revealItemInDir(outPath()).catch(() =>
+      toast(t("That file isn't there any more. It may have been moved or deleted."), "error"),
+    );
 
   // Focus ownership across phase swaps: the dialog content is replaced wholesale, so
   // move focus to the phase heading (otherwise focus falls out to the page body).
@@ -500,15 +521,23 @@ export function ExportDialog(props: {
 
   const busy = () => phase() === "starting" || phase() === "exporting";
 
+  createEffect(() => props.onExporting(phase() === "exporting"));
+  onCleanup(() => props.onExporting(false));
+
   const pct = () => Math.round(progress() * 100);
   /** Save the captions as `<export name>.srt` beside the export: players pick that up. */
+  const [savingSrt, setSavingSrt] = createSignal(false);
   const saveSrt = async () => {
+    if (savingSrt()) return;
+    setSavingSrt(true);
     const path = `${outPath().replace(/\.[^.\\/]+$/, "")}.srt`;
     try {
       await invoke("export_srt", { path });
       setSrtSaved(path.split(/[\\/]/).pop() ?? path);
     } catch (e) {
       toast(friendlyError(e), "error");
+    } finally {
+      setSavingSrt(false);
     }
   };
   const sizeText = () =>
@@ -698,11 +727,13 @@ export function ExportDialog(props: {
                       <button
                         type="button"
                         class="btn sm export-fit-btn"
-                        disabled={Number(budgetMb()) < 0.2 || fitting()}
-                        data-tip={t("Find the largest width and quality that stay under the budget")}
-                        onClick={() => void fitToBudget()}
+                        disabled={!fitting() && !budgetOk()}
+                        data-tip={fitting() ? undefined : t("Find the largest width and quality that stay under the budget")}
+                        onClick={() => (fitting() ? cancelFit() : void fitToBudget())}
                       >
-                        {fitting() ? t("Fitting…") : t("Fit")}
+                        <Show when={fitting()} fallback={t("Fit")}>
+                          <span class="spinner sm" aria-hidden="true" /> {t("Cancel")}
+                        </Show>
                       </button>
                     </div>
                   </Show>
@@ -718,7 +749,13 @@ export function ExportDialog(props: {
             <button type="button" class="btn ghost" onClick={props.onClose}>
               {t("Cancel")}
             </button>
-            <button type="button" class="btn primary" onClick={() => void doExport()}>
+            <button
+              type="button"
+              class="btn primary"
+              disabled={outDur() <= 0}
+              data-tip={outDur() <= 0 ? t("Everything is cut out. Restore a section to export.") : undefined}
+              onClick={() => void doExport()}
+            >
               <Icon name="export" size={14} /> {t("Export {format}", { format: formatLabel() })}
             </button>
           </div>
@@ -753,8 +790,8 @@ export function ExportDialog(props: {
             <p class="muted small" role="status" aria-live="polite">
               {timeLeft(progress(), startedAt(), now()) || t("Rendering every frame with your zooms and annotations.")}
             </p>
-            <button type="button" class="btn ghost" onClick={cancelExport}>
-              {t("Cancel export")}
+            <button type="button" class="btn ghost" disabled={cancelling()} onClick={cancelExport}>
+              {cancelling() ? t("Cancelling…") : t("Cancel export")}
             </button>
           </div>
         </Show>
@@ -797,11 +834,11 @@ export function ExportDialog(props: {
                 {t("Copy path")}
               </button>
               <button type="button" class="btn" onClick={reveal}>
-                <Icon name="folder" size={14} /> {t("Show")}
+                <Icon name="folder" size={14} /> {t("Show in folder")}
               </button>
             </div>
             <Show when={props.hasCaptions}>
-              <button type="button" class="btn ghost" disabled={!!srtSaved()} onClick={() => void saveSrt()}>
+              <button type="button" class="btn ghost" disabled={!!srtSaved() || savingSrt()} onClick={() => void saveSrt()}>
                 <Icon name={srtSaved() ? "check" : "captions"} size={14} />{" "}
                 {srtSaved() ? t("Saved {path}", { path: srtSaved() }) : t("Save captions next to it (.srt)")}
               </button>

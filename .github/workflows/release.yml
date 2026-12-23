@@ -47,8 +47,24 @@ jobs:
           ref: main
           fetch-depth: 0 # full history: list tags + count commits since last tag
 
+      # Only what the checks passed on is released. Anything newer on main (but the website,
+      # which is no part of the app) has a run of its own coming, and that one releases it all.
+      - name: Check that main is still what was tested
+        id: tested
+        env:
+          CHECKED: ${{ github.sha }}
+        run: |
+          changed=$(git diff --name-only "$CHECKED" HEAD | grep -vE '^(website/|\.github/workflows/pages\.yml$)' || true)
+          if [ -n "$changed" ]; then
+            echo "main moved on since the checks ran; the newer push releases instead:"
+            echo "$changed"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check for changes and bump version
         id: bump
+        if: steps.tested.outputs.current == 'true'
         run: |
           # tauri.conf.json is the source of truth for the app version.
           CURRENT_VERSION=$(jq -r '.version' src-tauri/tauri.conf.json)
@@ -92,20 +108,11 @@ jobs:
             echo "version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           fi
 
-      # Both platforms build this exact commit, whatever lands on main meanwhile. Only the
-      # version bump may sit between it and the commit the checks passed on.
+      # Both platforms build this exact commit (what was tested and the version bump), whatever
+      # lands on main meanwhile.
       - name: Pin the commit to release
         id: commit
-        env:
-          CHECKED: ${{ github.sha }}
-        run: |
-          changed=$(git diff --name-only "$CHECKED" HEAD | grep -vxE 'Cargo.toml|package.json|src-tauri/tauri.conf.json' || true)
-          if [ -n "$changed" ]; then
-            echo "main moved on since the checks ran; the newer push releases instead:" >&2
-            echo "$changed" >&2
-            exit 1
-          fi
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   # ─── Job 2: build + upload (Windows + macOS) ──────────────────────────────
   #
@@ -197,6 +204,12 @@ jobs:
           # into a single unified latest.json; Job 3 (`publish`) promotes it live right after.
           releaseDraft: true
           prerelease: false
+
+      # The release is still a draft here: failing keeps it one.
+      - name: Check that it starts on a clean Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./packaging/check-runtime.ps1 -Exe target/release/vuoom.exe
 
   # ─── Job 3: publish live once both platforms finish ───────────────────────
   publish:

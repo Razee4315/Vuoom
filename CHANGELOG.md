@@ -7,6 +7,36 @@ All notable changes to Vuoom. Newest first. Full notes for every version are on
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from inside the app.
 
+## [2.9.0] - 2026-12-23
+
+### Added
+- **A Microsoft Store edition.** It installs beside the normal one and is updated by the Store. See `docs/20-Microsoft-Store.md`.
+- Vuoom says what it is doing while you wait: opening and saving projects, finding devices, starting a recording, making captions, exporting, cancelling and updating.
+- Closing Vuoom (or choosing Quit in the tray) with unsaved changes or a running export asks first.
+- A warning during the recording if the picture stops being saved, and a note afterwards if a microphone, the computer's sound or a camera dropped out part way.
+
+### Fixed
+- **Vuoom starts on a clean Windows.** It no longer needs Microsoft's Visual C++ package to be installed.
+- **Hidden areas stay hidden.** They are placed exactly where you draw them while zoomed in, keep their place when you crop or change the frame, and no longer smear at the edges with motion blur.
+- **Cut parts never flash up** at the edge of a cut in the exported video.
+- Undo, redo and delete act on what you picked: a zoom, cut or speed change is no longer mixed up with its neighbor, and a plain click no longer counts as an edit.
+- Arrows and groups keep their shape at the edge of the picture.
+- Choosing a crop no longer changes the project until you apply it, and crop presets are measured on the recording itself.
+- Automatic zooms follow the action inside a cropped picture. **Auto zooms from clicks** ignores your manual zooms, and a zoom can't be added past the end of the clip.
+- Recording a window that you move keeps clicks, zooms and the smooth pointer in place.
+- A display that was unplugged is never swapped for another one, and a source that can't be recorded says so right away instead of recording nothing.
+- Adding a take can no longer remove the clip it was added to, and its pointer matches the clip's. A recording never deletes more than the one earlier take it asked about.
+- Saving over a project keeps the earlier save until the new one is whole, wherever it is cut off.
+- Exports write to a temporary file of their own, so a cancelled or failed one never replaces or leaves behind a file. A graphics card reset stops the export with a message instead of black frames, and Vuoom picks up the new device by itself.
+- Text labels, step markers, curved arrows, outlines, key presses and the camera bubble are drawn in the exported video the way the editor shows them.
+- 1440p and 4K recordings shrink more evenly, so thin lines keep the same weight.
+
+### Changed
+- Crash recovery loses less: pauses, sound and pictures are written together as the recording goes, and a damaged end is dropped instead of the whole take.
+- Projects from other people are checked before they are opened: damaged or oversized files are refused, and pictures on a network are left out.
+- The diagnostics report leaves out file and folder names.
+- Less memory and work: mouse movement is recorded at most 250 times a second, the preview skips what the editor draws itself, and large pictures are limited before they are opened.
+
 ## [2.8.4] - 2026-12-13
 
 ### Changed

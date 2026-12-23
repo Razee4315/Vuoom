@@ -116,7 +116,7 @@ jobs:
 
       - name: Rust tests
         if: matrix.check == 'test'
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   # A Windows build to try by hand, for the ui/** branches.
   preview:
@@ -157,6 +157,10 @@ jobs:
           pnpm tauri build --no-bundle --config $cfg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node -e "const fs=require('fs'),p=require('path'),z=require('zlib');const w=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?w(p.join(d,e.name)):[p.join(d,e.name)]);let r=0,g=0;for(const f of w('dist')){const b=fs.readFileSync(f);r+=b.length;g+=z.gzipSync(b,{level:9}).length;}const exe=fs.statSync('target/release/vuoom.exe').size;console.log('packaged dist/:',r,'B raw /',g,'B gz | vuoom.exe:',exe,'B');"
+
+      - name: Check that it starts on a clean Windows
+        shell: pwsh
+        run: ./packaging/check-runtime.ps1 -Exe target/release/vuoom.exe
 
       - name: Upload Windows preview executable
         uses: actions/upload-artifact@v7

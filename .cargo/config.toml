@@ -1,3 +1,6 @@
 # Use rustc's bundled LLD linker on Windows MSVC for faster dev and release linking.
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld"
+# Build the C and C++ runtimes in. Captions (whisper.cpp) would otherwise need MSVCP140.dll,
+# which a clean Windows doesn't have: Vuoom would not even start there.
+rustflags = ["-C", "target-feature=+crt-static"]

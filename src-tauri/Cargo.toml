@@ -11,6 +11,11 @@ description = "Screen recordings that zoom where it matters — a free, native W
 name = "vuoom_lib"
 crate-type = ["rlib"]
 
+[features]
+# The Microsoft Store edition (see docs/20-Microsoft-Store.md): the Store updates it, so the
+# built-in updater is left out, and its files stay apart from a copy installed from GitHub.
+store = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -87,6 +92,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     # GetDiskFreeSpaceExW — free-space guard so a raw-BGRA stream can't silently fill the disk.
     "Win32_Storage_FileSystem",
+    # GetCurrentPackageFamilyName: where Windows really keeps the Store app's log folder.
+    "Win32_Storage_Packaging_Appx",
     # PrintWindow lives under Storage::Xps in windows-rs 0.62 (window backdrop grabs).
     "Win32_Storage_Xps",
 ] }

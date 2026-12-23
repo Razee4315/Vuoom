@@ -24,6 +24,9 @@ follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from ins
 - The last change in a window recording is kept when nothing moves after it, and a window that changes its size no longer stretches the picture.
 - The computer's sound is followed to headphones that are plugged in during a recording.
 - Colors are right when a fullscreen game is recorded with its display.
+- A microphone or camera that isn't plugged in any more is replaced by the default one, as the menu shows, instead of leaving the take without voice.
+- Recording again right after a long take starts on time, and works while an update downloads.
+- A right click no longer throws away the area you framed or picks a window.
 - A microphone or camera that Windows blocks says so, before the recording starts, and where to turn it on.
 - Long window titles and names like "CON" no longer make an export fail.
 - Saving under a new name gives the project that name. A recovered take no longer has the previous project's name.

@@ -94,7 +94,7 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
   const shown = () => live() ?? props.value;
 
   const onPointerDown = (e: PointerEvent) => {
-    if (props.disabled || editing()) return;
+    if (props.disabled || editing() || e.button !== 0) return;
     e.preventDefault();
     clearSettle();
     try {

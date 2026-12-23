@@ -109,6 +109,7 @@ export default function CropEditor(props: { lock: number | null; sourcePx: { w: 
     ed.setCropDraft(applyCropDelta(orig, hx, hy, p.x - drag.start.x, p.y - drag.start.y, props.lock, ed.frameAspect()));
   };
   const onDown = (hx: number, hy: number) => (e: PointerEvent) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     frameCrop.cancel();

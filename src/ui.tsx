@@ -2,7 +2,7 @@
 // Actions, segmented controls, switches, sliders, sections, fields, roving focus helpers,
 // banners, empty states, choice cards, swatch groups, menus, tooltips, toasts.
 
-import { createEffect, createSignal, For, Index, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { t } from "./i18n";
 import { Icon, type IconName } from "./icons";
@@ -90,18 +90,21 @@ export function Seg<T extends string | number>(props: {
   full?: boolean;
   label?: string;
 }): JSX.Element {
-  const idx = () => Math.max(0, props.options.findIndex((o) => o.value === props.value));
+  // Read once per change: the labels can be elements, and every look at the prop itself would
+  // build them again (from a key handler, outside of anything that ever releases them).
+  const options = createMemo(() => props.options);
+  const idx = () => Math.max(0, options().findIndex((o) => o.value === props.value));
   return (
     // biome-ignore lint/a11y/useSemanticElements: a fieldset can't lay out as this control.
     <div
       class={`seg ${props.class ?? ""}`}
       classList={{ disabled: !!props.disabled, full: !!props.full }}
-      style={{ "--n": props.options.length, "--i": idx() }}
+      style={{ "--n": options().length, "--i": idx() }}
       role="group"
       aria-label={props.label}
       onKeyDown={(e) => {
-        if (props.disabled || props.options.length === 0) return;
-        const n = props.options.length;
+        const n = options().length;
+        if (props.disabled || n === 0) return;
         let nextIdx: number | null = null;
         const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
         if (step !== undefined) nextIdx = (idx() + step + n) % n;
@@ -110,12 +113,12 @@ export function Seg<T extends string | number>(props: {
         if (nextIdx === null) return;
         e.preventDefault();
         const container = e.currentTarget;
-        props.onChange(props.options[nextIdx].value);
+        props.onChange(options()[nextIdx].value);
         queueMicrotask(() => container.querySelector<HTMLElement>(".seg-btn.on")?.focus());
       }}
     >
       <span class="seg-thumb" aria-hidden="true" />
-      <For each={props.options}>
+      <For each={options()}>
         {(o, i) => (
           <button
             type="button"

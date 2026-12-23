@@ -955,11 +955,12 @@ export function createEditor() {
   };
   /** The release that has been downloaded already, for when installing it was put off. */
   let downloaded: Update | null = null;
+  /** The installer is about to end Vuoom: too late to start anything. */
+  let restarting = false;
   const runUpdate = async () => {
     const f = updateFlow();
     if (f.step !== "ready") return;
     const u = f.update;
-    if (recordStep() !== "idle" || busy() !== null) return;
     setUpdateFlow({ step: "installing", update: u });
     setUpdateProgress(null);
     try {
@@ -983,9 +984,10 @@ export function createEditor() {
         });
         downloaded = u;
       }
-      // Installing ends Vuoom on the spot, and the editor stayed open while the update came
-      // down: only now is it known what would be lost (edits, an export that is running).
-      if (busy() !== null || !(await readyToLeave())) {
+      // Installing ends Vuoom on the spot, and everything went on working while the update
+      // came down: only now is it known what would be lost (edits, an export, a recording).
+      restarting = recordStep() === "idle" && busy() === null && (await readyToLeave());
+      if (!restarting) {
         setUpdateFlow({ step: "ready", update: u });
         setStatus(t("The update is ready. Press Update when you want to install it."));
         return;
@@ -998,6 +1000,7 @@ export function createEditor() {
       await u.install();
       await relaunch();
     } catch (e) {
+      restarting = false;
       setUpdateFlow({ step: "ready", update: u });
       fail(t("Update failed"), e);
     } finally {
@@ -3237,7 +3240,7 @@ export function createEditor() {
 
   const startRecord = async (mode: RecordMode = recordMode(), add = false) => {
     // One flow at a time: a double click, a held shortcut or a second menu pick is ignored.
-    if (recordStep() !== "idle" || updating() || busy() !== null) return;
+    if (recordStep() !== "idle" || restarting || busy() !== null) return;
     stopPlayback();
     setRecordFlow(PENDING);
     try {

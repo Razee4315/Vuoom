@@ -599,7 +599,7 @@ export default function RecordOverlay(props: {
   };
 
   const onDown = (e: PointerEvent) => {
-    if (phase() !== "select" || preset().ratio === "full" || props.target?.kind === "window") return;
+    if (e.button !== 0 || phase() !== "select" || preset().ratio === "full" || props.target?.kind === "window") return;
     touched = true;
     cancelMoveFrame();
     dragMoved = false;

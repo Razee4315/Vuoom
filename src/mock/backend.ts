@@ -482,7 +482,8 @@ function mockUpdateText(m: typeof mockEngine, a: Record<string, unknown>) {
 //    (e.g. `&slow=set_region:800` holds the record overlay in "Preparing…").
 //  - `&fail=cmd:message,cmd2` makes those commands fail with that message (or "mock failure"),
 //    to see what the interface says. `window.__vuoomMockFail` is the same map, to change later.
-//  - `window.__vuoomMockLog` lists every command called, in order, for a run to assert on.
+//  - `window.__vuoomMockLog` lists every command called, in order, for a run to assert on, and
+//    `window.__vuoomMockCalls` the last few hundred with what they were called with.
 const SLOW = new Map(
   (params.get("slow") ?? "")
     .split(",")
@@ -500,10 +501,14 @@ const FAIL = new Map(
     }),
 );
 (window as unknown as { __vuoomMockFail: Map<string, string> }).__vuoomMockFail = FAIL;
+const CALLS: [string, Record<string, unknown>][] = [];
+(window as unknown as { __vuoomMockCalls: typeof CALLS }).__vuoomMockCalls = CALLS;
 const LOG: string[] = [];
 (window as unknown as { __vuoomMockLog: string[] }).__vuoomMockLog = LOG;
 function handleLogged(cmd: string, a: Record<string, unknown>): unknown {
   LOG.push(cmd);
+  CALLS.push([cmd, a]);
+  if (CALLS.length > 300) CALLS.shift();
   // The engine rejects with a plain string, not an Error.
   const run = () => {
     if (FAIL.has(cmd)) return Promise.reject(FAIL.get(cmd));

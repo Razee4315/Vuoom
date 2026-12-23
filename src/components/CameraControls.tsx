@@ -3,11 +3,12 @@
 // user frames the shot (the same camera then records without reopening).
 import { createEffect, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { invoke } from "../bridge";
+import { deviceBlocked, friendlyError } from "../format";
 import { t } from "../i18n";
 import { Icon } from "../icons";
 import { prefs } from "../prefs";
 import type { CameraDevice } from "../types";
-import { Menu, type MenuItem } from "../ui";
+import { Menu, type MenuItem, toast } from "../ui";
 
 /** How often the live bubble asks for a new frame (ms). */
 const FRAME_POLL_MS = 66;
@@ -55,11 +56,19 @@ export function createCameras() {
 
 let cameraChoicePending: Promise<void> = Promise.resolve();
 
+/** The camera to open: the chosen one, or while that isn't plugged in the first one (`null`),
+ *  which is also what the menu shows then. */
+const wantedCamera = (): string | null => {
+  const id = prefs.cameraDevice();
+  const known = cameras();
+  return known.length > 0 && !known.some((c) => c.id === id) ? null : id;
+};
+
 /** Hand the camera preference to the engine for the next recording. */
 export function pushCameraChoice(): Promise<void> {
   const p = invoke("set_capture_camera", {
     on: prefs.recordCamera(),
-    device: prefs.cameraDevice(),
+    device: wantedCamera(),
   })
     .then(() => undefined)
     .catch(() => undefined);
@@ -154,7 +163,7 @@ export function useCameraPreview(on: () => boolean) {
   document.addEventListener("visibilitychange", onVisibility);
   createEffect(() => {
     const active = on();
-    const choice = { on: prefs.recordCamera(), device: prefs.cameraDevice() };
+    const choice = { on: prefs.recordCamera(), device: wantedCamera() };
     void attempt();
     const g = ++gen;
     polling = false;
@@ -184,8 +193,11 @@ export function useCameraPreview(on: () => boolean) {
           }
         }, CAMERA_FIRST_FRAME_TIMEOUT_MS);
       })
-      .catch(() => {
-        if (g === gen) setStarting(false);
+      .catch((e) => {
+        if (g !== gen) return;
+        setStarting(false);
+        // The overlay says that there is no camera; Windows' privacy setting is worth naming.
+        if (deviceBlocked(e)) toast(friendlyError(`camera: ${String(e)}`), "error", 9000);
       });
   });
   onCleanup(() => {

@@ -67,8 +67,9 @@ const FRIENDLY: [string, () => string][] = [
 
 /// Why a microphone or a camera couldn't be used. "Access is denied" is Windows' privacy
 /// setting here, not a folder that can't be written to.
-const deviceWhy = (why: string, setting: () => string) =>
-  /Access is denied|0x80070005/i.test(why) ? setting() : friendlyError(why);
+const deviceWhy = (why: string, setting: () => string) => (deviceBlocked(why) ? setting() : friendlyError(why));
+/// Whether an error from a microphone or a camera means that Windows doesn't allow it.
+export const deviceBlocked = (e: unknown) => /Access is denied|0x80070005/i.test(String(e));
 const micSetting = () =>
   t("Windows doesn't let Vuoom use the microphone, turn it on for desktop apps in Settings > Privacy & security > Microphone");
 const cameraSetting = () =>

@@ -9,17 +9,23 @@ import { type MenuItem, openContextMenu } from "../ui";
 const selectionTitle = (ed: Editor) =>
   ed.selCount() > 1 ? t("{count} selected", { count: ed.selCount() }) : ed.inspTitle();
 
+/** What can be done to the selection. For several at once: only what works on all of them. */
 function annotationItems(ed: Editor): MenuItem[] {
-  return [
-    { label: t("Duplicate"), icon: "duplicate", kbd: "Ctrl+D", onSelect: () => void ed.duplicateSelected() },
-    { label: t("Copy"), icon: "copy", kbd: "Ctrl+C", onSelect: () => void ed.copySelected() },
+  const several = ed.selCount() > 1;
+  const stacking: MenuItem[] = [
     { separator: true },
     { label: t("Bring forward"), icon: "bringForward", kbd: "Ctrl+]", onSelect: () => void ed.reorderSelected("forward") },
     { label: t("Send backward"), icon: "sendBackward", kbd: "Ctrl+[", onSelect: () => void ed.reorderSelected("backward") },
     { label: t("Bring to front"), onSelect: () => void ed.reorderSelected("front") },
     { label: t("Send to back"), onSelect: () => void ed.reorderSelected("back") },
+  ];
+  return [
+    { label: t("Duplicate"), icon: "duplicate", kbd: "Ctrl+D", onSelect: () => void ed.duplicateSelected() },
+    { label: t("Copy"), icon: "copy", kbd: "Ctrl+C", onSelect: () => void ed.copySelected() },
+    ...(several ? [] : stacking),
     { separator: true },
     { label: t("Show from playhead"), icon: "timer", onSelect: () => {
+      if (several) return ed.moveMultiToPlayhead();
       const r = ed.selectedRange();
       if (r) ed.editRange(ed.playhead(), Math.min(ed.duration(), ed.playhead() + (r.end - r.start)));
     } },

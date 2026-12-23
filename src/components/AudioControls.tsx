@@ -48,11 +48,19 @@ export function createAudioDevices() {
   return devices;
 }
 
+/** The microphone to open: the chosen one, or while that isn't plugged in the default one
+ *  (`null`), which is also what the menu shows then. */
+const wantedMic = (): string | null => {
+  const id = prefs.micDevice();
+  const known = devices().inputs;
+  return known.length > 0 && !known.some((d) => d.id === id) ? null : id;
+};
+
 /** Hand the current audio preferences to the engine for the next recording. */
 export function pushAudioChoice(): void {
   void invoke("set_capture_audio", {
     mic: prefs.recordMic(),
-    micDevice: prefs.micDevice(),
+    micDevice: wantedMic(),
     system: prefs.recordSystem(),
   }).catch(() => undefined);
 }
@@ -194,7 +202,7 @@ export function createLevels(active: () => boolean) {
 export function useMicCheck(on: () => boolean): void {
   createEffect(() => {
     const active = on();
-    const device = prefs.micDevice();
+    const device = wantedMic();
     void invoke("set_mic_check", { on: active, device }).catch((e) => {
       // Said while there is still time to do something about it, not after a silent take.
       if (active) toast(friendlyError(`audio: ${String(e)}`), "error", 9000);

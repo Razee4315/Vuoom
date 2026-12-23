@@ -280,7 +280,7 @@ export default function Titlebar() {
       >
         <Icon name="search" size={14} />
         <span>{t("Search actions")}</span>
-        <kbd aria-hidden="true">{isMac ? keyText("Ctrl+K") : "Ctrl K"}</kbd>
+        <kbd>{isMac ? keyText("Ctrl+K") : "Ctrl K"}</kbd>
       </button>
 
       <Show when={ed.hasClip()}>

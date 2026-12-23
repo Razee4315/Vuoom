@@ -1439,12 +1439,17 @@ impl Session {
     /// bytes in source time, for the editor's waveform and preview playback. Cleaning a
     /// long take can take seconds the first time; the result is cached.
     pub fn audio_track_wav(&self, kind: AudioKind) -> Result<Vec<u8>, String> {
-        let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        // Only to look up where the clip is, and not while its sound is cleaned up: that takes
+        // seconds for a long take, and a recording started right after it would begin that
+        // much later than its countdown said. If the clip goes away meanwhile, reading it
+        // fails, and nobody is waiting for the answer any more.
+        let storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let (project, dir) = self
             .edited
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .backing()?;
+        drop(storage);
         let track = project
             .audio
             .iter()
@@ -3954,11 +3959,15 @@ impl Session {
         progress: impl FnMut(i32) + 'static,
         job: CaptionJob,
     ) -> Result<Vec<Caption>, String> {
-        let pcm = {
+        let still_open = || {
             let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-            job.check(&self.edited.lock().unwrap_or_else(|e| e.into_inner()))?;
-            crate::audio::track_pcm(&job.dir, &job.track)?
+            job.check(&self.edited.lock().unwrap_or_else(|e| e.into_inner()))
         };
+        still_open()?;
+        // Without the lock, like the preview's sound: cleaning it up can take a while.
+        let pcm = crate::audio::track_pcm(&job.dir, &job.track);
+        still_open()?;
+        let pcm = pcm?;
         let audio = vuoom_captions::to_16k_mono(&pcm);
         drop(pcm);
         let language = language.filter(|l| !l.is_empty() && l != "auto");

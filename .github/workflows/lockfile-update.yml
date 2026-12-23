@@ -2,8 +2,8 @@ name: Lockfile update
 
 # Maintenance task for when a `cargo-deny` advisory (or a fresh patch release) calls for
 # bumping a locked crate and there is no local Rust toolchain at hand. Runs
-# `cargo update <packages>` and commits the updated Cargo.lock to a branch, which
-# re-runs CI on any open PR for that branch.
+# `cargo update <packages>` and commits the updated Cargo.lock to a branch. A push made with
+# the workflow's own token doesn't start CI: run it on the branch from the Actions tab.
 #
 # Trigger from the Actions tab (or `gh workflow run lockfile-update`), then merge the
 # resulting commit. Never run this blindly for a major bump: `-p` only updates within the
@@ -39,13 +39,24 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
+      # The input reaches the shell as data, never as part of the script.
       - name: Update locked packages
-        run: cargo update ${{ github.event.inputs.packages }}
+        shell: bash
+        env:
+          PACKAGES: ${{ github.event.inputs.packages }}
+        run: |
+          read -ra names <<< "$PACKAGES"
+          for name in "${names[@]}"; do
+            [[ "$name" =~ ^[A-Za-z0-9_-]+(@[0-9A-Za-z.+-]+)?$ ]] || { echo "not a crate name: $name" >&2; exit 1; }
+          done
+          cargo update "${names[@]}"
 
       - name: Show the lockfile diff
         run: git --no-pager diff -- Cargo.lock
 
       - name: Commit and push the updated lockfile
+        env:
+          PACKAGES: ${{ github.event.inputs.packages }}
         run: |
           git config user.name "vuoom-ci"
           git config user.email "vuoom-ci@users.noreply.github.com"
@@ -53,7 +64,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "Cargo.lock unchanged - nothing to commit."
           else
-            git commit -m "chore(deps): cargo update ${{ github.event.inputs.packages }}"
+            git commit -m "chore(deps): cargo update $PACKAGES"
             git push
           fi
         shell: bash

@@ -448,6 +448,9 @@ struct Edited {
     /// Counts every change to the project, and what it stood at when it was last saved.
     edits: u64,
     saved_edits: u64,
+    /// The clip is a copy of a project opened from its own folder, whose unsaved edits are
+    /// kept for recovery. The sample has none worth keeping, and a take is kept anyway.
+    opened: bool,
 }
 
 impl Edited {
@@ -1441,8 +1444,8 @@ impl Session {
     pub fn audio_track_wav(&self, kind: AudioKind) -> Result<Vec<u8>, String> {
         // Only to look up where the clip is, and not while its sound is cleaned up: that takes
         // seconds for a long take, and a recording started right after it would begin that
-        // much later than its countdown said. If the clip goes away meanwhile, reading it
-        // fails, and nobody is waiting for the answer any more.
+        // much later than its countdown said. If the clip goes away meanwhile, nobody is
+        // waiting for the answer any more, and it isn't written where another clip is by then.
         let storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let (project, dir) = self
             .edited
@@ -2388,7 +2391,7 @@ impl Session {
         self.require_idle()?;
         use crate::sample::{self, FPS, HEIGHT, SECONDS, WIDTH};
         // Build in an unused scratch store so even retrying the sample is safe.
-        let dir = self.scratch_for_open();
+        let dir = self.scratch_for_open()?;
         let mut writer = FrameWriter::create(dir.clone())?;
         let start_qpc = self.clock.now();
         let tick = self.clock.freq() as f64 / f64::from(FPS);
@@ -5212,11 +5215,11 @@ impl Session {
     /// The scratch dir an open copies into: the one the current clip isn't reading from,
     /// emptied. Opening never writes where the current clip lives, so a failed open leaves
     /// it playable.
-    fn scratch_for_open(&self) -> PathBuf {
+    fn scratch_for_open(&self) -> Result<PathBuf, String> {
         let current = self.current_dir();
         let target = frame_store::free_scratch_dir(current.as_deref());
-        let _ = std::fs::remove_dir_all(&target);
-        target
+        frame_store::empty_scratch(&target).map_err(|_| RECORDING_DRIVE_ERROR)?;
+        Ok(target)
     }
 
     /// Open a bundle whose frames are a compressed store (see [`Self::save_bundle`]): one
@@ -5240,7 +5243,7 @@ impl Session {
                 "Only {readable} of {total} frames could be read, the end is missing."
             ));
         }
-        let target = self.scratch_for_open();
+        let target = self.scratch_for_open()?;
         if let Some(free) = frame_store::free_space_bytes(&target) {
             let need = frame_store::dir_size(bundle_dir);
             bundle::check_space(free, need, "open this project")?;
@@ -5296,7 +5299,7 @@ impl Session {
 
         // Decode into a scratch store, NOT a rotated recording session, so opening a bundle
         // never buries the last recording's recoverable take. One frame in memory at a time.
-        let target = self.scratch_for_open();
+        let target = self.scratch_for_open()?;
         let mut writer = FrameWriter::create(target.clone())?;
         let mut skipped = 0;
         for fi in &index {
@@ -5367,6 +5370,7 @@ impl Session {
             warning: None,
         };
         self.install_edited(store, project, track, base, dir.clone());
+        self.edited.lock().unwrap_or_else(|e| e.into_inner()).opened = true;
         // The previous clip's file handles went with it: drop its scratch copy (gigabytes).
         if let Some(prev) = previous.filter(|p| *p != dir && frame_store::is_scratch(p)) {
             let _ = std::fs::remove_dir_all(prev);
@@ -5381,7 +5385,8 @@ impl Session {
         let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let ((project, dir), unsaved) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-            (edited.backing()?, edited.edits != edited.saved_edits)
+            let unsaved = edited.opened && edited.edits != edited.saved_edits;
+            (edited.backing()?, unsaved)
         };
         save_manifest(&dir, &project)?;
         if unsaved {
@@ -5390,10 +5395,14 @@ impl Session {
         Ok(())
     }
 
-    /// The user chose not to save an opened project's edits: don't offer them again.
+    /// The user chose not to save an opened project's edits: don't offer them again, not even
+    /// after a backup of them that is running now or still to come.
     pub fn forget_edits(&self) {
-        if let Some(dir) = self.current_dir() {
-            frame_store::clear_edited(&dir);
+        let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
+        edited.saved_edits = edited.edits;
+        if let Some(dir) = &edited.dir {
+            frame_store::clear_edited(dir);
         }
     }
 

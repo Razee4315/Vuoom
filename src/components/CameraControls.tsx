@@ -1,7 +1,7 @@
 // Webcam controls shared by Home, the record HUD and Settings: the camera list, the choice
 // pushed to the engine, the menu that picks a camera, and the live bubble shown while the
 // user frames the shot (the same camera then records without reopening).
-import { createEffect, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { invoke } from "../bridge";
 import { deviceBlocked, friendlyError } from "../format";
 import { t } from "../i18n";
@@ -161,9 +161,11 @@ export function useCameraPreview(on: () => boolean) {
     else if (polling) schedule(gen);
   };
   document.addEventListener("visibilitychange", onVisibility);
+  // Only another camera is a reason to open one again, not a list that was read afresh.
+  const device = createMemo(wantedCamera);
   createEffect(() => {
     const active = on();
-    const choice = { on: prefs.recordCamera(), device: wantedCamera() };
+    const choice = { on: prefs.recordCamera(), device: device() };
     void attempt();
     const g = ++gen;
     polling = false;

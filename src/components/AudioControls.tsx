@@ -1,7 +1,7 @@
 // Recording audio controls shared by Home, the record HUD, Settings and the live panel:
 // the device list, the choice pushed to the engine, a live input meter, and the menu that
 // picks a microphone and system sound.
-import { createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { invoke } from "../bridge";
 import { friendlyError } from "../format";
 import { t } from "../i18n";
@@ -200,9 +200,13 @@ export function createLevels(active: () => boolean) {
 
 /** Run the engine's microphone check (a meter before recording) while `on()` is true. */
 export function useMicCheck(on: () => boolean): void {
+  const mic = createMemo(wantedMic);
   createEffect(() => {
     const active = on();
-    const device = wantedMic();
+    const device = mic();
+    // The take has to use the microphone the meter shows: the list may have changed (one was
+    // plugged in or taken out) since the choice was handed over.
+    if (active) untrack(pushAudioChoice);
     void invoke("set_mic_check", { on: active, device }).catch((e) => {
       // Said while there is still time to do something about it, not after a silent take.
       if (active) toast(friendlyError(`audio: ${String(e)}`), "error", 9000);

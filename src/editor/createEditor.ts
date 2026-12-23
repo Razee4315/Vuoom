@@ -1192,7 +1192,7 @@ export function createEditor() {
   const addMoment = (): number => {
     const end = tEnd();
     const back = Math.max(tStart(), end - 1);
-    if (end - playhead() < 0.3 && back < playhead()) scrub(back);
+    if (Math.abs(end - playhead()) < 0.05 && back < playhead()) scrub(back);
     return playhead();
   };
   // Whenever the stage grows OR shrinks (panel resize, window resize, Fit <-> 100%, DPR swap)
@@ -3900,7 +3900,7 @@ export function createEditor() {
   const addSpeedAtPlayhead = async () => {
     if (!hasClip()) return;
     try {
-      const start = Math.min(addMoment(), Math.max(0, duration() - 0.5));
+      const start = Math.min(playhead(), Math.max(0, duration() - 0.5));
       const end = Math.min(start + 2, duration());
       const before = speed();
       const list = await invoke<SpeedRegion[]>("add_speed", {
@@ -3956,7 +3956,7 @@ export function createEditor() {
   const addCutAtPlayhead = async () => {
     if (!hasClip()) return;
     try {
-      const start = Math.min(addMoment(), Math.max(0, duration() - 0.2));
+      const start = Math.min(playhead(), Math.max(0, duration() - 0.2));
       const end = Math.min(start + 1, duration());
       const before = cuts();
       const list = await invoke<Trim[]>("add_cut", { start, end });
@@ -5422,6 +5422,12 @@ export function createEditor() {
   /** Write the project to `dir`. `named`: the user typed that folder's name, so it is the
    *  project's name now too. */
   const writeProject = async (dir: string, named: boolean) => {
+    const rename = (name: string) => {
+      setProjectName(name);
+      // Part of saving, not an edit to undo.
+      return invoke("set_project_name", { name, quiet: true }).catch(() => undefined);
+    };
+    let undoRename = () => {};
     setSaving(true);
     setStatus(t("Saving project…"), "busy");
     try {
@@ -5435,11 +5441,15 @@ export function createEditor() {
       const currentName = projectName().trim();
       const effectiveName = named || !currentName || currentName === t("Untitled") ? folderStem : currentName;
       if (effectiveName !== currentName) {
-        setProjectName(effectiveName);
-        // Part of saving, not an edit to undo.
-        await invoke("set_project_name", { name: effectiveName, quiet: true }).catch(() => undefined);
+        const before = projectName();
+        // Not over another clip opened meanwhile, or another name given to this one.
+        undoRename = () => {
+          if (clipId() === savedClip && projectName() === effectiveName) void rename(before);
+        };
+        await rename(effectiveName);
       }
       await invoke("save_project_bundle", { dir });
+      undoRename = () => {};
       // Another clip may have been opened while this one was being written: that one keeps
       // its own folder and unsaved edits.
       if (clipId() === savedClip) {
@@ -5450,6 +5460,8 @@ export function createEditor() {
       setStatus(t("Saved {dir}", { dir }));
       toast(t("Project saved"), "success");
     } catch (e) {
+      // Nothing was saved under the new name, so the project still has its old one.
+      undoRename();
       fail(t("Save failed"), e);
     } finally {
       setSaving(false);

@@ -539,7 +539,9 @@ export function ExportDialog(props: {
     setSavingSrt(true);
     const stem = outPath().replace(/\.[^.\\/]+$/, "");
     const path = `${stem}.srt`;
-    const [dir, name] = [stem.replace(/[\\/][^\\/]*$/, ""), baseName(stem)];
+    // With its last separator: "E:" alone is not the top of that drive.
+    const name = baseName(stem);
+    const dir = stem.slice(0, stem.length - name.length);
     try {
       // It has to have the video's name for players to find it, so an earlier file (perhaps
       // corrected by hand) is only replaced after asking.

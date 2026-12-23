@@ -724,6 +724,8 @@ pub(crate) fn run(
         spans: Vec::new(),
     };
     let mut retries = 0;
+    // How many times in a row the user's desktop wasn't there to reopen.
+    let mut away = 0_u32;
     while !stop.load(Ordering::Relaxed) {
         let Some(api) = dup.as_mut() else {
             if retries >= REOPEN_TRIES {
@@ -735,14 +737,20 @@ pub(crate) fn run(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            // Behind the lock screen it can't work, however often it is tried. Ending the take
+            // there would cost everything recorded after the user is back. Each try sets up the
+            // graphics device again, so while it's up (all night, perhaps) few are made.
+            let showing = desktop_showing();
+            away = if showing { 0 } else { away + 1 };
+            if !showing && away % 16 != 1 {
+                continue;
+            }
             let now = match &name {
                 Some(name) => find(name),
                 None => Some(monitor),
             };
             dup = now.and_then(|m| open(m).ok());
-            // Behind the lock screen it can't work, however often it is tried. Ending the take
-            // there would cost everything recorded after the user is back.
-            if dup.is_some() || desktop_showing() {
+            if dup.is_some() || showing {
                 retries += 1;
             }
             continue;

@@ -110,6 +110,36 @@ fn is_anchor(e: &InputEvent) -> bool {
     )
 }
 
+/// Matched button holds for one sorted event log. Rebuild when the log changes.
+#[derive(Debug, Default)]
+pub struct DragIndex(Vec<(f64, f64)>);
+
+impl DragIndex {
+    #[must_use]
+    pub fn new(events: &[InputEvent]) -> Self {
+        let mut spans = Vec::new();
+        let mut down = None;
+        for e in events {
+            match *e {
+                InputEvent::Click { t, .. } | InputEvent::DragStart { t, .. } => down = Some(t),
+                InputEvent::DragEnd { t, .. } => {
+                    if let Some(start) = down.take() {
+                        spans.push((start, t));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self(spans)
+    }
+
+    fn active(&self, t: f64) -> Option<(f64, f64)> {
+        let i = self.0.partition_point(|&(start, _)| start <= t);
+        let span = self.0[i.checked_sub(1)?];
+        (t < span.1).then_some(span)
+    }
+}
+
 /// Active button-hold span containing `t`: `Some((down_t, up_t))` when a `Click` or
 /// `DragStart` at or before `t` has a matching `DragEnd` at or after `t` (with no earlier
 /// release in between).
@@ -207,13 +237,26 @@ pub fn raw_pos(events: &[InputEvent], t: f64) -> Option<DVec2> {
 /// lag or cut corners while dragging an item.
 #[must_use]
 pub fn smooth_pos(events: &[InputEvent], t: f64, sigma: f64) -> Option<DVec2> {
-    if sigma <= 1e-4 {
-        return raw_pos(events, t);
-    }
+    smooth_pos_indexed(events, t, sigma, None)
+}
+
+pub(crate) fn smooth_pos_indexed(
+    events: &[InputEvent],
+    t: f64,
+    sigma: f64,
+    index: Option<&DragIndex>,
+) -> Option<DVec2> {
+    let drag = match index {
+        Some(index) => index.active(t),
+        None => active_drag_span(events, t),
+    };
     // During an active drag (between button-down and button-up), follow the raw interpolated
     // path directly so the cursor stays glued pixel-for-pixel to whatever is being dragged.
-    if active_drag_span(events, t).is_some() {
+    if drag.is_some() {
         return raw_pos_with_gap(events, t, DRAG_MOTION_GAP);
+    }
+    if sigma <= 1e-4 {
+        return raw_pos_with_gap(events, t, MOTION_GAP);
     }
     let (prev_anchor, next_anchor) = surrounding_anchors(events, t, sigma * 2.0 + 0.05);
     // Taper sigma smoothly to zero at every click / drag boundary so button-down and
@@ -554,6 +597,34 @@ mod tests {
         assert!((p.y - 0.5).abs() < 0.003, "{p}");
         // Zero sigma is the raw path.
         assert_eq!(smooth_pos(&ev, 0.5, 0.0), raw_pos(&ev, 0.5));
+    }
+
+    #[test]
+    fn indexed_drags_match_the_log_at_button_boundaries() {
+        let pos = DVec2::ZERO;
+        let events = [
+            E::Click {
+                t: 0.0,
+                pos,
+                button: MouseButton::Left,
+            },
+            E::DragStart { t: 0.1, pos },
+            mv(0.2, 0.2, 0.0),
+            E::DragEnd { t: 0.3, pos },
+            E::DragStart { t: 0.3, pos },
+            E::DragEnd { t: 0.4, pos },
+            E::DragStart { t: 0.5, pos },
+        ];
+        let index = DragIndex::new(&events);
+        for t in [-0.1, 0.0, 0.1, 0.15, 0.3, 0.4, 0.5, 1.0] {
+            assert_eq!(index.active(t), active_drag_span(&events, t));
+            for sigma in [0.0, 0.05] {
+                assert_eq!(
+                    smooth_pos_indexed(&events, t, sigma, Some(&index)),
+                    smooth_pos(&events, t, sigma)
+                );
+            }
+        }
     }
 
     #[test]

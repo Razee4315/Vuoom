@@ -4,7 +4,7 @@
 //! camera, computes the framed layout, and resolves every annotation's pixel geometry and
 //! current fade opacity. Pure and unit-tested; the compositor just consumes a [`Scene`].
 
-use crate::cursor::{idle_opacity, press_at, smooth_pos};
+use crate::cursor::{idle_opacity, press_at, smooth_pos_indexed, DragIndex};
 use crate::layout::{compute_layout, CompositeLayout, NormRect, PxRect};
 use vuoom_project::{
     caption_at, pointer_shape_at, ArrowAnnotation, ArrowStyle, CameraOverlay, CaptionPosition,
@@ -26,6 +26,8 @@ pub struct ResolvedText {
     pub italic: bool,
     /// Font family name; empty = the default sans-serif.
     pub font: String,
+    /// Index of the disc or plate the compositor fits to the shaped text.
+    pub backing: Option<usize>,
 }
 
 /// An arrow resolved to output pixels.
@@ -206,9 +208,12 @@ pub struct ResolvedCamera {
 /// `oh`, for source time `t`.
 fn place_camera(o: CameraOverlay, dst: PxRect, oh: f64, t: f64) -> ResolvedCamera {
     let o = o.clamped();
-    let h = f64::from(o.size) * oh;
-    let w = h * o.shape.aspect();
-    let m = CameraOverlay::MARGIN * oh;
+    let m = (CameraOverlay::MARGIN * oh).min(dst.w.min(dst.h) * 0.25);
+    let aspect = o.shape.aspect();
+    let h = (f64::from(o.size) * oh)
+        .min(dst.h - 2.0 * m)
+        .min((dst.w - 2.0 * m) / aspect);
+    let w = h * aspect;
     let left = matches!(o.corner, Corner::TopLeft | Corner::BottomLeft);
     let top = matches!(o.corner, Corner::TopLeft | Corner::TopRight);
     ResolvedCamera {
@@ -500,6 +505,71 @@ fn arrow_ctrl(a: &ArrowAnnotation, ow: f64, oh: f64) -> Option<[f64; 2]> {
     Some([(fx + tx) / 2.0 - dy * bow, (fy + ty) / 2.0 + dx * bow])
 }
 
+/// A Hide mask's unclipped transform from the resting picture to the current view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MaskView {
+    pub sx: f64,
+    pub sy: f64,
+    pub ox: f64,
+    pub oy: f64,
+}
+
+impl MaskView {
+    fn pixels(whole: &CompositeLayout, now: &CompositeLayout) -> Self {
+        let (wd, ws) = (whole.dst_rect, whole.src_rect);
+        let (nd, ns) = (now.dst_rect, now.src_rect);
+        let kx = nd.w / ns.w.max(1e-9);
+        let ky = nd.h / ns.h.max(1e-9);
+        let sx = ws.w * kx / wd.w.max(1e-9);
+        let sy = ws.h * ky / wd.h.max(1e-9);
+        Self {
+            sx,
+            sy,
+            ox: nd.x + (ws.x - ns.x) * kx - wd.x * sx,
+            oy: nd.y + (ws.y - ns.y) * ky - wd.y * sy,
+        }
+    }
+
+    #[must_use]
+    pub fn to_visible(&self, [x, y, w, h]: [f64; 4]) -> [f64; 4] {
+        [
+            x * self.sx + self.ox,
+            y * self.sy + self.oy,
+            w * self.sx,
+            h * self.sy,
+        ]
+    }
+
+    #[must_use]
+    pub fn to_stored(&self, [x, y, w, h]: [f64; 4]) -> [f64; 4] {
+        [
+            (x - self.ox) / self.sx,
+            (y - self.oy) / self.sy,
+            w / self.sx,
+            h / self.sy,
+        ]
+    }
+}
+
+/// Both rectangles are normalized to the entire output, including the mat.
+#[must_use]
+pub fn mask_view(
+    project: &Project,
+    track: &CameraTrack,
+    out_w: u32,
+    out_h: u32,
+    t: f64,
+) -> MaskView {
+    let content = project.effective_source_dims();
+    let layout = |cam: &CameraState| {
+        compute_layout(out_w, out_h, &project.frame, cam, project.crop, content)
+    };
+    let mut view = MaskView::pixels(&layout(&CameraState::default()), &layout(&track.at(t)));
+    view.ox /= f64::from(out_w.max(1));
+    view.oy /= f64::from(out_h.max(1));
+    view
+}
+
 /// `rect` (output pixels) as drawn in `whole` (the picture with no zoom), moved to where the
 /// same part of the recording is in `now`, and clipped to the picture. `None` once it is
 /// out of view.
@@ -508,19 +578,10 @@ fn follow_camera(
     whole: &CompositeLayout,
     now: &CompositeLayout,
 ) -> Option<[f64; 4]> {
-    let (wd, ws) = (whole.dst_rect, whole.src_rect);
-    let (nd, ns) = (now.dst_rect, now.src_rect);
-    let map_x = |x: f64| {
-        let src = ws.x + (x - wd.x) / wd.w.max(1e-9) * ws.w;
-        nd.x + (src - ns.x) / ns.w.max(1e-9) * nd.w
-    };
-    let map_y = |y: f64| {
-        let src = ws.y + (y - wd.y) / wd.h.max(1e-9) * ws.h;
-        nd.y + (src - ns.y) / ns.h.max(1e-9) * nd.h
-    };
-    let [x, y, w, h] = rect;
-    let (x0, x1) = (map_x(x).max(nd.x), map_x(x + w).min(nd.x + nd.w));
-    let (y0, y1) = (map_y(y).max(nd.y), map_y(y + h).min(nd.y + nd.h));
+    let nd = now.dst_rect;
+    let [x, y, w, h] = MaskView::pixels(whole, now).to_visible(rect);
+    let (x0, x1) = (x.max(nd.x), (x + w).min(nd.x + nd.w));
+    let (y0, y1) = (y.max(nd.y), (y + h).min(nd.y + nd.h));
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
 }
 
@@ -591,12 +652,7 @@ pub fn build_scene(
     out_h: u32,
     t: f64,
 ) -> Scene {
-    let fps = if project.source.fps.is_finite() && project.source.fps > 1.0 {
-        project.source.fps
-    } else {
-        60.0
-    };
-    build_scene_with_fps(project, camera, out_w, out_h, t, fps)
+    build_scene_with_options(project, camera, out_w, out_h, t, SceneOptions::default())
 }
 
 /// Build the draw list for `project` at source time `t` (seconds), scaling the 180°
@@ -610,20 +666,63 @@ pub fn build_scene_with_fps(
     t: f64,
     output_fps: f64,
 ) -> Scene {
+    build_scene_with_options(
+        project,
+        camera,
+        out_w,
+        out_h,
+        t,
+        SceneOptions {
+            output_fps: Some(output_fps),
+            ..SceneOptions::default()
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneOptions<'a> {
+    pub output_fps: Option<f64>,
+    /// The editor draws these annotations in SVG over the preview.
+    pub skip_svg: bool,
+    /// Reuse the same index for all frames of this input log.
+    pub drag_index: Option<&'a DragIndex>,
+}
+
+impl SceneOptions<'_> {
+    fn annotations<'a, T>(&self, items: &'a [T]) -> &'a [T] {
+        if self.skip_svg {
+            &[]
+        } else {
+            items
+        }
+    }
+}
+
+#[must_use]
+pub fn build_scene_with_options(
+    project: &Project,
+    camera: &CameraTrack,
+    out_w: u32,
+    out_h: u32,
+    t: f64,
+    options: SceneOptions<'_>,
+) -> Scene {
+    let output_fps = options.output_fps.unwrap_or_else(|| {
+        if project.source.fps.is_finite() && project.source.fps > 1.0 {
+            project.source.fps
+        } else {
+            60.0
+        }
+    });
     let cam = camera.at(t);
     let content = project.effective_source_dims();
     let layout = compute_layout(out_w, out_h, &project.frame, &cam, project.crop, content);
-    let (blur_from, blur_to) =
-        match blur_origin(project, camera, &layout, out_w, out_h, t, output_fps) {
-            Some((from, to)) => (Some(from), Some(to)),
-            None => (None, None),
-        };
     let ow = f64::from(out_w);
     let oh = f64::from(out_h);
 
     let mut texts = Vec::new();
     let mut highlights = Vec::new();
-    for ta in &project.texts {
+    for ta in options.annotations(&project.texts) {
         let o = ta.range.opacity_at(t);
         if o <= 0.0 {
             continue;
@@ -654,6 +753,7 @@ pub fn build_scene_with_fps(
             };
             texts.push(ResolvedText {
                 text: ta.text.clone(),
+                backing: Some(highlights.len() - 1),
                 x: cx - text_em(&ta.text) * font_px / 2.0,
                 y: cy - font_px * 0.625,
                 font_px,
@@ -690,6 +790,7 @@ pub fn build_scene_with_fps(
         }
         texts.push(ResolvedText {
             text: ta.text.clone(),
+            backing: ta.background.then(|| highlights.len() - 1),
             x: ta.pos.x * ow,
             y: ta.pos.y * oh,
             font_px,
@@ -701,7 +802,7 @@ pub fn build_scene_with_fps(
     }
 
     let mut strokes = Vec::new();
-    for s in &project.strokes {
+    for s in options.annotations(&project.strokes) {
         let o = s.range.opacity_at(t);
         if o <= 0.0 || s.points.is_empty() {
             continue;
@@ -714,7 +815,7 @@ pub fn build_scene_with_fps(
     }
 
     let mut arrows = Vec::new();
-    for a in &project.arrows {
+    for a in options.annotations(&project.arrows) {
         let o = a.range.opacity_at(t);
         if o <= 0.0 {
             continue;
@@ -741,7 +842,7 @@ pub fn build_scene_with_fps(
     // else stays bright over them without 4-band corner seams.
     let mut dim = Vec::new();
     let spot_corners = Vec::new();
-    for h in &project.highlights {
+    for h in options.annotations(&project.highlights) {
         let o = h.range.opacity_at(t);
         if o <= 0.0 {
             continue;
@@ -776,7 +877,12 @@ pub fn build_scene_with_fps(
             color: fade(h.color, o),
         });
     }
-    highlights.splice(0..0, dim);
+    if !dim.is_empty() {
+        for i in texts.iter_mut().filter_map(|label| label.backing.as_mut()) {
+            *i += dim.len();
+        }
+        highlights.splice(0..0, dim);
+    }
 
     // Hide masks stay on what they cover through a zoom, or a zoom would slide private
     // content out from under them, and never fade: a mask half way through a fade doesn't
@@ -821,6 +927,20 @@ pub fn build_scene_with_fps(
         });
     }
 
+    // Shutter samples can smear private pixels past a mask, even one just out of view.
+    let (blur_from, blur_to) = if whole.is_some() {
+        (None, None)
+    } else {
+        match blur_origin(project, camera, &layout, out_w, out_h, t, output_fps) {
+            Some((from, to)) => (Some(from), Some(to)),
+            None => (None, None),
+        }
+    };
+
+    let inside_source = |pos: glam::DVec2| {
+        let src = layout.src_rect;
+        pos.x >= src.x && pos.y >= src.y && pos.x <= src.x + src.w && pos.y <= src.y + src.h
+    };
     let mut ripples = Vec::new();
     if project.show_clicks {
         let style = project.click_style.clamped();
@@ -839,7 +959,8 @@ pub fn build_scene_with_fps(
                 continue;
             }
             // A click outside the recorded area (the panel, another display) shows nothing.
-            if !(0.0..=1.0).contains(&pos.x) || !(0.0..=1.0).contains(&pos.y) {
+            if !(0.0..=1.0).contains(&pos.x) || !(0.0..=1.0).contains(&pos.y) || !inside_source(pos)
+            {
                 continue;
             }
             // Click positions are in source space; map through the camera crop into the
@@ -855,7 +976,12 @@ pub fn build_scene_with_fps(
     // the camera has moved away from it (or it has faded out while resting).
     let cursor = project.cursor.as_ref().and_then(|style| {
         let style = style.clone().clamped();
-        let pos = smooth_pos(&project.events, t, f64::from(style.smoothing))?;
+        let pos = smooth_pos_indexed(
+            &project.events,
+            t,
+            f64::from(style.smoothing),
+            options.drag_index,
+        )?;
         let opacity = if style.hide_idle {
             idle_opacity(&project.events, t)
         } else {
@@ -863,14 +989,16 @@ pub fn build_scene_with_fps(
         };
         let src = layout.src_rect;
         let dst = layout.dst_rect;
-        let inside =
-            pos.x >= src.x && pos.y >= src.y && pos.x <= src.x + src.w && pos.y <= src.y + src.h;
+        let inside = inside_source(pos);
         let alpha = f64::from(style.opacity);
         let shown = opacity * alpha > 0.005;
         (inside && shown).then(|| ResolvedCursor {
             x: dst.x + (pos.x - src.x) / src.w.max(1e-9) * dst.w,
             y: dst.y + (pos.y - src.y) / src.h.max(1e-9) * dst.h,
-            size: f64::from(style.size) * CURSOR_BASE * screen_scale(project, content) * dst.h
+            size: f64::from(style.size)
+                * CURSOR_BASE
+                * screen_scale(project, (project.source.width, project.source.height))
+                * dst.h
                 / src.h.max(1e-9),
             press: press_at(&project.events, t),
             opacity,
@@ -930,6 +1058,7 @@ pub fn build_scene_with_fps(
             });
             key_texts.push(ResolvedText {
                 text: k.label.clone(),
+                backing: None,
                 x: ow / 2.0 - text_w / 2.0,
                 y: y + (chip_h - font * 1.25) / 2.0,
                 font_px: font,
@@ -1081,6 +1210,45 @@ mod tests {
     }
 
     #[test]
+    fn mask_view_round_trips_a_framed_crop_and_matches_the_drawn_mask() {
+        let mut p = project_with_text();
+        p.crop = Some(vuoom_project::CropRect {
+            x: 0.25,
+            y: 0.1,
+            w: 0.5,
+            h: 0.8,
+        });
+        p.frame.padding = 0.1;
+        let zoom = vuoom_zoom::ZoomKeyframe {
+            start: 0.0,
+            end: 4.0,
+            amount: 2.0,
+            mode: vuoom_zoom::ZoomMode::Manual {
+                pos: DVec2::new(0.4, 0.6),
+            },
+            edge_snap_ratio: 0.0,
+            style: vuoom_zoom::ZoomStyle::default(),
+        };
+        let track = vuoom_zoom::simulate(&[], &[zoom], 5.0, 60.0, &p.zoom_config);
+        let view = mask_view(&p, &track, 1200, 800, 2.0);
+        assert!(view.sx > 1.5 && view.sy > 1.5);
+        let visible = [0.46, 0.48, 0.06, 0.08];
+        let stored = view.to_stored(visible);
+        let mut hide = mask(false);
+        let [x, y, w, h] = stored;
+        hide.rect = Rect::new(x, y, w, h);
+        p.highlights.push(hide);
+        let scene = build_scene(&p, &track, 1200, 800, 2.0);
+        let m = &scene.masks[0];
+        let drawn = [m.x / 1200.0, m.y / 800.0, m.w / 1200.0, m.h / 800.0];
+        for actual in [view.to_visible(stored), drawn] {
+            for (a, b) in actual.into_iter().zip(visible) {
+                assert!((a - b).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
     fn a_pixelating_mask_goes_to_the_mosaic_list() {
         let mut p = project_with_text();
         p.highlights.push(mask(true));
@@ -1156,6 +1324,7 @@ mod tests {
         assert!((spot.w - 400.0).abs() < 1e-6 && (spot.h - 500.0).abs() < 1e-6);
         assert!(spot.corner_radius_px.abs() < 1e-6);
         assert!(scene.spot_corners.is_empty());
+        assert_eq!(scene.texts[0].backing, Some(1));
         // Label plate renders as a rounded pill with subtle inner rim.
         let plate = scene.highlights[1];
         assert!(!plate.inverted && plate.corner_radius_px > 0.0 && plate.rim);
@@ -1190,6 +1359,24 @@ mod tests {
         assert!((s.points[1][1] - 400.0).abs() < 1e-9);
         assert!((s.thickness_px - 10.0).abs() < 1e-4);
         assert!(build_scene(&p, &track, 1000, 1000, 4.0).strokes.is_empty());
+
+        p.highlights.extend([mask(false), mask(true)]);
+        p.texts[0].background = true;
+        let preview = build_scene_with_options(
+            &p,
+            &track,
+            1000,
+            1000,
+            2.0,
+            SceneOptions {
+                skip_svg: true,
+                ..SceneOptions::default()
+            },
+        );
+        assert!(preview.texts.is_empty() && preview.highlights.is_empty());
+        assert!(preview.strokes.is_empty() && preview.arrows.is_empty());
+        assert_eq!(preview.masks.len(), 1);
+        assert_eq!(preview.mosaics.len(), 1);
     }
 
     #[test]
@@ -1214,6 +1401,17 @@ mod tests {
         assert!((c.opacity - 1.0).abs() < 1e-9);
         assert_eq!(c.shape, PointerShape::Arrow);
         assert!(c.color.is_none() && !c.halo);
+
+        p.frame.padding = 0.0;
+        p.screen_height = 1200;
+        p.crop = Some(vuoom_project::CropRect {
+            h: 0.5,
+            ..vuoom_project::CropRect::full()
+        });
+        let cropped = build_scene(&p, &track, 1000, 500, 1.0).cursor.unwrap();
+        let native = f64::from(CursorStyle::DEFAULT_SIZE) * CURSOR_BASE * 1200.0;
+        assert!((cropped.size - native).abs() < 1e-6);
+        p.crop = None;
 
         // It takes the shape the real pointer had at that moment.
         p.pointer_shapes = vec![vuoom_project::PointerShapeAt {
@@ -1307,6 +1505,14 @@ mod tests {
         assert!(marks(&p, 0.9).is_empty());
         assert!(marks(&p, 1.5).is_empty());
 
+        p.crop = Some(vuoom_project::CropRect {
+            x: 0.51,
+            w: 0.49,
+            ..vuoom_project::CropRect::full()
+        });
+        assert!(marks(&p, 1.1).is_empty());
+        p.crop = None;
+
         // Two rings once the second has started; colored; and longer when slowed down.
         p.click_style = ClickStyle {
             effect: ClickEffect::Rings,
@@ -1379,6 +1585,17 @@ mod tests {
             from.w > moving.layout.src_rect.w && to.w < moving.layout.src_rect.w,
             "centered 180-deg shutter while zooming in: wider before, tighter after"
         );
+        for pixelate in [false, true] {
+            let mut hide = mask(pixelate);
+            hide.range = TimeRange::new(0.0, 2.0);
+            hide.rect = Rect::new(0.99, 0.99, 0.01, 0.01);
+            p.highlights.push(hide);
+            for k in 10..40 {
+                let scene = at(&p, f64::from(k) * 0.05);
+                assert_eq!((scene.blur_from, scene.blur_to), (None, None));
+            }
+            p.highlights.clear();
+        }
         // Off: never.
         p.motion_blur = false;
         let still = |k: i32| at(&p, f64::from(k) * 0.05).blur_from.is_none();
@@ -1431,6 +1648,27 @@ mod tests {
             d2 > d1,
             "2x speed shutter should span more motion: {d2} vs {d1}"
         );
+    }
+
+    #[test]
+    fn wide_camera_fits_portrait_and_tiny_content() {
+        let overlay = CameraOverlay {
+            shape: vuoom_project::CameraShape::Wide,
+            size: CameraOverlay::MAX_SIZE,
+            ..CameraOverlay::default()
+        };
+        for (w, h) in [(920.0, 1760.0), (3.0, 1.0)] {
+            let dst = PxRect {
+                x: 80.0,
+                y: 80.0,
+                w,
+                h,
+            };
+            let c = place_camera(overlay, dst, 1920.0, 0.0);
+            assert!(c.h > 0.0 && (c.w / c.h - overlay.shape.aspect()).abs() < 1e-9);
+            assert!(c.x >= dst.x && c.y >= dst.y);
+            assert!(c.x + c.w <= dst.x + w && c.y + c.h <= dst.y + h);
+        }
     }
 
     #[test]

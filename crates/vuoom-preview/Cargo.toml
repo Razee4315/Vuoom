@@ -8,7 +8,7 @@ description = "Live-preview bridge: offscreen RGBA readback → localhost binary
 
 [dependencies]
 tracing.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 tokio-tungstenite = "0.30"
 futures-util = "0.3"
 # Per-session preview auth token — 0.2 is already in the tree (via ring / other transitive
@@ -16,4 +16,4 @@ futures-util = "0.3"
 getrandom = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros"] }
+tokio = { version = "1", features = ["macros", "test-util"] }

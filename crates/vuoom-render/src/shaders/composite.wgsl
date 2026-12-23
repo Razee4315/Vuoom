@@ -1,7 +1,7 @@
 // Vuoom composite shader: draws the styled linear-light backdrop (solid, gradient with
 // subtle studio key light, mipmapped image, or mip-blurred recording), analytical 2-layer
 // Gaussian window shadow, zoom/pan-cropped source with anti-ringed Catmull-Rom upscaling,
-// precomputed-weight Lanczos-2 downscaling, centered IGN-jittered adaptive motion blur,
+// area downscaling, centered IGN-jittered adaptive motion blur,
 // linear-light rounded-corner AA, inner glass rim / outer contrast hairline, and 1.5-LSB
 // TPDF IGN dithering. See docs/05-Compositing-and-Preview.md.
 
@@ -27,8 +27,8 @@ struct Uniforms {
     shadow_color: vec4<f32>, // linear RGB shadow tint in .xyz; framed flag (1 = framed) in .w
     taps: vec2<f32>,         // samples across and down per output pixel (1..4)
     src_dims: vec2<f32>,     // source texture width, height (pixels)
-    lanczos_wx: vec4<f32>,   // precomputed normalized Lanczos-2 weights along X
-    lanczos_wy: vec4<f32>,   // precomputed normalized Lanczos-2 weights along Y
+    kernel_x: vec4<f32>,     // outer and inner distances, then weights along X
+    kernel_y: vec4<f32>,     // outer and inner distances, then weights along Y
     mosaic: array<vec4<f32>, 8>, // pixelated rects: x, y, w, h (pixels)
     mosaic_count: f32,
     mosaic_px: f32,          // mosaic block side (pixels)
@@ -247,6 +247,14 @@ fn sample_blur_tap(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
     );
 }
 
+// Mirror the two CPU-computed distances about the pixel center. An odd middle tap
+// has direction zero and is counted only once.
+fn area_tap(kernel: vec4<f32>, i: i32, n: i32) -> vec2<f32> {
+    let pair = min(i, n - 1 - i);
+    let dir = sign(f32(2 * i - (n - 1)));
+    return vec2<f32>(dir * kernel[pair], kernel[pair + 2]);
+}
+
 // High-acuity source sampler returning hardware linear-light RGBA:
 // - Software adapter (`u.quality > 1.5`): single hardware-linearized tap (trilinear mip when
 //   heavily downscaled `span_px > 2.2` and mip chain is valid).
@@ -255,9 +263,8 @@ fn sample_blur_tap(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
 // - Export 1:1 unmodified pixels: exact single tap (bit-exact after linear_to_srgb round-trip).
 // - Export zoomed in (upscaling): anti-ringed 9-tap linear-light Catmull-Rom bicubic, smoothly
 //   blended near 1:1.
-// - Export shrunk (downscaling): precomputed CPU-weighted linear-light Lanczos-2 (engaging
-//   3 taps above 1.15x so 1.25x-2.25x downscales stay sharp instead of collapsing into a box
-//   filter), smoothly engaging the linear-light mip chain above 2.2x for zero Moire shimmer.
+// - Export shrunk: linear-light area samples plus a slight sharpening pair (`area_kernel` in
+//   compositor.rs), with mipmaps above 2.2x.
 fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
     let nx = i32(u.taps.x);
     let ny = i32(u.taps.y);
@@ -312,8 +319,6 @@ fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
         return cr;
     }
 
-    // Mild or strong downscaling: CPU-precomputed linear-light Lanczos-2 weights across
-    // `tx * ty` taps (mip 0 for 1x-2.2x, mip `mip_lod` above 2.2x).
     let tx = clamp(nx, 1, 4);
     let ty = clamp(ny, 1, 4);
     if tx <= 1 && ty <= 1 {
@@ -323,18 +328,13 @@ fn sample_area_linear(uv: vec2<f32>, span: vec2<f32>) -> vec4<f32> {
         return textureSampleLevel(src_tex, src_samp, uv, mip_lod_single);
     }
 
-    // Matches `lanczos_extent` in `compositor.rs`: 1 -> 0.0, 2 -> 1.0, 3 -> 3.24, 4 -> 2.9.
-    let extent_x = select(select(select(2.9, 3.24, tx == 3), 1.0, tx == 2), 0.0, tx <= 1);
-    let extent_y = select(select(select(2.9, 3.24, ty == 3), 1.0, ty == 2), 0.0, ty <= 1);
     var acc = vec4<f32>(0.0);
     for (var j = 0; j < ty; j = j + 1) {
-        let uy = select(((f32(j) + 0.5) / f32(ty) - 0.5) * extent_y, 0.0, ty <= 1);
-        let wy = u.lanczos_wy[j];
+        let y = area_tap(u.kernel_y, j, ty);
         for (var i = 0; i < tx; i = i + 1) {
-            let ux = select(((f32(i) + 0.5) / f32(tx) - 0.5) * extent_x, 0.0, tx <= 1);
-            let wx = u.lanczos_wx[i];
-            let at = uv + vec2<f32>(ux, uy) * span;
-            acc = acc + textureSampleLevel(src_tex, src_samp, at, mip_lod) * (wx * wy);
+            let x = area_tap(u.kernel_x, i, tx);
+            let at = uv + vec2<f32>(x.x, y.x) * span;
+            acc = acc + textureSampleLevel(src_tex, src_samp, at, mip_lod) * (x.y * y.y);
         }
     }
     return max(acc, vec4<f32>(0.0));

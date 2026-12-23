@@ -7,11 +7,18 @@
 use futures_util::future::{select, Either};
 use futures_util::{SinkExt, StreamExt};
 use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
+
+const MAX_CLIENTS: usize = 8;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Generate a 128-bit random session token, hex-encoded to 32 ASCII chars.
 ///
@@ -42,11 +49,24 @@ pub struct FrameSink {
 }
 
 impl FrameSink {
-    /// Publish a packed frame (see [`crate::pack_frame`]). With no connected clients the
-    /// frame is simply dropped.
+    /// Retain the latest packed frame even while the webview is disconnected.
     pub fn publish(&self, frame: Vec<u8>) {
-        let _ = self.tx.send(Message::binary(frame));
+        self.tx.send_replace(Message::binary(frame));
     }
+
+    /// Forget the previous clip before another stream connects.
+    pub fn clear(&self) {
+        self.publish(Vec::new());
+    }
+}
+
+fn latest(rx: &mut watch::Receiver<Message>) -> Option<Message> {
+    let frame = rx.borrow_and_update();
+    (!frame.is_empty()).then(|| frame.clone())
+}
+
+async fn within_deadline<F: std::future::Future>(io: F) -> Option<F::Output> {
+    timeout(IO_TIMEOUT, io).await.ok()
 }
 
 /// A `127.0.0.1` WebSocket server streaming composited frames to the webview.
@@ -72,15 +92,27 @@ impl PreviewServer {
         let (tx, _rx) = watch::channel(Message::binary(Vec::new()));
         let sink = FrameSink { tx: tx.clone() };
 
+        let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
         let accept_token = token.clone();
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _addr)) => {
                         let _ = stream.set_nodelay(true);
-                        tokio::spawn(serve_client(stream, tx.subscribe(), accept_token.clone()));
+                        let Ok(permit) = Arc::clone(&clients).try_acquire_owned() else {
+                            continue;
+                        };
+                        let tx = tx.clone();
+                        let token = accept_token.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            serve_client(stream, tx, token).await;
+                        });
                     }
-                    Err(e) => tracing::warn!("preview accept failed: {e}"),
+                    Err(e) => {
+                        tracing::warn!("preview accept failed: {e}");
+                        sleep(ACCEPT_BACKOFF).await;
+                    }
                 }
             }
         });
@@ -107,7 +139,7 @@ impl PreviewServer {
     }
 }
 
-async fn serve_client(stream: TcpStream, mut rx: watch::Receiver<Message>, token: String) {
+async fn serve_client(stream: TcpStream, tx: watch::Sender<Message>, token: String) {
     let expected_path = format!("/ws/{token}");
     // Validate the token during the WS upgrade: on mismatch we return 403 and the handshake
     // is rejected before it ever upgrades, so an unauthorized peer never receives a frame.
@@ -123,19 +155,24 @@ async fn serve_client(stream: TcpStream, mut rx: watch::Receiver<Message>, token
             Err(err)
         }
     };
-    let ws = match tokio_tungstenite::accept_hdr_async(stream, check_token).await {
-        Ok(ws) => ws,
-        Err(e) => {
+    let handshake = tokio_tungstenite::accept_hdr_async(stream, check_token);
+    let ws = match within_deadline(handshake).await {
+        None => return,
+        Some(Ok(ws)) => ws,
+        Some(Err(e)) => {
             tracing::debug!("preview handshake rejected: {e}");
             return;
         }
     };
     let (mut write, mut read) = ws.split();
+    let mut rx = tx.subscribe();
+    drop(tx);
     // Immediately deliver the latest published frame to newly connected or reconnecting
     // clients so hidden-window reconnects restore the stage without waiting for a new seek.
-    let initial = rx.borrow_and_update().clone();
-    if !initial.is_empty() && write.send(initial).await.is_err() {
-        return;
+    if let Some(initial) = latest(&mut rx) {
+        if !matches!(within_deadline(write.send(initial)).await, Some(Ok(()))) {
+            return;
+        }
     }
     loop {
         let should_send = {
@@ -152,11 +189,10 @@ async fn serve_client(stream: TcpStream, mut rx: watch::Receiver<Message>, token
             continue;
         }
         // A cheap clone: the message's `Bytes` payload is shared, not copied.
-        let frame = rx.borrow_and_update().clone();
-        if frame.is_empty() {
+        let Some(frame) = latest(&mut rx) else {
             continue;
-        }
-        if write.send(frame).await.is_err() {
+        };
+        if !matches!(within_deadline(write.send(frame)).await, Some(Ok(()))) {
             break;
         }
     }
@@ -165,6 +201,39 @@ async fn serve_client(stream: TcpStream, mut rx: watch::Receiver<Message>, token
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_replays_only_the_latest_uncleared_frame() {
+        let (tx, rx) = watch::channel(Message::binary(Vec::new()));
+        let sink = FrameSink { tx };
+        sink.publish(vec![1]);
+        drop(rx);
+        sink.publish(vec![2]);
+        let mut client = sink.tx.subscribe();
+        assert_eq!(latest(&mut client), Some(Message::binary(vec![2])));
+        sink.clear();
+        assert!(latest(&mut client).is_none());
+        assert!(latest(&mut sink.tx.subscribe()).is_none());
+        sink.publish(vec![3]);
+        assert_eq!(latest(&mut client), Some(Message::binary(vec![3])));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_io_times_out_and_frees_a_client_slot() {
+        let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
+        let mut permits: Vec<_> = (0..8)
+            .map(|_| Arc::clone(&clients).try_acquire_owned().unwrap())
+            .collect();
+        assert!(Arc::clone(&clients).try_acquire_owned().is_err());
+        let start = tokio::time::Instant::now();
+        assert!(within_deadline(std::future::pending::<()>())
+            .await
+            .is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        permits.pop();
+        assert!(clients.try_acquire_owned().is_ok());
+        assert!(ACCEPT_BACKOFF > Duration::ZERO && ACCEPT_BACKOFF < IO_TIMEOUT);
+    }
 
     #[tokio::test]
     async fn server_binds_an_ephemeral_port() {

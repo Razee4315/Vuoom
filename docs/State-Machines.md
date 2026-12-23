@@ -87,7 +87,7 @@ last check the user asked for.
 | Voice cleanup | `editor/audio.ts` | `cleaning()`: per-track busy map |
 | Canvas gesture | `types.ts` `Drag` | `null` or one `mode` variant per gesture |
 | Timeline gestures | `createEditor.ts` | `zoomDrag()` / `speedDrag()` / `cutDrag()` / `focusDrag()`: `null` or the drag in progress; `tlDrag` while scrubbing |
-| Crop editing | `createEditor.ts` | `cropEdit()`: `null` or the crop to restore on cancel |
+| Crop editing | `createEditor.ts` | `cropEdit()`: on or off. The clip keeps its crop and frame throughout; `seek` is asked for the whole recording (`uncropped`) while it is on |
 | Text editing | `createEditor.ts` | `editingText()`: `null` or the text's id |
 | Settings | `createEditor.ts` | `settingsTab()`: `null` (closed) or the open tab |
 | Camera preview | `components/CameraControls.tsx` | effect keyed by a generation counter; stale polls are dropped |
@@ -130,7 +130,7 @@ A new dialog must be added there.
 | Recording | `src-tauri/src/session.rs` `Session::active` | `Option<Active>`: no take, or one running; `Active::pauses` holds an open span while paused |
 | Export / captions cancel | `Session::export_cancel`, `captions_cancel` | one flag each, reset when the next job starts (one runs at a time) |
 | Loaded clip | `Session::edited` + `Session::current_recovery` | two mutexes that must name the same clip: none, loaded, or recording (edited emptied, recovery pointing at the new take). A take that fails to start puts the clip back; a failed added take restores the clip it was joining (`restore_base`); captions are only applied if `current_recovery` still names the clip they were made from |
-| Next take's target | `Session::pending_window` / `pending_monitor` / `pending_region`, copied into `BorderState` | a display, a region on it, or a window. Set by `enter_overlay` (which fails if the window can't be recorded) and `set_region`, in that order |
+| Next take's target | `Session::pending_window` / `pending_monitor` / `pending_region`, copied into `BorderState` | a display, a region on it, or a window. Set by `enter_overlay` (which fails if the window can't be recorded or the chosen display is gone) and `set_region`, in that order |
 | Add a take | `Session::append_next` | one-shot: armed by `set_append_take`, used up when a take starts (re-armed if the start fails) |
 | Mic check | `Session::mic_check` | `Option<Recorder>` |
 | Worker threads | capture, audio, camera, live preview, hotkey and zoom-chord watchers | each owns a `stop: AtomicBool`: running until it is set, then the thread winds down |

@@ -20,6 +20,8 @@ follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from ins
 - Undo takes back what you did: drawing an arrow or moving a group is one step, two separate edits are two.
 - Moving a group or a pen line against the edge of the picture keeps its shape. Arrow keys and **Ctrl+D** act on the whole group, and a right click keeps it.
 - A click on a timeline block selects it, even if the hand isn't quite still.
+- The timeline scrolls to what you just added or picked. A new cut, speed-up or caption could land out of sight, as if nothing had happened.
+- **Ctrl+K** finds things by everyday names, like "split", "blur" or "volume", and has trimming, cropping and the pages of the Video panel.
 - Text, arrows and captions added at the very end of a clip show up in the export.
 - The last change in a window recording is kept when nothing moves after it, and a window that changes its size no longer stretches the picture.
 - The computer's sound is followed to headphones that are plugged in during a recording.
@@ -30,6 +32,7 @@ follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from ins
 - A microphone or camera that Windows blocks says so, before the recording starts, and where to turn it on.
 - Long window titles and names like "CON" no longer make an export fail.
 - Saving under a new name gives the project that name. A recovered take no longer has the previous project's name.
+- The title bar's text stays on one line in narrower windows.
 - Typed numbers can use a comma, and times can be written as 1:05.
 - Cancelling the speech model download works at once, and a damaged model is downloaded again.
 - Saving captions asks before it replaces an .srt file.

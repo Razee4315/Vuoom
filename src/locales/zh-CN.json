@@ -1234,5 +1234,9 @@
   "the clipboard refused the file": "剪贴板拒绝了该文件",
   "The window changed its size during the recording. The video keeps the size it had at the start.": "录制期间窗口大小发生了变化。视频保持开始录制时的大小。",
   "\"{name}\" is in use, so the export was saved as \"{other}\".": "“{name}”正在使用中，因此导出的文件已另存为“{other}”。",
-  "{title}, back to all edits": "{title}，返回所有编辑选项"
+  "{title}, back to all edits": "{title}，返回所有编辑选项",
+  "Trim start to playhead": "将起点修剪到播放头",
+  "Trim end to playhead": "将终点修剪到播放头",
+  "split trim remove delete part shorten": "拆分 分割 修剪 剪切 删除 片段 缩短",
+  "blur censor redact pixelate cover password private": "模糊 打码 马赛克 遮挡 密码 隐私"
 }

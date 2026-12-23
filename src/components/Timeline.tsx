@@ -1,7 +1,7 @@
 // The timeline panel: transport + insert tools in the header, then a ruler and three
 // colour-coded tracks (camera zooms, annotations, speed & cuts) with named track headers.
 // Resizable from its top edge, collapsible to just the header, zoomable with Ctrl+wheel.
-import { createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, Show } from "solid-js";
 import { useEditor } from "../editor/context";
 import { isSwallowed } from "../editor/constants";
 import { fmt, fmtT } from "../format";
@@ -88,6 +88,30 @@ export default function Timeline() {
       ed.scrub(ed.tEnd());
     }
   };
+
+  // A take with a few notes is taller than the panel: bring what was just added or picked
+  // into view, or a new cut looks like nothing happened. Not under a pressed pointer, where
+  // the block is seen already and would slip away from it.
+  let body: HTMLDivElement | undefined;
+  let reveal = 0;
+  createEffect(
+    on(
+      () => [ed.selZoom(), ed.selected(), ed.selSpeed(), ed.selCut(), ed.selCaption()],
+      () => {
+        cancelAnimationFrame(reveal);
+        reveal = requestAnimationFrame(() => {
+          const block = body?.isConnected && !body.matches(":active") ? body.querySelector(".tl-seg.selected") : null;
+          if (!body || !block) return;
+          const view = body.getBoundingClientRect();
+          const at = block.getBoundingClientRect();
+          if (at.bottom > view.bottom) body.scrollTop += at.bottom - view.bottom + 6;
+          else if (at.top < view.top) body.scrollTop -= view.top - at.top + 6;
+        });
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(() => cancelAnimationFrame(reveal));
 
   const [dragH, setDragH] = createSignal<number | null>(null);
   const timelineHeight = () => dragH() ?? layout.timelineH();
@@ -380,7 +404,7 @@ export default function Timeline() {
       </header>
 
       <Show when={open()}>
-        <div class="tl-body">
+        <div class="tl-body" ref={body}>
           <div class="tl-heads">
             <div class="tl-headcell ruler" aria-hidden="true" />
             <Show when={layout.filmstrip()}>

@@ -9,6 +9,9 @@ export default defineConfig(async () => ({
   plugins: [solid()],
   define: {
     __TAURI_BUILD__: JSON.stringify(Boolean(process.env.TAURI_ENV_PLATFORM)),
+    // The Microsoft Store edition updates through the Store (cargo feature `store`).
+    // @ts-expect-error process is a nodejs global
+    __STORE_BUILD__: JSON.stringify(process.env.VUOOM_STORE === "1"),
   },
   build: {
     modulePreload: { polyfill: false },

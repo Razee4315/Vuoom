@@ -1,0 +1,82 @@
+name: Microsoft Store package
+
+# Builds the MSIX for the Microsoft Store: the same app without the built-in updater (the
+# Store updates it). Run by hand, then upload the artifact in Partner Center, which signs it.
+# See docs/20-Microsoft-Store.md for the three identity variables.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GGML_NATIVE: "OFF"
+
+jobs:
+  msix:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the Store variant
+        shell: pwsh
+        env:
+          VUOOM_STORE: "1"
+        run: |
+          $cfg = Join-Path $env:RUNNER_TEMP "store.json"
+          '{"identifier":"dev.vuoom.store","bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $cfg -Encoding utf8
+          pnpm tauri build --no-bundle --features store --config $cfg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Pack the MSIX
+        id: pack
+        shell: pwsh
+        env:
+          IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME || 'Vuoom.Test' }}
+          PUBLISHER: ${{ vars.STORE_PUBLISHER || 'CN=Vuoom Test' }}
+          PUBLISHER_DISPLAY_NAME: ${{ vars.STORE_PUBLISHER_DISPLAY_NAME || 'Vuoom Test' }}
+        run: |
+          $package = ./packaging/msix/build.ps1 -Exe target/release/vuoom.exe -Out out/msix `
+            -IdentityName $env:IDENTITY_NAME -Publisher $env:PUBLISHER `
+            -PublisherDisplayName $env:PUBLISHER_DISPLAY_NAME | Select-Object -Last 1
+          "package=$package" | Out-File -Append $env:GITHUB_OUTPUT
+
+      # Installs a self-signed copy on this throwaway runner and starts it, so a manifest or
+      # container problem shows up here and not in the Store's review.
+      - name: Install and launch a test copy
+        shell: pwsh
+        env:
+          PACKAGE: ${{ steps.pack.outputs.package }}
+          IDENTITY_NAME: ${{ vars.STORE_IDENTITY_NAME || 'Vuoom.Test' }}
+          PUBLISHER: ${{ vars.STORE_PUBLISHER || 'CN=Vuoom Test' }}
+        run: ./packaging/msix/smoke-test.ps1 -Package $env:PACKAGE -IdentityName $env:IDENTITY_NAME -Publisher $env:PUBLISHER
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: vuoom-store-msix
+          path: out/msix/*.msix
+          retention-days: 30
+          if-no-files-found: error

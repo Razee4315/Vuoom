@@ -29,6 +29,7 @@ Delete any of them at any time.
    `https://github.com/Razee4315/Vuoom/releases/latest/download/` to see whether a newer signed
    build exists. If you click Update, it downloads the installer from GitHub. See the
    [GitHub privacy statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+   The Microsoft Store edition skips this: the Store updates it.
 2. **Captions model.** The first time you click Make captions, Vuoom downloads a 57 MB speech
    model (`ggml-base-q5_1.bin`) from Hugging Face and checks its SHA-256. Nothing is uploaded.
    See the [Hugging Face privacy policy](https://huggingface.co/privacy).
@@ -47,4 +48,4 @@ Pages ask the public GitHub API for the star count and the latest version, from 
 ## Changes and contact
 
 Changes to this policy are made in this file first; the history is in git. Questions:
-[GitHub Discussions](https://github.com/Razee4315/Vuoom/discussions).
+[GitHub Issues](https://github.com/Razee4315/Vuoom/issues).

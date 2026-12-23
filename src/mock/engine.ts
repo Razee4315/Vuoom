@@ -255,6 +255,16 @@ class MockEngine {
     this.markDirty();
   }
 
+  /** How a zoom at the playhead moves the picture, like the real engine's `seek` answers. */
+  maskView(uncropped: boolean): number[] {
+    const z = uncropped ? undefined : this.zooms.find((s) => this.playhead >= s.start && this.playhead < s.end);
+    if (!z) return [1, 1, 0, 0];
+    const [fx, fy] = z.mode === "Auto" ? [0.5, 0.5] : z.mode.Manual.pos;
+    const half = 0.5 / z.amount;
+    const at = (f: number) => 0.5 - Math.min(1 - half, Math.max(half, f)) * z.amount;
+    return [z.amount, z.amount, at(fx), at(fy)];
+  }
+
   // ── state helpers ────────────────────────────────────────────────────────────
   private snap(): Snapshot {
     return JSON.stringify({
@@ -378,6 +388,8 @@ class MockEngine {
       motion_blur: this.motionBlur,
       show_keys: this.showKeys,
       crop: this.crop ? { ...this.crop } : null,
+      undo_depth: this.undoStack.length,
+      redo_depth: this.redoStack.length,
       frame_preset: this.frame.padding <= 0 ? "none" : this.frame.padding < 0.06 ? "subtle" : "studio",
       background_preset: this.bgPreset,
       frame: structuredClone(this.frame),

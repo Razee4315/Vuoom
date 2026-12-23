@@ -16,6 +16,8 @@ const FRAME_POLL_MS = 66;
 export const BUBBLE_SIZE = 0.28;
 export const BUBBLE_MARGIN = 0.035;
 
+const [cameras, setCameras] = createSignal<CameraDevice[]>([]);
+let camerasGen = 0;
 let camerasCache: Promise<CameraDevice[]> | null = null;
 const [cameraLoadError, setCameraLoadError] = createSignal(false);
 export { cameraLoadError };
@@ -23,22 +25,30 @@ export { cameraLoadError };
 /** Connected cameras (cached; `refresh` re-reads the system). */
 export function loadCameras(refresh = false): Promise<CameraDevice[]> {
   if (!camerasCache || refresh) {
+    const gen = ++camerasGen;
     setCameraLoadError(false);
-    camerasCache = invoke<CameraDevice[]>("list_cameras").catch(() => {
-      setCameraLoadError(true);
-      return [];
-    });
+    camerasCache = invoke<CameraDevice[]>("list_cameras")
+      .then((res) => {
+        if (gen === camerasGen) setCameras(res);
+        return res;
+      })
+      .catch(() => {
+        if (gen === camerasGen) {
+          setCameraLoadError(true);
+          setCameras([]);
+        }
+        return [];
+      });
   }
   return camerasCache;
 }
 
 export const retryCameras = (): Promise<CameraDevice[]> => loadCameras(true);
 
-/** A signal holding the camera list, loaded on mount. */
+/** A signal holding the shared camera list, refreshed on mount. */
 export function createCameras() {
-  const [cameras, setCameras] = createSignal<CameraDevice[]>([]);
   onMount(() => {
-    void loadCameras(true).then(setCameras);
+    void loadCameras(true);
   });
   return cameras;
 }
@@ -101,6 +111,7 @@ const CAMERA_FIRST_FRAME_TIMEOUT_MS = 4000;
 export function useCameraPreview(on: () => boolean) {
   const [url, setUrl] = createSignal<string | null>(null);
   const [starting, setStarting] = createSignal(false);
+  const [attempt, setAttempt] = createSignal(0);
   let timer: number | undefined;
   let startTimer: number | undefined;
   let gen = 0;
@@ -144,6 +155,7 @@ export function useCameraPreview(on: () => boolean) {
   createEffect(() => {
     const active = on();
     const choice = { on: prefs.recordCamera(), device: prefs.cameraDevice() };
+    void attempt();
     const g = ++gen;
     polling = false;
     clearPoll();
@@ -164,7 +176,12 @@ export function useCameraPreview(on: () => boolean) {
         polling = true;
         schedule(g);
         startTimer = window.setTimeout(() => {
-          if (g === gen && !url()) setStarting(false);
+          if (g === gen && !url()) {
+            polling = false;
+            clearPoll();
+            setStarting(false);
+            void invoke("set_camera_preview", { on: false }).catch(() => undefined);
+          }
         }, CAMERA_FIRST_FRAME_TIMEOUT_MS);
       })
       .catch(() => {
@@ -180,7 +197,8 @@ export function useCameraPreview(on: () => boolean) {
     show(null);
     void invoke("set_camera_preview", { on: false }).catch(() => undefined);
   });
-  return { url, starting };
+  const retry = () => setAttempt((n) => n + 1);
+  return { url, starting, retry };
 }
 
 /** The live webcam bubble: the frame mirrored in a circle, or a quiet placeholder while
@@ -208,7 +226,10 @@ export function CameraPicker(props: { class?: string }): JSX.Element {
           classList={{ on: m.open, off: !prefs.recordCamera() }}
           ref={m.ref}
           data-tip={prefs.recordCamera() ? cameraName(cameras()) : t("Add your webcam as a bubble over the recording")}
-          onClick={m.toggle}
+          onClick={() => {
+            if (!m.open) void loadCameras(true);
+            m.toggle();
+          }}
         >
           <Icon name={prefs.recordCamera() ? "camera" : "cameraOff"} size={14} />
           <span>{prefs.recordCamera() ? t("Camera") : t("No camera")}</span>

@@ -25,7 +25,6 @@ const P: Record<string, string> = {
   play: "M8 5.6v12.8a.9.9 0 0 0 1.38.76l10.1-6.4a.9.9 0 0 0 0-1.52l-10.1-6.4A.9.9 0 0 0 8 5.6z",
   pause: "M6 5h4.4v14H6zM13.6 5H18v14h-4.4z",
   toStart: "M6 5h2.5v14H6zM20 5.8v12.4a.8.8 0 0 1-1.25.66L9.6 12.66a.8.8 0 0 1 0-1.32l9.15-6.2A.8.8 0 0 1 20 5.8z",
-  toEnd: "M18 5h-2.5v14H18zM4 5.8v12.4a.8.8 0 0 0 1.25.66l9.15-6.2a.8.8 0 0 0 0-1.32L5.25 5.14A.8.8 0 0 0 4 5.8z",
   loop: "M17 2l4 4-4 4M3 11v-1a4 4 0 0 1 4-4h14M7 22l-4-4 4-4M21 13v1a4 4 0 0 1-4 4H3",
   zoomIn: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L21 21M10.5 7.5v6M7.5 10.5h6",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M9 21h6",
@@ -37,7 +36,6 @@ const P: Record<string, string> = {
   cameraOff:
     "M9 7h4.5a2 2 0 0 1 2 2v2.5M15.5 15a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 1.3-1.9M15.5 10.5l5.5-3.5v10l-3-1.9M3 3l18 18",
   waves: "M3 12h1.5M6.5 9v6M10 5.5v13M13.5 8v8M17 10v4M20.5 12h.01",
-  zoomOut: "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM15.5 15.5L21 21M7.5 10.5h6",
   speed: "M5 5l7 7-7 7M13 5l7 7-7 7",
   cut: "M6 8.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2zM6 20.6a2.6 2.6 0 1 0 0-5.2 2.6 2.6 0 0 0 0 5.2zM8.1 7.8L20 19M8.1 16.2L20 5",
   sparkle:
@@ -64,9 +62,7 @@ const P: Record<string, string> = {
   info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 11v5M12 7.5h.01",
   warning: "M12 3L2.5 20h19L12 3zm0 7v4m0 3.5h.01",
   command: "M9 6v12M15 6v12M6 9h12M6 15h12M6 9a3 3 0 1 1 3-3M18 9a3 3 0 1 0-3-3M6 15a3 3 0 1 0 3 3M18 15a3 3 0 1 1-3 3",
-  sun: "M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10zM12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4",
   palette: "M12 22a10 10 0 1 1 10-10c0 2.8-2.2 4-4 4h-2a2 2 0 0 0-1.5 3.3A1.6 1.6 0 0 1 12 22zM7.5 11h.01M10 7h.01M14 7h.01M16.5 11h.01",
-  pin: "M12 17v5M9 3h6l-1 6 3 3v2H7v-2l3-3z",
   target: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 16a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM12 12h.01",
   cursor: "M5 3l6 15.5 2.3-6.2 6.2-2.3z",
   text: "M5 7V5h14v2M12 5v14M9 19h6",
@@ -80,7 +76,6 @@ const P: Record<string, string> = {
   pen: "M9 20l-4.4.9.9-4.4L15.4 5.6a1.6 1.6 0 0 1 2.3 0l.7.7a1.6 1.6 0 0 1 0 2.3zM4 22h10",
   mask: "M4 4h16v16H4zM5 19L19 5",
   lock: "M5 11h14v9H5zM8 11V7a4 4 0 0 1 8 0v4",
-  unlock: "M5 11h14v9H5zM8 11V7a4 4 0 0 1 7.5-2",
   sliders: "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6",
   wand: "M15 4V2M15 16v-2M8 9h2M20 9h2M17.8 11.8L19 13M17.8 6.2L19 5M3 21l9-9M12.2 6.2L11 5",
   timer: "M12 22a8 8 0 1 0 0-16 8 8 0 0 0 0 16zM12 10v4l2 2M9 2h6",
@@ -94,7 +89,6 @@ const P: Record<string, string> = {
   external: "M15 3h6v6M10 14L21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
   reset: "M3 12a9 9 0 1 0 2.6-6.4L3 8M3 3v5h5",
   drive: "M22 12H2M5.5 5.1L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.8 4H7.2a2 2 0 0 0-1.7 1.1zM6 16h.01M10 16h.01",
-  bolt: "M13 2L3 14h9l-1 8 10-12h-9z",
   compact: "M4 9h16M4 15h16",
   grow: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7",
   shrink: "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7",
@@ -114,7 +108,7 @@ export function Icon(props: {
   class?: string;
 }): JSX.Element {
   const size = () => props.size ?? 16;
-  const solid = () => props.fill ?? ["play", "pause", "toStart", "toEnd"].includes(props.name);
+  const solid = () => props.fill ?? ["play", "pause", "toStart"].includes(props.name);
   return (
     <svg
       class={props.class}

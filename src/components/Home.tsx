@@ -20,6 +20,7 @@ const fmtDuration = (secs: number) => {
 
 export default function Home() {
   const ed = useEditor();
+  const recordPending = () => ed.recordStep() === "pending";
   const recordLabel = () => {
     switch (ed.recordMode()) {
       case "region": return t("Record region");
@@ -31,6 +32,21 @@ export default function Home() {
   return (
     <main class="home">
       <div class="home-content">
+        <Show when={ed.engineError()}>
+          {(err) => (
+            <Banner
+              kind="error"
+              class="home-engine-error"
+              action={
+                <button type="button" class="btn sm" onClick={() => void ed.copyDiagnostics()}>
+                  <Icon name="copy" size={13} /> {t("Copy diagnostic report")}
+                </button>
+              }
+            >
+              {err()}
+            </Banner>
+          )}
+        </Show>
         <PermissionsCard />
         <section class="home-capture" aria-label={t("New recording")}>
           <h1 class="home-title">{t("New recording")}</h1>
@@ -84,11 +100,16 @@ export default function Home() {
           <button
             type="button"
             class="btn record lg home-record"
+            disabled={recordPending() || !!ed.engineError()}
+            aria-busy={recordPending()}
             data-tip={t("Start a new recording")}
             data-kbd={RECORD_KEYS}
             onClick={() => void ed.startRecord()}
           >
-            <span class="rec-dot" /> {recordLabel()}
+            <Show when={recordPending()} fallback={<span class="rec-dot" />}>
+              <span class="spinner btn-spinner" aria-hidden="true" />
+            </Show>
+            {recordPending() ? t("Preparing…") : recordLabel()}
           </button>
         </section>
 

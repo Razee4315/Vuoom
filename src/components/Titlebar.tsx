@@ -12,6 +12,7 @@ import WindowControls from "../WindowControls";
 
 export default function Titlebar() {
   const ed = useEditor();
+  const recordPending = () => ed.recordStep() === "pending";
   const [draftName, setDraftName] = createSignal("");
   let nameInputEl: HTMLInputElement | undefined;
   let nameBtnEl: HTMLButtonElement | undefined;
@@ -186,11 +187,16 @@ export default function Titlebar() {
         <button
           type="button"
           class="btn record sm tb-record"
+          disabled={recordPending()}
+          aria-busy={recordPending()}
           data-tip={t("Start a new recording")}
           data-kbd="Ctrl+Shift+R"
           onClick={() => void ed.startRecord()}
         >
-          <span class="rec-dot" /> {t("Record")}
+          <Show when={recordPending()} fallback={<span class="rec-dot" />}>
+            <span class="spinner btn-spinner" aria-hidden="true" />
+          </Show>
+          {recordPending() ? t("Preparing…") : t("Record")}
         </button>
       </Show>
 

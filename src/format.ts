@@ -102,7 +102,7 @@ const ENGINE_PATTERNS: [RegExp, (m: RegExpExecArray) => string][] = [
   [/^The camera stopped early \((.+)\)\.$/, (m) => t("The camera stopped early ({why}).", { why: friendlyError(m[1]) })],
   [/^(.+) is unavailable \((.+)\)$/, (m) => t("{camera} is unavailable ({why})", { camera: m[1], why: m[2] })],
   [/^(.+) has no usable format \((.+)\)$/, (m) => t("{camera} has no usable format ({why})", { camera: m[1], why: m[2] })],
-  [/^(.+) reported no frame size$/, (m) => t("{camera} reported no frame size", { camera: m[1] })],
+  [/^microphone unavailable \((.+)\)$/, () => t("the microphone isn't available, choose another one")],
   [/^camera: (.+)$/, (m) => t("Camera: {why}", { why: friendlyError(m[1]) })],
   [/^audio: (.+)$/, (m) => t("Audio: {why}", { why: friendlyError(m[1]) })],
   [/^captions: (.+)$/, (m) => t("Captions: {why}", { why: friendlyError(m[1]) })],
@@ -184,14 +184,49 @@ const ENGINE_SENTENCES = new Set([
   tk("no free file name left in that folder"),
   tk("Can't clear storage while recording."),
   tk("That file isn't a picture Vuoom can read."),
+  tk("That picture is too large."),
   tk("That picture is too narrow to use."),
   tk("That picture is too big for a pointer."),
+  tk("That display isn't connected any more. Choose what to record again."),
+  tk("That can't be recorded right now. Choose something else to record."),
+  tk("Stop the recording before opening another clip."),
+  tk("The picture is no longer being recorded. Stop the recording, then check your disk space and what you chose to record."),
+  tk("Vuoom couldn't write to the recording drive. Check that it has free space."),
+  tk("Vuoom couldn't keep a safety copy of this take. Save it as a project before you close Vuoom."),
+  tk("The microphone stopped early, so part of its sound is missing."),
+  tk("The computer's sound stopped early, so part of it is missing."),
+  tk("the audio device was disconnected"),
+  tk("the microphone sent no sound"),
+  tk("no microphone found"),
+  tk("its video format isn't supported"),
+  tk("it was disconnected or the disk is full"),
+  tk("The take couldn't be added. File > Recover last session opens it on its own."),
+  tk("The take was only partly added. File > Recover last session opens it on its own."),
+  tk("There isn't enough disk space to add the take. Free up some space and try again."),
+  tk("Vuoom can't write to that folder. Choose another one."),
+  tk("Vuoom couldn't finish an earlier save of this project. Close anything that is using its folder and try again."),
+  tk("This project's recording is damaged."),
+  tk("This project's sound is damaged."),
+  tk("This project has a frame size, length or frame rate Vuoom can't use."),
+  tk("This project uses a picture from the network, so it was left out. Choose the picture again to use it."),
+  tk("A frame of this recording is damaged."),
+  tk("Nothing is left to export: the whole clip is cut or trimmed away."),
+  tk("This is too much for one WebP file. Shorten the clip or make it narrower."),
+  tk("The graphics card stopped responding. Try again."),
+  tk("This picture is too large for the graphics card. Try a smaller size."),
+  tk("The text is too large for the graphics card. Try a smaller text or output size."),
+  tk("There are too many drawings on screen at once."),
 ]);
 
 /// Map raw engine error strings to friendly, actionable copy in the interface language,
-/// before they hit a status line. Anything unrecognized passes through unchanged.
+/// before they hit a status line. Anything unrecognized passes through unchanged. A take can
+/// come back with several notes, one to a line.
 export function friendlyError(e: unknown): string {
-  const msg = String(e);
+  const lines = String(e).split("\n");
+  return lines.length > 1 ? lines.map(friendlyLine).join(" ") : friendlyLine(lines[0]);
+}
+
+function friendlyLine(msg: string): string {
   const friendly = FRIENDLY.find(([key]) => msg.includes(key));
   if (friendly) return friendly[1]();
   if (ENGINE_SENTENCES.has(msg)) return t(msg);

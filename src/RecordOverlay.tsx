@@ -1,6 +1,6 @@
 import { createEffect, createSignal, onMount, onCleanup, For, Show } from "solid-js";
 import { invoke, listen } from "./bridge";
-import { dialogA11y } from "./dialog";
+import { dialogA11y, lockAppInert } from "./dialog";
 import { friendlyError } from "./format";
 import { t } from "./i18n";
 import { Icon } from "./icons";
@@ -15,6 +15,7 @@ import {
   createAudioDevices,
   createLevels,
   LevelMeter,
+  loadAudioDevices,
   micName,
   useMicCheck,
 } from "./components/AudioControls";
@@ -25,6 +26,7 @@ import {
   cameraMenuItems,
   cameraName,
   createCameras,
+  loadCameras,
   pushCameraChoice,
   useCameraPreview,
   waitForCameraChoice,
@@ -129,6 +131,8 @@ export default function RecordOverlay(props: {
   const [elapsed, setElapsed] = createSignal(0);
   const [paused, setPaused] = createSignal(false);
   const [targetMeta, setTargetMeta] = createSignal("");
+  const [trouble, setTrouble] = createSignal<string | null>(null);
+  const activeTrouble = () => (phase() === "recording" ? trouble() : null);
   // Audio: the mic check feeds the HUD meter while framing (and through "preparing", so the
   // check stays warm); during the take the engine's own capture feeds the panel meters.
   const audioDevices = createAudioDevices();
@@ -171,9 +175,14 @@ export default function RecordOverlay(props: {
 
   // Live "director's monitor": the backend streams a zoom-tracked preview to this canvas.
   const preview = createPreviewClient();
+  preview.onCanvasReplaced?.((el) => setCanvas(el));
   const [canvas, setCanvas] = createSignal<HTMLCanvasElement | undefined>();
   const [docHidden, setDocHidden] = createSignal(document.hidden);
   let shotEl: HTMLImageElement | undefined;
+  const [shotSize, setShotSize] = createSignal({ w: 0, h: 0 });
+  // The editor behind stays out of reach until the take is over, not only while framing:
+  // Space or Tab would otherwise land on its hidden buttons.
+  onCleanup(lockAppInert());
 
   // Physical px per CSS px. The backdrop screenshot is an exact pixel map of the recorded
   // monitor stretched across the viewport, so its natural size over the viewport is the
@@ -181,10 +190,9 @@ export default function RecordOverlay(props: {
   // work-area-sized "fullscreen"). Without a backdrop, fall back to devicePixelRatio.
   const toPhysical = () => {
     const dpr = window.devicePixelRatio || 1;
-    return {
-      sx: shotEl?.naturalWidth ? shotEl.naturalWidth / window.innerWidth : dpr,
-      sy: shotEl?.naturalHeight ? shotEl.naturalHeight / window.innerHeight : dpr,
-    };
+    const shot = shotSize();
+    const view = vp();
+    return { sx: shot.w ? shot.w / view.w : dpr, sy: shot.h ? shot.h / view.h : dpr };
   };
 
   const panelMode = (): PanelMode =>
@@ -228,8 +236,10 @@ export default function RecordOverlay(props: {
     // record full screen.
     if (!windowMode && p.ratio !== "full" && (!r || r.w < 8 || r.h < 8)) return;
     stillRegion = null; // recomputed below; never reuse a previous attempt's rect
+    setTrouble(null);
     setCount(prefs.countdown());
     setPhase("preparing"); // instant acknowledgment on the HUD button; panel waits until resized
+    let shrinking = false;
     try {
       await waitForCameraChoice();
       if (control() !== "open") return;
@@ -286,6 +296,7 @@ export default function RecordOverlay(props: {
       }
       // Shrink and park the host window BEFORE leaving the selector phase so the floating
       // panel never expands fullscreen over the desktop.
+      shrinking = true;
       await invoke("enter_stopbar", { mode: panelMode(), large: layout.panelLarge() });
       // Cancelled while the engine set up: the cancel's restore ran after the shrink (the
       // commands run in order), so stop here and leave the editor window as it now is.
@@ -308,8 +319,11 @@ export default function RecordOverlay(props: {
       runCountdown();
     } catch (e) {
       if (control() !== "open") return; // cancelled meanwhile: the editor already has control
-      setPhase("select");
       toast(t("Could not start recording: {why}", { why: friendlyError(e) }), "error");
+      // A window left half way to its panel size can't be the selector again: back to the
+      // editor, which puts the window right.
+      if (shrinking) cancel();
+      else setPhase("select");
     }
   };
 
@@ -337,34 +351,25 @@ export default function RecordOverlay(props: {
     void beginRecording();
   };
 
-  // Bind the panel canvas to the live preview stream whenever monitor mode is active.
+  // Bind the panel canvas to the live preview stream while recording with the monitor on.
   // Toggling Mini Bar disconnects the WebSocket and cancels rAF work; toggling Live
-  // Preview back on attaches the newly mounted canvas immediately. During countdown the
-  // still is painted after `connect()` settles (the mock client resets on connect).
-  // While the window is hidden (minimized / occluded) the monitor stream is released so no
+  // Preview back on attaches the newly mounted canvas immediately. The countdown shows a
+  // still instead (`paintStill`): there is nothing live to stream yet. While the window is hidden (minimized / occluded) the monitor stream is released so no
   // frames are decoded or painted; capture, the elapsed clock and the stop hotkey carry on.
   createEffect(() => {
-    const p = phase();
     const el = canvas();
-    const active = (p === "countdown" || p === "recording") && prefs.livePreview() && !docHidden();
+    const active = phase() === "recording" && prefs.livePreview() && !docHidden();
     if (!active || !el) {
       preview.disconnect();
       return;
     }
     preview.attach(el);
-    const paint = () => {
-      if (phase() === "countdown") paintStill();
-    };
     let cancelled = false;
     void invoke<{ port: number; token: string }>("preview_port")
       .then((conn) => {
-        if (cancelled) return;
-        preview.connect(conn.port, conn.token);
-        paint();
+        if (!cancelled) preview.connect(conn.port, conn.token);
       })
-      .catch(() => {
-        if (!cancelled) paint();
-      });
+      .catch(() => undefined); // no picture in the panel; the take itself carries on
     onCleanup(() => {
       cancelled = true;
     });
@@ -374,11 +379,10 @@ export default function RecordOverlay(props: {
   // overlay is still fullscreen. `null` = no still to show.
   let stillRegion: { x: number; y: number; w: number; h: number } | null = null;
 
-  // Draw the frozen backdrop cropped to the recorded region into the preview canvas at
+  // Draw the frozen backdrop cropped to the recorded region into the countdown's canvas at
   // the stream's own resolution (matching `live_preview::PREVIEW_WIDTH`).
-  const paintStill = () => {
-    const el = canvas();
-    if (!el || !shotEl?.naturalWidth || !stillRegion) return;
+  const paintStill = (el: HTMLCanvasElement) => {
+    if (!shotEl?.naturalWidth || !stillRegion) return;
     const ctx = el.getContext("2d");
     if (!ctx) return;
     const aspect = stillRegion.w / stillRegion.h;
@@ -402,10 +406,12 @@ export default function RecordOverlay(props: {
   const beginRecording = async () => {
     if (control() !== "open") return;
     setControl("committed");
+    setTrouble(null);
     try {
       await waitForCameraChoice();
       await invoke("set_zoom_amount", { amount: props.zoom });
       await invoke("start_recording");
+      shotEl = undefined; // a decoded 4K screenshot is tens of megabytes
       setPhase("recording");
       startMs = Date.now();
       startElapsedTimer();
@@ -436,13 +442,19 @@ export default function RecordOverlay(props: {
 
   // Pause/resume: capture keeps running, the paused span becomes a cut at stop time.
   // The elapsed counter freezes so the readout matches what will actually be kept.
+  let pausing = false;
   const togglePause = async () => {
+    if (pausing) return;
+    pausing = true;
     const next = !paused();
     try {
       await invoke("set_record_paused", { paused: next });
     } catch {
       return; // not recording (race with stop), leave the UI as is
+    } finally {
+      pausing = false;
     }
+    if (phase() !== "recording") return; // stopped meanwhile: the clock stays stopped
     setPaused(next);
     if (next) {
       stopTimer();
@@ -642,7 +654,7 @@ export default function RecordOverlay(props: {
   const onMove = (e: PointerEvent) => {
     if (!drag) {
       // Idle hover: show what a press here would do.
-      if (phase() === "select" && preset().ratio !== "full") setCursor(cursorFor(hitTest(e.clientX, e.clientY)));
+      if (phase() === "select" && preset().ratio !== "full" && !windowMode()) setCursor(cursorFor(hitTest(e.clientX, e.clientY)));
       return;
     }
     dragMoved = true;
@@ -843,14 +855,21 @@ export default function RecordOverlay(props: {
     const unlistenStop = listen("stop-hotkey", () => {
       if (phase() === "recording") void stop();
     });
+    // Persistent mid-take warning (e.g. dropped frames, audio/camera hiccup, low disk).
+    const unlistenTrouble = listen<string>("capture-trouble", (msg) => {
+      // Kept from the first moment: it can arrive before "recording" shows.
+      if (typeof msg === "string" && msg.trim()) setTrouble(friendlyError(msg));
+    });
     onCleanup(() => {
       window.removeEventListener("keydown", onKey);
       document.removeEventListener("visibilitychange", onVisibility);
       void unlistenStop.then((un) => un());
+      void unlistenTrouble.then((un) => un());
       clearCountdown();
       stopTimer();
       cancelMoveFrame();
       preview.disconnect();
+      preview.detach?.();
     });
   });
 
@@ -887,8 +906,8 @@ export default function RecordOverlay(props: {
   const heavyTake = () => {
     const r = preset().ratio === "full" ? null : sel();
     const { sx, sy } = toPhysical();
-    const w = r ? r.w * sx : window.innerWidth * sx;
-    const h = r ? r.h * sy : window.innerHeight * sy;
+    const w = (r ? r.w : vp().w) * sx;
+    const h = (r ? r.h : vp().h) * sy;
     return w * h >= HEAVY_PIXELS && prefs.captureFps() >= 60 && (navigator.hardwareConcurrency || 8) < 12;
   };
   const windowMode = () => props.target?.kind === "window";
@@ -896,6 +915,7 @@ export default function RecordOverlay(props: {
   /** Show or hide the live picture. Applies at once, also mid-take: off, the engine stops
    *  copying preview frames and collapses the floating panel into the slim Mini Bar. */
   const setLivePreview = (on: boolean) => {
+    if (phase() === "finalizing") return;
     prefs.livePreview.set(on);
     void invoke("set_live_preview", { on }).catch(() => undefined);
     if (phase() !== "select" && phase() !== "preparing") {
@@ -904,6 +924,7 @@ export default function RecordOverlay(props: {
   };
   /** Switch the live monitor between its compact size and a bigger preview. */
   const togglePanelSize = () => {
+    if (phase() === "finalizing") return;
     const next = !layout.panelLarge();
     layout.panelLarge.set(next);
     if (phase() !== "select" && phase() !== "preparing") {
@@ -913,7 +934,7 @@ export default function RecordOverlay(props: {
   /** The bubble's spot: the bottom right of the recorded area, sized like a new take's. */
   const bubbleSpot = () => {
     const whole = windowMode() || preset().ratio === "full";
-    const r = whole ? { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight } : sel();
+    const r = whole ? { x: 0, y: 0, ...vp() } : sel();
     if (!r) return null;
     const size = Math.max(44, r.h * BUBBLE_SIZE);
     const m = r.h * BUBBLE_MARGIN;
@@ -987,7 +1008,16 @@ export default function RecordOverlay(props: {
             <Show
               when={prefs.livePreview()}
               fallback={
-                <div class="rec-mini" data-tauri-drag-region>
+                <>
+                  <Show when={activeTrouble()}>
+                    {(msg) => (
+                      <div class="rec-trouble mini" role="alert" title={msg()}>
+                        <Icon name="warning" size={12} />
+                        <span>{msg()}</span>
+                      </div>
+                    )}
+                  </Show>
+                  <div class="rec-mini" data-tauri-drag-region>
                   <span class="rec-grip" data-tauri-drag-region aria-hidden="true">
                     <Icon name="grip" size={14} />
                   </span>
@@ -1086,6 +1116,7 @@ export default function RecordOverlay(props: {
                     </button>
                   </Show>
                 </div>
+                </>
               }
             >
               <div class="rec-drag" data-tauri-drag-region>
@@ -1121,6 +1152,7 @@ export default function RecordOverlay(props: {
                   <button
                     type="button"
                     class="rec-icon-btn"
+                    disabled={phase() === "finalizing"}
                     aria-label={t("Hide live preview")}
                     data-tip={t("Collapse to mini bar (hides live preview)")}
                     onClick={() => setLivePreview(false)}
@@ -1130,6 +1162,7 @@ export default function RecordOverlay(props: {
                   <button
                     type="button"
                     class="rec-icon-btn"
+                    disabled={phase() === "finalizing"}
                     aria-label={layout.panelLarge() ? t("Make the panel smaller") : t("Make the preview bigger")}
                     data-tip={
                       layout.panelLarge()
@@ -1142,6 +1175,14 @@ export default function RecordOverlay(props: {
                   </button>
                 </div>
               </div>
+              <Show when={activeTrouble()}>
+                {(msg) => (
+                  <div class="rec-trouble" role="alert" title={msg()}>
+                    <Icon name="warning" size={13} />
+                    <span>{msg()}</span>
+                  </div>
+                )}
+              </Show>
               <div class="rec-screen" onDblClick={togglePanelSize}>
                 <canvas
                   ref={(el) => {
@@ -1153,6 +1194,7 @@ export default function RecordOverlay(props: {
                   class="rec-canvas"
                 />
                 <Show when={phase() === "countdown"}>
+                  <canvas ref={paintStill} class="rec-canvas rec-still" />
                   <div class="rec-countdown">
                     <div class="rec-ring-wrap">
                       <svg class="rec-ring-svg" viewBox="0 0 84 84" aria-hidden="true">
@@ -1174,21 +1216,35 @@ export default function RecordOverlay(props: {
                   </div>
                 </Show>
                 <Show when={phase() === "recording" && paused()}>
-                  <div class="rec-paused-veil">
+                  <div class="rec-paused-veil" onDblClick={(e) => e.stopPropagation()}>
                     <Icon name="pause" size={24} />
                     <span class="rec-sub">{t("This gap is cut from the take")}</span>
+                    <button
+                      type="button"
+                      class="rec-resume-btn"
+                      onClick={() => void togglePause()}
+                    >
+                      <Icon name="play" size={13} />
+                      {t("Resume")}
+                    </button>
+                  </div>
+                </Show>
+                <Show when={phase() === "finalizing"}>
+                  <div class="rec-saving-veil">
+                    <span class="spinner" aria-hidden="true" />
+                    <span class="rec-sub">{t("Saving take…")}</span>
                   </div>
                 </Show>
                 <Show when={phase() === "recording" && (prefs.recordMic() || prefs.recordSystem())}>
                   <div class="rec-audio">
                     <Show when={prefs.recordMic()}>
-                      <span class="rec-audio-row" data-tip={t("Microphone level")}>
+                      <span class="rec-audio-row">
                         <Icon name="mic" size={11} />
                         <LevelMeter level={paused() ? 0 : levels.mic()} />
                       </span>
                     </Show>
                     <Show when={prefs.recordSystem()}>
-                      <span class="rec-audio-row" data-tip={t("System sound level")}>
+                      <span class="rec-audio-row">
                         <Icon name="volume" size={11} />
                         <LevelMeter level={paused() ? 0 : levels.system()} />
                       </span>
@@ -1279,7 +1335,7 @@ export default function RecordOverlay(props: {
           selRootEl = el;
           dialogA11y(el, t("Select recording area"), cancel, { initialFocus: () => el });
         }}
-        style={preset().ratio === "full" ? undefined : { cursor: cursor() }}
+        style={preset().ratio === "full" || windowMode() ? undefined : { cursor: cursor() }}
         onPointerDown={onDown}
         onPointerMove={onMove}
         onPointerUp={onUp}
@@ -1293,7 +1349,14 @@ export default function RecordOverlay(props: {
           {liveStatus()}
         </span>
         <Show when={props.backdrop}>
-          <img class="sel-shot" ref={(el) => (shotEl = el)} src={props.backdrop!} alt="" draggable={false} />
+          <img
+            class="sel-shot"
+            ref={(el) => (shotEl = el)}
+            src={props.backdrop!}
+            alt=""
+            draggable={false}
+            onLoad={(e) => setShotSize({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
+          />
         </Show>
 
         {/* Four bounded dim rectangles around the selection (zero 100vmax spread shadow). */}
@@ -1339,6 +1402,9 @@ export default function RecordOverlay(props: {
                 <div class="sel-cam-error" role="alert" onPointerDown={(e) => e.stopPropagation()}>
                   <Icon name="cameraOff" size={14} />
                   <span>{t("Camera unavailable")}</span>
+                  <button type="button" class="hud-heavy" onClick={camera.retry}>
+                    {t("Try again")}
+                  </button>
                   <button
                     type="button"
                     class="hud-heavy"
@@ -1412,7 +1478,7 @@ export default function RecordOverlay(props: {
             <span class="hud-sep" />
           </Show>
           <Show
-            when={vp().w >= 880}
+            when={vp().w >= (sel() || heavyTake() ? 1060 : 920)}
             fallback={
               <Menu
                 class="hud-menu"
@@ -1432,7 +1498,13 @@ export default function RecordOverlay(props: {
                     classList={{ on: m.open }}
                     ref={m.ref}
                     aria-label={t("Recording setup")}
-                    onClick={m.toggle}
+                    onClick={() => {
+                      if (!m.open) {
+                        void loadAudioDevices(true);
+                        void loadCameras(true);
+                      }
+                      m.toggle();
+                    }}
                   >
                     <Icon name="sliders" size={14} />
                     <span>{t("Setup")}</span>
@@ -1452,7 +1524,10 @@ export default function RecordOverlay(props: {
                   classList={{ on: m.open, off: !prefs.recordMic() && !prefs.recordSystem() }}
                   ref={m.ref}
                   data-tip={prefs.recordMic() ? micName(audioDevices()) : t("Record your voice or the computer's sound")}
-                  onClick={m.toggle}
+                  onClick={() => {
+                    if (!m.open) void loadAudioDevices(true);
+                    m.toggle();
+                  }}
                 >
                   <Icon name={prefs.recordMic() ? "mic" : prefs.recordSystem() ? "volume" : "micOff"} size={14} />
                   <span>{audioSummary()}</span>
@@ -1474,7 +1549,10 @@ export default function RecordOverlay(props: {
                   ref={m.ref}
                   aria-label={prefs.recordCamera() ? t("Camera: {name}", { name: cameraName(cameras()) }) : t("Camera off")}
                   data-tip={prefs.recordCamera() ? cameraName(cameras()) : t("Add your webcam as a bubble")}
-                  onClick={m.toggle}
+                  onClick={() => {
+                    if (!m.open) void loadCameras(true);
+                    m.toggle();
+                  }}
                 >
                   <Icon name={prefs.recordCamera() ? "camera" : "cameraOff"} size={14} />
                   <span>{prefs.recordCamera() ? t("Camera") : t("No camera")}</span>
@@ -1568,7 +1646,7 @@ export default function RecordOverlay(props: {
               type="button"
               class="hud-cancel"
               aria-label={t("Cancel")}
-              disabled={phase() === "preparing" || control() !== "open"}
+              disabled={control() !== "open"}
               onClick={cancel}
               data-tip={t("Cancel")}
               data-kbd="Esc"

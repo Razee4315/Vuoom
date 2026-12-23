@@ -1,11 +1,9 @@
 // Shared UI primitives: the consolidated component grammar every Vuoom screen builds from.
 // Actions, segmented controls, switches, sliders, sections, fields, roving focus helpers,
-// modals, floating islands, banners, empty states, skeletons, choice cards, swatch groups, menus,
-// tooltips, toasts.
+// banners, empty states, choice cards, swatch groups, menus, tooltips, toasts.
 
 import { createEffect, createSignal, For, Index, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
-import { dialogA11y } from "./dialog";
 import { t } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { keyCaps, keyText } from "./platform";
@@ -48,42 +46,7 @@ export function createRovingTabindex(
   };
 }
 
-/** Interruptible mount/exit helper: keeps exiting surfaces mounted for `exitMs` unless reduced motion is active. */
-export function createPresence(
-  when: () => boolean,
-  exitMs = 140,
-): { mounted: () => boolean; exiting: () => boolean } {
-  const [mounted, setMounted] = createSignal(when());
-  const [exiting, setExiting] = createSignal(false);
-  let timer: number | undefined;
-  createEffect(() => {
-    clearTimeout(timer);
-    if (when()) {
-      setExiting(false);
-      setMounted(true);
-      return;
-    }
-    if (!mounted()) return;
-    const reduced =
-      document.documentElement.dataset.motion === "reduced" ||
-      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    const wait = reduced ? 0 : exitMs;
-    if (wait <= 0) {
-      setExiting(false);
-      setMounted(false);
-      return;
-    }
-    setExiting(true);
-    timer = window.setTimeout(() => {
-      setExiting(false);
-      setMounted(false);
-    }, wait);
-  });
-  onCleanup(() => clearTimeout(timer));
-  return { mounted, exiting };
-}
-
-// ── buttons & pickers ──────────────────────────────────────────────────────────
+// ── buttons ────────────────────────────────────────────────────────────────────
 
 /** Icon-only button. `tip` becomes the accessible name and hover tooltip, `kbd` the shortcut badge. */
 export function IconButton(props: {
@@ -111,36 +74,6 @@ export function IconButton(props: {
       onClick={(e) => props.onClick?.(e)}
     >
       <Icon name={props.icon} size={props.size ?? 16} />
-    </button>
-  );
-}
-
-/** Shared trigger chrome for dropdown pickers (Audio, Camera, Workspace). */
-export function PickerTrigger(props: {
-  icon: IconName;
-  label: JSX.Element;
-  open?: boolean;
-  off?: boolean;
-  tip?: string;
-  onClick?: (e: MouseEvent) => void;
-  ref?: (el: HTMLButtonElement) => void;
-  class?: string;
-  children?: JSX.Element;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      ref={props.ref}
-      class={`audio-picker picker-trigger ${props.class ?? ""}`}
-      classList={{ on: !!props.open, off: !!props.off }}
-      aria-expanded={props.open}
-      data-tip={props.tip}
-      onClick={(e) => props.onClick?.(e)}
-    >
-      <Icon name={props.icon} size={14} />
-      <span>{props.label}</span>
-      {props.children}
-      <Icon name="chevronDown" size={12} />
     </button>
   );
 }
@@ -360,85 +293,7 @@ export function Field(props: {
   );
 }
 
-// ── containers, cards, feedback ───────────────────────────────────────────────
-
-/** Accessible modal shell sharing .modal-backdrop, .modal, and hardened dialogA11y(). */
-export function Modal(props: {
-  label: string;
-  onClose: () => void;
-  class?: string;
-  backdropClass?: string;
-  initialFocus?: () => HTMLElement | null;
-  closeOnBackdrop?: boolean;
-  children: JSX.Element;
-}): JSX.Element {
-  return (
-    <div
-      class={`modal-backdrop ${props.backdropClass ?? ""}`}
-      onClick={(e) => {
-        if (props.closeOnBackdrop !== false && e.target === e.currentTarget) props.onClose();
-      }}
-    >
-      <div
-        class={`modal ${props.class ?? ""}`}
-        ref={(el) => dialogA11y(el, props.label, props.onClose, { initialFocus: props.initialFocus })}
-        onClick={(e) => e.stopPropagation()}
-      >
-        {props.children}
-      </div>
-    </div>
-  );
-}
-
-export function ModalHeader(props: {
-  title: string;
-  subtitle?: string;
-  onClose?: () => void;
-  closeLabel?: string;
-  aside?: JSX.Element;
-}): JSX.Element {
-  return (
-    <header class="modal-head">
-      <div>
-        <h2>{props.title}</h2>
-        <Show when={props.subtitle}>
-          <p class="muted small">{props.subtitle}</p>
-        </Show>
-      </div>
-      {props.aside}
-      <Show when={props.onClose}>
-        <IconButton icon="close" size={14} tip={props.closeLabel ?? t("Close")} onClick={props.onClose} />
-      </Show>
-    </header>
-  );
-}
-
-export function ModalBody(props: { class?: string; children: JSX.Element }): JSX.Element {
-  return <div class={`modal-body ${props.class ?? ""}`}>{props.children}</div>;
-}
-
-export function ModalFooter(props: { class?: string; children: JSX.Element }): JSX.Element {
-  return <footer class={`modal-actions ${props.class ?? ""}`}>{props.children}</footer>;
-}
-
-/** Opaque floating surface (Stage hint pills, Crop bar, HUDs) using tier-2 elevation. */
-export function Island(props: {
-  class?: string;
-  role?: "toolbar" | "region" | "status" | "group";
-  label?: string;
-  children: JSX.Element;
-}): JSX.Element {
-  return (
-    <Show
-      when={props.role || props.label}
-      fallback={<div class={`island ${props.class ?? ""}`}>{props.children}</div>}
-    >
-      <section class={`island ${props.class ?? ""}`} role={props.role ?? "region"} aria-label={props.label}>
-        {props.children}
-      </section>
-    </Show>
-  );
-}
+// ── cards & feedback ──────────────────────────────────────────────────────────
 
 /** Structured empty state with optional custom geometric SVG art, title, 1-line guidance, and actions. */
 export function EmptyState(props: {
@@ -491,17 +346,6 @@ export function Banner(props: {
         <IconButton icon="close" size={12} class="sm" tip={props.dismissLabel ?? t("Dismiss")} onClick={props.onDismiss} />
       </Show>
     </div>
-  );
-}
-
-/** Pure-CSS 180ms-delayed skeleton block for async loads (0 timers, 0 continuous shimmer). */
-export function Skeleton(props: { width?: string; height?: string; radius?: string; class?: string }): JSX.Element {
-  return (
-    <div
-      class={`skeleton ${props.class ?? ""}`}
-      aria-hidden="true"
-      style={{ width: props.width, height: props.height ?? "14px", "border-radius": props.radius }}
-    />
   );
 }
 
@@ -890,13 +734,16 @@ export function TooltipLayer(): JSX.Element {
     document.addEventListener("focusout", hide);
     document.addEventListener("pointerover", over);
     document.addEventListener("pointerdown", hide, true);
+    document.documentElement.addEventListener("pointerleave", hide);
     window.addEventListener("blur", hide);
     window.addEventListener("keydown", hide, true);
     onCleanup(() => {
+      clearTimeout(timer);
       document.removeEventListener("focusin", focusIn);
       document.removeEventListener("focusout", hide);
       document.removeEventListener("pointerover", over);
       document.removeEventListener("pointerdown", hide, true);
+      document.documentElement.removeEventListener("pointerleave", hide);
       window.removeEventListener("blur", hide);
       window.removeEventListener("keydown", hide, true);
     });

@@ -15,6 +15,9 @@ import { openUrl as tauriOpenUrl, revealItemInDir as tauriReveal } from "@tauri-
 
 export type { Update };
 
+/** The Microsoft Store edition: the Store installs its updates, Vuoom doesn't look for any. */
+export const storeBuild = __STORE_BUILD__;
+
 export const isMock =
   new URLSearchParams(window.location.search).has("mock") || !("__TAURI_INTERNALS__" in window);
 
@@ -93,6 +96,7 @@ export async function askToSave(
   return answer === labels.discard || answer === "No" ? "discard" : "cancel";
 }
 export function check(): Promise<Update | null> {
+  if (__STORE_BUILD__) return Promise.resolve(null);
   if (!isMock) return tauriCheck();
   // `&update=1` offers a fake release (its install "succeeds" and the mock relaunch does
   // nothing); `&update=fail` offers one whose download fails. Without it: up to date.

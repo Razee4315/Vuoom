@@ -19,6 +19,7 @@ import { mod } from "../platform";
 import { INSPECTOR_MAX, INSPECTOR_MIN, layout, prefs, setInspectorW } from "../prefs";
 import ScrubField from "../ScrubField";
 import { TOOLS } from "../shortcuts";
+import { createPointerFrame } from "../sync";
 import type { BoxAnn, CameraCorner, ClickEffect, CropRect, Kind, PointerLook, TextAnn, Tool } from "../types";
 import {
   createRovingTabindex,
@@ -32,6 +33,7 @@ import {
   SwatchGroup,
   Switch,
 } from "../ui";
+import { clearInspectorPage, type InspectorPage, pendingInspectorPage } from "./inspectorNav";
 import { SelectionHandlesArt } from "./StudioArt";
 
 type InspectorTab = "selection" | "clip";
@@ -81,11 +83,19 @@ export default function Inspector() {
     search("");
   }));
   createEffect(on([ed.tool, ed.somethingSelected], () => setManualTab(null)));
+  createEffect(() => {
+    const req = pendingInspectorPage();
+    if (!req) return;
+    setManualTab("clip");
+    search("");
+    setPage(req);
+    clearInspectorPage();
+  });
 
   createEffect(on([page, query, tab], () => scrollEl?.scrollTo(0, 0)));
 
   const onFind = (e: KeyboardEvent) => {
-    if (mod(e) && !e.shiftKey && !e.altKey && e.code === "KeyF" && !ed.isModal()) {
+    if (mod(e) && !e.shiftKey && !e.altKey && e.code === "KeyF" && !ed.keysTaken()) {
       e.preventDefault();
       setManualTab("clip");
       queueMicrotask(() => {
@@ -102,28 +112,45 @@ export default function Inspector() {
   // Resize: the width follows the pointer through a local signal while dragging, and is
   // persisted to localStorage once on release (no storage write per pointermove).
   const [dragW, setDragW] = createSignal<number | null>(null);
+  const frameResize = createPointerFrame();
+  let resizing = false;
   const widthAt = (clientX: number) =>
     Math.round(Math.min(INSPECTOR_MAX, Math.max(INSPECTOR_MIN, window.innerWidth - clientX - 8)));
+  const applyResizeMove = (e: PointerEvent) => {
+    if (!resizing) return;
+    setDragW(widthAt(e.clientX));
+  };
   const onResizeDown = (e: PointerEvent) => {
+    frameResize.cancel();
+    resizing = true;
     setDragW(layout.inspectorW());
-    (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as Element).setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic/inactive pointer */
+    }
     document.body.classList.add("resizing-x");
   };
-  const onResizeMove = (e: PointerEvent) => {
-    if (dragW() !== null) setDragW(widthAt(e.clientX));
-  };
-  const onResizeUp = (e: PointerEvent) => {
-    if (dragW() === null) return;
-    setInspectorW(widthAt(e.clientX));
-    setDragW(null);
+  const onResizeMove = frameResize(applyResizeMove);
+  const finishResize = (commit: boolean, e?: PointerEvent) => {
+    if (!resizing) return;
+    if (commit && e) frameResize.flush(e, applyResizeMove);
+    else if (commit) frameResize.flush();
+    else frameResize.cancel();
+    resizing = false;
     document.body.classList.remove("resizing-x");
-  };
-  const onResizeCancel = () => {
-    if (dragW() === null) return;
-    setInspectorW(dragW()!);
+    const w = dragW();
     setDragW(null);
-    document.body.classList.remove("resizing-x");
+    if (commit && w !== null) setInspectorW(w);
   };
+  onCleanup(() => {
+    frameResize.cancel();
+    if (resizing) {
+      resizing = false;
+      document.body.classList.remove("resizing-x");
+    }
+    setDragW(null);
+  });
 
   const onTabKeyDown = (target: InspectorTab) => (e: KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
@@ -144,10 +171,13 @@ export default function Inspector() {
         aria-hidden="true"
         onPointerDown={onResizeDown}
         onPointerMove={onResizeMove}
-        onPointerUp={onResizeUp}
-        onPointerCancel={onResizeCancel}
-        onLostPointerCapture={onResizeCancel}
-        onDblClick={() => layout.inspectorW.reset()}
+        onPointerUp={(e) => finishResize(true, e)}
+        onPointerCancel={() => finishResize(false)}
+        onLostPointerCapture={() => finishResize(true)}
+        onDblClick={() => {
+          setDragW(null);
+          layout.inspectorW.reset();
+        }}
       />
       <header class="insp-head">
         <div
@@ -219,6 +249,7 @@ export default function Inspector() {
               value={query()}
               onInput={(e) => search(e.currentTarget.value)}
               onKeyDown={(e) => {
+                if (e.isComposing) return;
                 if (e.key === "Escape" && query()) {
                   e.preventDefault();
                   e.stopPropagation();
@@ -949,6 +980,7 @@ function AnnotationProps() {
                 ref={ed.refs.contentInput}
                 onInput={(e) => ed.editText(e.currentTarget.value)}
                 onKeyDown={(e) => {
+                  if (e.isComposing) return;
                   // Enter alone leaves the field; Shift+Enter is a new line.
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -1540,7 +1572,7 @@ const CROPS = (): { id: string; label: string; ratio: number | null }[] => [
 
 const SKIMS = [2, 3, 4, 6, 8];
 
-type EditPage = "frame" | "crop" | "zoom" | "pacing" | "audio" | "captions" | "pointer" | "overlays" | "camera" | "info";
+type EditPage = InspectorPage;
 type EditGroup = { title: string; hint: string; icon: IconName; pages: EditPage[] };
 
 function ClipPanel(props: {
@@ -1666,18 +1698,29 @@ function ClipPanel(props: {
           fallback={
             <div class="edit-menu" ref={menu}>
               <For each={groups()}>
-                {(item) => (
-                  <Show when={item.pages[0] !== "camera" || ed.cameraOverlay()}>
-                    <button type="button" class="btn ghost edit-task" data-page={item.pages[0]} onClick={() => navigate(item.pages[0])}>
-                      <Icon name={item.icon} size={18} />
-                      <span class="choice-card-text">
-                        <strong>{item.title}</strong>
-                        <small>{item.hint}</small>
-                      </span>
-                      <Icon name="chevronRight" size={14} />
-                    </button>
-                  </Show>
-                )}
+                {(item) => {
+                  const capRunning = () => (item.pages.includes("captions") ? ed.captions.job() : null);
+                  return (
+                    <Show when={item.pages[0] !== "camera" || ed.cameraOverlay()}>
+                      <button
+                        type="button"
+                        class="btn ghost edit-task"
+                        data-page={item.pages[0]}
+                        onClick={() => navigate(capRunning() ? "captions" : item.pages[0])}
+                      >
+                        <Icon name={item.icon} size={18} />
+                        <span class="choice-card-text">
+                          <strong>{item.title}</strong>
+                          <small>{capRunning() ? jobLabel(capRunning()!) : item.hint}</small>
+                        </span>
+                        <Show when={capRunning()}>
+                          <span class="sb-dot busy" aria-hidden="true" />
+                        </Show>
+                        <Icon name="chevronRight" size={14} />
+                      </button>
+                    </Show>
+                  );
+                }}
               </For>
               <div class="clip-summary tabular">
                 <button type="button" class="btn ghost sm" data-page="info" onClick={() => navigate("info")}>
@@ -2565,8 +2608,8 @@ function CaptionsSection() {
               <i style={{ "--progress": String(jobFraction(j())) }} />
             </div>
             <p class="note">{jobLabel(j())}</p>
-            <button type="button" class="btn block" onClick={c.cancel}>
-              {t("Cancel")}
+            <button type="button" class="btn block" disabled={c.cancelling()} onClick={c.cancel}>
+              {c.cancelling() ? t("Cancelling…") : t("Cancel")}
             </button>
           </div>
         )}

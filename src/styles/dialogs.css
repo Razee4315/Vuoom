@@ -553,6 +553,34 @@
     display: grid;
     place-items: center;
   }
+  .about-update-progress {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    max-width: 240px;
+  }
+  .about-update-progress .note {
+    margin: 0;
+  }
+  .about-progress-bar {
+    position: relative;
+    width: 100%;
+    height: 4px;
+    overflow: hidden;
+    border-radius: var(--r-full);
+    background: var(--active);
+  }
+  .about-progress-bar > i {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--r-full);
+    background: var(--ink);
+    transform-origin: left center;
+    transform: scaleX(var(--progress, 0));
+  }
 
   /* ── command palette ──────────────────────────────────────────────────── */
 
@@ -841,7 +869,7 @@
   }
   .export-fit {
     display: grid;
-    grid-template-columns: minmax(128px, max-content) minmax(0, 1fr) 72px;
+    grid-template-columns: minmax(128px, max-content) minmax(0, 1fr) minmax(72px, max-content);
     align-items: center;
     gap: 12px;
     color: var(--muted);
@@ -871,7 +899,8 @@
     font-weight: 600;
   }
   .export-fit-btn {
-    width: 72px;
+    min-width: 72px;
+    width: auto;
     justify-content: center;
   }
   @media (max-height: 660px) {

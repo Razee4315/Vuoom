@@ -141,6 +141,7 @@ export class PreviewClient implements PreviewSource {
   private reconnectTimer: number | undefined;
   private closed = true; // true once disconnect() is called, suppresses reconnects
   private needsRefresh = false;
+  private needsReopen = false;
   // Frames can arrive faster than the screen refreshes (live preview, fast scrubbing): keep
   // only the newest and draw it on the next animation frame, so none is drawn for nothing.
   private pending: ArrayBuffer | null = null;
@@ -159,7 +160,9 @@ export class PreviewClient implements PreviewSource {
       return;
     }
     if (this.closed || !this.port) return;
-    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+    const gone = !this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING;
+    if (gone || this.needsReopen) {
+      this.needsReopen = false;
       if (this.reconnectTimer !== undefined) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = undefined;
@@ -190,7 +193,7 @@ export class PreviewClient implements PreviewSource {
     // The new surface is empty, and the engine skips a frame it has already sent. A fresh
     // connection starts with the latest one.
     if (!this.closed && !document.hidden) this.open();
-    else this.needsRefresh = true;
+    else this.needsReopen = true;
   };
 
   /** Give up on WebGL. A canvas that once had a WebGL context can never get a 2D one, so an

@@ -36,7 +36,6 @@
     --playhead-key: var(--key-dark);
 
     --stage-bg: #181818;
-    --stage-dot: #303030;
     --overlay: rgba(8, 7, 6, 0.72);
     --shadow-raised: inset 0 1px 0 var(--rim);
     --shadow-panel: inset 0 1px 0 var(--rim), 0 2px 8px rgba(0, 0, 0, 0.16);
@@ -71,7 +70,6 @@
     --playhead-key: var(--key-light);
 
     --stage-bg: #d8d8d8;
-    --stage-dot: #c3c3c3;
     --overlay: rgba(24, 20, 16, 0.38);
     --shadow-raised: inset 0 1px 0 var(--rim);
     --shadow-panel: inset 0 1px 0 var(--rim), 0 1px 2px rgba(20, 16, 12, 0.08);
@@ -222,8 +220,6 @@
   :root,
   [data-theme] {
     --hairline: color-mix(in srgb, var(--line) 28%, transparent);
-    --stage-a: var(--stage-bg);
-    --stage-b: var(--stage-bg);
     --glass: var(--panel-2);
     --sel: var(--ink);
     --focus: 0 0 0 2px var(--panel), 0 0 0 4px var(--focus-ring);
@@ -233,7 +229,6 @@
     --record-pressed: #af2630;
     --on-record: #ffffff;
     --record-soft: color-mix(in srgb, var(--record-text) 14%, transparent);
-    --record-ring: color-mix(in srgb, var(--record-text) 35%, transparent);
     --ok-soft: color-mix(in srgb, var(--ok) 14%, transparent);
     --warn-soft: color-mix(in srgb, var(--warn) 14%, transparent);
 
@@ -298,13 +293,7 @@
     --ease-standard: cubic-bezier(0.2, 0, 0, 1);
     --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
     --ease-exit: cubic-bezier(0.3, 0, 1, 1);
-
-    /* Legacy duration/easing aliases mapped onto the new scale */
-    --dur-1: var(--dur-fast);
-    --dur-2: var(--dur-normal);
-    --dur-3: var(--dur-slow);
     --ease: var(--ease-standard);
-    --spring: var(--ease-enter);
 
     --titlebar-h: 44px;
     --status-h: 28px;
@@ -333,9 +322,6 @@
     --dur-fast: 0ms;
     --dur-normal: 0ms;
     --dur-slow: 0ms;
-    --dur-1: 0ms;
-    --dur-2: 0ms;
-    --dur-3: 0ms;
   }
   @media (prefers-reduced-motion: reduce) {
     :root {
@@ -343,9 +329,6 @@
       --dur-fast: 0ms;
       --dur-normal: 0ms;
       --dur-slow: 0ms;
-      --dur-1: 0ms;
-      --dur-2: 0ms;
-      --dur-3: 0ms;
     }
   }
 }

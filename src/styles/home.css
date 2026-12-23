@@ -18,6 +18,9 @@
     align-items: center;
     gap: var(--s-6);
   }
+  .home-engine-error {
+    width: min(100%, 540px);
+  }
   .home-capture {
     width: min(100%, 540px);
     display: flex;

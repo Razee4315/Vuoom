@@ -170,6 +170,12 @@ export interface ClipState {
   out_height?: number;
   /** Frames per second the take was recorded at. */
   source_fps?: number;
+  /** The recording's own size in pixels, before any crop. */
+  source_width?: number;
+  source_height?: number;
+  /** How many edits can be undone and redone. */
+  undo_depth?: number;
+  redo_depth?: number;
 }
 
 /** Mirrors vuoom_project::Caption: one caption cue, in source time. */

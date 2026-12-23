@@ -69,7 +69,7 @@ import type {
   ZoomSeg,
   ZoomStyle,
 } from "../types";
-import { mod } from "../platform";
+import { isMac, mod } from "../platform";
 
 /** A box's name, after the tool that makes it: Hide, Highlight (a see-through fill) or Shape. */
 function boxLabel(b: BoxAnn): string {
@@ -185,6 +185,8 @@ export function createEditor() {
   const [clipId, setClipId] = createSignal(0);
   // Output picture dimensions and recorded FPS reported by the engine (null until clip_state returns them).
   const [outSize, setOutSize] = createSignal<{ w: number; h: number } | null>(null);
+  /** The recording's own size in pixels, whatever is cropped or framed. */
+  const [sourceSize, setSourceSize] = createSignal<{ w: number; h: number } | null>(null);
   const [sourceFps, setSourceFps] = createSignal<number | null>(null);
   // True once the loaded clip has edits its project file doesn't hold (annotations, zooms,
   // trim, cuts, speed, frame, click/key overlays). Shown as the dot by the project name.
@@ -197,8 +199,9 @@ export function createEditor() {
   let exportedVersion = -1;
   const [undoDepth, setUndoDepth] = createSignal(0);
   const [redoDepth, setRedoDepth] = createSignal(0);
-  const canUndo = () => hasClip() && undoDepth() > 0;
-  const canRedo = () => hasClip() && redoDepth() > 0;
+  // Not behind the crop editor: its draft would no longer match the clip.
+  const canUndo = () => hasClip() && !cropEdit() && undoDepth() > 0;
+  const canRedo = () => hasClip() && !cropEdit() && redoDepth() > 0;
   const setDirty = (v: boolean) => {
     if (v) {
       editVersion++;
@@ -218,7 +221,8 @@ export function createEditor() {
   /** Ask before an action replaces a clip whose edits are neither saved nor exported.
    *  Resolves true when there is nothing to lose or the user chose to go on. */
   const confirmDiscard = async (message: string, okLabel: string): Promise<boolean> => {
-    if (!hasClip() || !dirty() || editVersion === exportedVersion) return true;
+    // An export keeps a take, but not the edits of a project that has a file of its own.
+    if (!hasClip() || !dirty() || (editVersion === exportedVersion && !projectDir())) return true;
     return (
       (await oneDialog(() =>
         ask(message, { title: t("Discard edits?"), kind: "warning", okLabel, cancelLabel: t("Cancel") }),
@@ -1084,6 +1088,13 @@ export function createEditor() {
   /** The width the last frame was asked for at. */
   let sentWidth = 0;
 
+  // How the picture on the stage moves what was hidden: hide masks are kept where they are
+  // with no zoom, and the camera carries them along. [scale x, scale y, offset x, offset y].
+  const STILL_VIEW = [1, 1, 0, 0];
+  const [maskView, setMaskView] = createSignal<number[]>(STILL_VIEW, {
+    equals: (a, b) => a.every((v, i) => v === b[i]),
+  });
+
   // ── seek throttling (shared by scrubbing, playback, live edits) ────────────────
   let seekBusy = false;
   let seekPending: { t: number; exact: boolean } | null = null;
@@ -1098,7 +1109,8 @@ export function createEditor() {
       const maxWidth = previewWidth(forceExact);
       sentWidth = maxWidth ?? Number.POSITIVE_INFINITY;
       const t0 = performance.now();
-      await invoke("seek", { t, maxWidth });
+      const view = await invoke<number[] | null>("seek", { t, maxWidth, uncropped: cropEdit() });
+      if (view) setMaskView(view);
       const elapsed = performance.now() - t0;
       if (interactive && elapsed > 0) {
         const alpha = elapsed < 1.5 ? 0.05 : 0.25;
@@ -1225,6 +1237,11 @@ export function createEditor() {
       /* no recording */
     }
   };
+  /** What the engine can undo and redo, after anything here guessed at it. */
+  const adoptDepths = (cs: ClipState) => {
+    if (cs.undo_depth !== undefined) setUndoDepth(cs.undo_depth);
+    if (cs.redo_depth !== undefined) setRedoDepth(cs.redo_depth);
+  };
   /// Re-sync trim / speed / zooms from the backend's clip state.
   const refreshClip = async () => {
     try {
@@ -1248,9 +1265,11 @@ export function createEditor() {
       setCameraOverlay(cs.camera ?? null);
       captions.adopt(cs.captions, cs.caption_style);
       if (cs.out_width && cs.out_height) setOutSize({ w: cs.out_width, h: cs.out_height });
+      if (cs.source_width && cs.source_height) setSourceSize({ w: cs.source_width, h: cs.source_height });
       if (typeof cs.source_fps === "number" && cs.source_fps > 0) setSourceFps(cs.source_fps);
       // Covers trim edits and undo/redo, which re-sync clip state through here.
       setDirty(true);
+      adoptDepths(cs);
     } catch {
       /* no recording */
     }
@@ -1386,13 +1405,14 @@ export function createEditor() {
   const nudgeSelected = async (dx: number, dy: number) => {
     const s = selected();
     if (!s) return;
-    const g = movedGeom(s.kind, geomOf(s.kind, s.id), dx, dy);
+    const g = moveItem(s.kind, s.id, geomOf(s.kind, s.id), dx, dy);
     patchAnn(s.kind, s.id, (a) => {
       if (s.kind === "arrow") {
         (a as ArrowAnn).from = [g[0], g[1]];
         (a as ArrowAnn).to = [g[2], g[3]];
       } else if (s.kind === "box") {
-        (a as BoxAnn).rect = { x: g[0], y: g[1], w: g[2], h: g[3] };
+        const [x, y, w, h] = keptGeom(s.kind, s.id, g);
+        (a as BoxAnn).rect = { x, y, w, h };
       } else if (s.kind === "stroke") {
         (a as StrokeAnn).points = mapStroke((a as StrokeAnn).points, g);
       } else {
@@ -1614,8 +1634,12 @@ export function createEditor() {
   /** Wait until everything the user changed has reached the engine: before a save, an export,
    *  an undo or another clip, which would otherwise miss the last drag or keystroke. */
   const flushEdits = async () => {
-    await editsDrained;
-    await syncSlotsDrained();
+    do {
+      await renameChain;
+      await editsDrained;
+      await syncSlotsDrained();
+      // Waiting for one can let another in.
+    } while (editsBusy);
   };
   const pushEdit = (
     key: string,
@@ -1662,12 +1686,34 @@ export function createEditor() {
     setAnns({ ...cur, [LIST[kind]]: list });
   };
 
+  // A box as it is on screen now. Only masks differ from what is kept (see `maskView`).
+  const boxGeom = (b: BoxAnn): number[] => {
+    const { x, y, w, h } = b.rect;
+    return b.shape === "Mask" ? shownMask([x, y, w, h]) : [x, y, w, h];
+  };
+  const shownMask = ([x, y, w, h]: number[]): number[] => {
+    const [sx, sy, ox, oy] = maskView();
+    return [x * sx + ox, y * sy + oy, w * sx, h * sy];
+  };
+  // The other way round: what to keep for a mask drawn or moved to `g` on screen.
+  const keptMask = (g: number[]): number[] => {
+    const [sx, sy, ox, oy] = maskView();
+    return [(g[0] - ox) / sx, (g[1] - oy) / sy, g[2] / sx, g[3] / sy];
+  };
+  const isMaskId = (kind: Kind, id: number) =>
+    kind === "box" && anns().highlights.some((b) => b.id === id && b.shape === "Mask");
+  const keptGeom = (kind: Kind, id: number, g: number[]): number[] => (isMaskId(kind, id) ? keptMask(g) : g);
+  /** An item's geometry moved on screen by (`dx`, `dy`). A mask can reach past the edge of a
+   *  zoomed picture, so it is kept inside the whole picture and not inside what shows. */
+  const moveItem = (kind: Kind, id: number, g: number[], dx: number, dy: number): number[] => {
+    if (!isMaskId(kind, id)) return movedGeom(kind, g, dx, dy);
+    const [sx, sy] = maskView();
+    return shownMask(movedGeom(kind, keptMask(g), dx / sx, dy / sy));
+  };
+
   // Geometry of an annotation as a flat number[] (for the drag override + live updates).
   const geomOf = (kind: Kind, id: number): number[] => {
-    if (kind === "box") {
-      const b = anns().highlights.find((a) => a.id === id)!;
-      return [b.rect.x, b.rect.y, b.rect.w, b.rect.h];
-    }
+    if (kind === "box") return boxGeom(anns().highlights.find((a) => a.id === id)!);
     if (kind === "arrow") {
       const a = anns().arrows.find((x) => x.id === id)!;
       return [a.from[0], a.from[1], a.to[0], a.to[1]];
@@ -1721,7 +1767,8 @@ export function createEditor() {
     }
     return fallback ?? geomOf(kind, id);
   };
-  const applyGeom = async (kind: Kind, id: number, g: number[]) => {
+  const applyGeom = async (kind: Kind, id: number, shown: number[]) => {
+    const g = keptGeom(kind, id, shown);
     if (kind === "box") await invoke("update_box", { id, x: g[0], y: g[1], w: g[2], h: g[3] });
     else if (kind === "arrow")
       await invoke("update_arrow", { id, fx: g[0], fy: g[1], tx: g[2], ty: g[3] });
@@ -1805,7 +1852,7 @@ export function createEditor() {
     }
     for (const b of [...anns().highlights].reverse()) {
       if (!inView(b.range, false)) continue;
-      const [x, y, w, h] = [b.rect.x, b.rect.y, b.rect.w, b.rect.h];
+      const [x, y, w, h] = boxGeom(b);
       if (p.x >= x - TOL() && p.x <= x + w + TOL() && p.y >= y - TOL() && p.y <= y + h + TOL())
         return { kind: "box", id: b.id };
     }
@@ -2162,14 +2209,14 @@ export function createEditor() {
       const og = d.orig;
       const dx = p.x - d.grab.x;
       const dy = p.y - d.grab.y;
-      const g = snapMoveGeom(d.kind, movedGeom(d.kind, og, dx, dy));
+      const g = snapMoveGeom(d.kind, moveItem(d.kind, d.id, og, dx, dy));
       // Translate the rest of the multi-selection by the SAME net delta the primary took
       // (post-snap), so the group moves rigidly and snapping keys off the primary alone.
       let group = d.group;
       if (group?.length) {
         const ndx = g[0] - og[0];
         const ndy = g[1] - og[1];
-        group = group.map((m) => ({ ...m, geom: movedGeom(m.kind, m.orig, ndx, ndy) }));
+        group = group.map((m) => ({ ...m, geom: moveItem(m.kind, m.id, m.orig, ndx, ndy) }));
       }
       setDrag({ ...d, geom: g, group });
     } else if (d.mode === "resize") {
@@ -2283,11 +2330,14 @@ export function createEditor() {
         "create-highlight": "add_highlighter",
       }[d.mode];
       setDrag(null);
-      const x = Math.min(d.start.x, p.x);
-      const y = Math.min(d.start.y, p.y);
-      const w = Math.abs(p.x - d.start.x);
-      const h = Math.abs(p.y - d.start.y);
-      if (w > 0.01 && h > 0.01) {
+      const drawn = [
+        Math.min(d.start.x, p.x),
+        Math.min(d.start.y, p.y),
+        Math.abs(p.x - d.start.x),
+        Math.abs(p.y - d.start.y),
+      ];
+      if (drawn[2] > 0.01 && drawn[3] > 0.01) {
+        const [x, y, w, h] = d.mode === "create-mask" ? keptMask(drawn) : drawn;
         try {
           const id = await invoke<number>(cmd, { x, y, w, h, t: playhead() });
           await refresh();
@@ -2846,7 +2896,9 @@ export function createEditor() {
         mask: { cmd: "add_mask", x: 0.35, y: 0.42, w: 0.3, h: 0.14 },
       };
       const spec = boxSpec[which];
-      const id = await invoke<number>(spec.cmd, { x: spec.x, y: spec.y, w: spec.w, h: spec.h, t: t0 });
+      const at = [spec.x, spec.y, spec.w, spec.h];
+      const [x, y, w, h] = which === "mask" ? keptMask(at) : at;
+      const id = await invoke<number>(spec.cmd, { x, y, w, h, t: t0 });
       await refresh();
       await pushSeek(t0);
       selectAnnotation("box", id);
@@ -2871,7 +2923,7 @@ export function createEditor() {
   // One step at a time: two at once would each count from the same place.
   let historyBusy = false;
   const doUndo = async () => {
-    if (!hasClip() || historyBusy) return;
+    if (!hasClip() || cropEdit() || historyBusy) return;
     historyBusy = true;
     try {
       await flushEdits();
@@ -2880,13 +2932,8 @@ export function createEditor() {
         setStatus(t("Nothing to undo"));
         return;
       }
-      // refreshAll() re-syncs through setDirty(true), which counts as a fresh edit (one more
-      // undo, no redo). Set the real depths after it, or Redo is dead after every Undo.
-      const undos = Math.max(0, undoDepth() - 1);
-      const redos = redoDepth() + 1;
+      // Reads the depths back from the engine too: a run of small edits is one step there.
       await refreshAll();
-      setUndoDepth(undos);
-      setRedoDepth(redos);
       setStatus(t("Undone"));
     } catch (e) {
       fail(t("Undo failed"), e);
@@ -2895,7 +2942,7 @@ export function createEditor() {
     }
   };
   const doRedo = async () => {
-    if (!hasClip() || historyBusy) return;
+    if (!hasClip() || cropEdit() || historyBusy) return;
     historyBusy = true;
     try {
       await flushEdits();
@@ -2904,11 +2951,7 @@ export function createEditor() {
         setStatus(t("Nothing to redo"));
         return;
       }
-      const redos = Math.max(0, redoDepth() - 1);
-      const undos = undoDepth() + 1;
       await refreshAll();
-      setUndoDepth(undos);
-      setRedoDepth(redos);
       setStatus(t("Redone"));
     } catch (e) {
       fail(t("Redo failed"), e);
@@ -3142,7 +3185,7 @@ export function createEditor() {
     }
     // Recording keeps the take before this one; the one before that loses its video now.
     // If that take never reached a project or an export, say so before it goes.
-    const atRisk = add ? null : await invoke<number | null>("take_at_risk").catch(() => null);
+    const atRisk = await invoke<number | null>("take_at_risk", { add }).catch(() => null);
     if (typeof atRisk === "number") {
       const go = await ask(
         t("An earlier take ({length} long) was never saved or exported. Starting a new recording deletes its video for good.", { length: fmt(atRisk) }),
@@ -3377,6 +3420,7 @@ export function createEditor() {
       thumbsLoadedFor = 0;
       thumbGen++;
       setOutSize(null);
+      setSourceSize(null);
       setSourceFps(null);
       setProjectDir(null);
       setProjectName(t("Untitled"));
@@ -3392,7 +3436,7 @@ export function createEditor() {
       setSelCut(null);
       setSelCaption(null);
       setEditingText(null);
-      setCropEdit(null);
+      setCropEdit(false);
       setDirtyRaw(false);
       setUndoDepth(0);
       setRedoDepth(0);
@@ -3438,6 +3482,7 @@ export function createEditor() {
     setHasClip(true);
     setClipId((n) => n + 1);
     setOutSize(null);
+    setSourceSize(null);
     setSourceFps(null);
     setDuration(summary.duration);
     setSelected(null);
@@ -3445,6 +3490,9 @@ export function createEditor() {
     setSelSpeed(null);
     setSelCut(null);
     setSelCaption(null);
+    setEditingText(null);
+    setCropEdit(false);
+    setMaskView(STILL_VIEW);
     const duration = summary.duration.toFixed(1);
     const recorded =
       summary.zooms === 1
@@ -3560,7 +3608,9 @@ export function createEditor() {
   const selZoomFocus = (): Vec2 | null => {
     const z = selectedZoom();
     if (!z || typeof z.mode !== "object") return null;
-    return v2(z.mode.Manual.pos);
+    // It can lie outside a crop made later: the camera then stops at the edge.
+    const { x, y } = v2(z.mode.Manual.pos);
+    return { x: clamp01(x), y: clamp01(y) };
   };
   const applyZoomFocus = async (focus: Vec2 | null) => {
     const i = selZoom();
@@ -3658,15 +3708,22 @@ export function createEditor() {
 
   // ── crop ───────────────────────────────────────────────────────────────────────
   // Presets anchor on the full frame; custom rects come from the Appearance popover.
+  const sameCrop = (a: CropRect | null, b: CropRect | null) =>
+    a === null || b === null ? a === b : (["x", "y", "w", "h"] as const).every((k) => a[k] === b[k]);
   const applyCrop = async (c: CropRect | null) => {
     if (!hasClip()) return;
     try {
       const cs = c
         ? await invoke<ClipState>("set_crop", { x: c.x, y: c.y, w: c.w, h: c.h })
         : await invoke<ClipState>("set_crop");
+      const before = crop();
       setCrop(cs.crop);
+      setZooms(cs.zooms);
       if (cs.out_width && cs.out_height) setOutSize({ w: cs.out_width, h: cs.out_height });
-      await refresh();
+      if (!sameCrop(before, cs.crop)) {
+        await refresh();
+        adoptDepths(cs);
+      }
       await pushSeek(playhead());
       setStatus(c ? t("Crop applied. Annotations stayed on what they point at.") : t("Crop reset to full frame."));
     } catch (e) {
@@ -3675,78 +3732,39 @@ export function createEditor() {
   };
 
   // ── visual crop editing ─────────────────────────────────────────────────────────
-  // While editing, the stage shows the whole uncropped, unframed recording and the crop
-  // editor draws the draft rect on top; Apply writes it (or clears it when it covers the
-  // whole frame), Cancel restores the previous crop. The frame preset comes back either way.
+  // While editing, the stage shows the whole uncropped, unframed recording (`pushSeek` asks
+  // for it) and the crop editor draws the draft on top. The clip itself only changes when the
+  // crop is applied.
   const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
-  type CropFrameSnapshot = { padding: number; radius: number; shadow: number };
-  const [cropEdit, setCropEdit] = createSignal<{
-    prevCrop: CropRect | null;
-    prevFrame: string;
-    prevStyle: CropFrameSnapshot | null;
-    prevDirty: boolean;
-  } | null>(null);
+  const [cropEdit, setCropEdit] = createSignal(false);
   const [cropDraft, setCropDraft] = createSignal<CropRect>(FULL_CROP);
   const beginCropEdit = async () => {
     if (!hasClip() || cropEdit()) return;
-    const prevCrop = crop();
-    const prevFrame = framePreset();
-    const fi = frameInfo();
-    const prevStyle = fi ? { padding: fi.padding, radius: fi.corner_radius, shadow: fi.shadow } : null;
-    const prevDirty = dirty();
     setPlaying(false);
     setTool("select");
     setSelected(null);
     setSelZoom(null);
     setSelSpeed(null);
     setSelCut(null);
-    setCropDraft(prevCrop ?? FULL_CROP);
-    setCropEdit({ prevCrop, prevFrame, prevStyle, prevDirty });
-    const hasFraming =
-      prevFrame !== "none" || (prevStyle !== null && (prevStyle.padding > 0 || prevStyle.radius > 0 || prevStyle.shadow > 0));
-    if (hasFraming) {
-      setFramePreset("none");
-      try {
-        await invoke("set_frame_style", { padding: 0, cornerRadius: 0, shadow: 0 });
-        await refreshFrame();
-        await pushSeek(playhead());
-      } catch {
-        applyFramePreset("none");
-      }
-    }
-    if (prevCrop) await applyCrop(null);
+    setCropDraft(crop() ?? FULL_CROP);
+    setCropEdit(true);
+    await pushSeek(playhead(), true);
   };
   const finishCropEdit = async (apply: boolean) => {
-    const st = cropEdit();
-    if (!st) return;
-    setCropEdit(null);
+    if (!cropEdit()) return;
+    setCropEdit(false);
     const r = cropDraft();
     const whole = r.x <= 1e-5 && r.y <= 1e-5 && r.w >= 1 - 1e-5 && r.h >= 1 - 1e-5;
-    const target = apply ? (whole ? null : r) : st.prevCrop;
-    if (target || crop()) await applyCrop(target);
-    const restoreStyle =
-      st.prevStyle !== null && (st.prevStyle.padding > 0 || st.prevStyle.radius > 0 || st.prevStyle.shadow > 0);
-    if (restoreStyle && st.prevStyle) {
-      try {
-        await invoke("set_frame_style", {
-          padding: st.prevStyle.padding,
-          cornerRadius: st.prevStyle.radius,
-          shadow: st.prevStyle.shadow,
-        });
-        await refreshFrame();
-        await pushSeek(playhead());
-      } catch {
-        if (st.prevFrame !== "none") applyFramePreset(st.prevFrame);
-      }
-    } else if (st.prevFrame !== "none") {
-      applyFramePreset(st.prevFrame);
-    }
-    if (!apply && !st.prevDirty) setDirty(false);
+    const target = whole ? null : r;
+    if (apply && !sameCrop(crop(), target)) await applyCrop(target);
+    else await pushSeek(playhead(), true);
   };
 
   // Centered crop presets: shrink the LONGER side to match the target ratio.
   const centeredCrop = (ratio: number): CropRect => {
-    const srcAspect = frameAspect();
+    // Of the recording itself: a crop is measured on that, whatever is cropped or framed now.
+    const src = sourceSize();
+    const srcAspect = src ? src.w / src.h : frameAspect();
     let w = 1.0;
     let h = 1.0;
     if (srcAspect > ratio) {
@@ -3936,6 +3954,8 @@ export function createEditor() {
     { name: "sand", label: t("Sand"), css: "linear-gradient(135deg,#f2e0c2,#c7a37a)" },
     { name: "solid", label: t("Solid"), css: "#17171a" },
   ];
+  // The picture formats the engine reads on a Mac. Windows brings decoders for many more.
+  const MAC_PICTURES = ["png", "jpg", "jpeg"];
   // Pick a picture file for the backdrop. The engine reads it first, so a file that isn't a
   // picture is refused with a clear message.
   const chooseBackdropPicture = async () => {
@@ -3943,7 +3963,12 @@ export function createEditor() {
     const path = await oneDialog(() =>
       open({
         title: t("Choose a backdrop picture"),
-        filters: [{ name: t("Pictures"), extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"] }],
+        filters: [
+          {
+            name: t("Pictures"),
+            extensions: isMac ? MAC_PICTURES : ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"],
+          },
+        ],
       }),
     );
     if (!path) return;
@@ -3987,6 +4012,8 @@ export function createEditor() {
       setFramePreset(cs.frame_preset);
       setBgPreset(cs.background_preset);
       if (cs.out_width && cs.out_height) setOutSize({ w: cs.out_width, h: cs.out_height });
+      // A wider mat moves the recording, and the annotations with it.
+      await refresh();
     } catch {
       /* no clip */
     }
@@ -4206,7 +4233,12 @@ export function createEditor() {
     const path = await oneDialog(() =>
       open({
         title: t("Choose a pointer picture"),
-        filters: [{ name: t("Pictures"), extensions: ["png", "webp", "gif", "ico", "bmp", "jpg", "jpeg"] }],
+        filters: [
+          {
+            name: t("Pictures"),
+            extensions: isMac ? MAC_PICTURES : ["png", "webp", "gif", "ico", "bmp", "jpg", "jpeg"],
+          },
+        ],
       }),
     );
     if (!path) return;
@@ -5268,8 +5300,13 @@ export function createEditor() {
       .replace(/^[.-]+|[.-]+$/g, "") || "vuoom";
 
   const [saving, setSaving] = createSignal(false);
+  /** Resolves once no save is running. */
+  let saveDone: Promise<void> = Promise.resolve();
   const saveProjectTo = async (dir: string) => {
-    if (saving()) return;
+    if (!saving()) saveDone = writeProject(dir);
+    await saveDone;
+  };
+  const writeProject = async (dir: string) => {
     setSaving(true);
     setStatus(t("Saving project…"), "busy");
     try {
@@ -5464,7 +5501,18 @@ export function createEditor() {
   /** Vuoom is about to end (the window closes, an update or a restart). A take keeps its edits
    *  in its own folder and is offered again next time; a project's would be gone, so ask.
    *  Resolves false when the user would rather stay. */
+  let leaving = false;
+  /** Ask about anything that would be lost, once at a time: `false` also while already asking. */
   const readyToLeave = async (): Promise<boolean> => {
+    if (leaving) return false;
+    leaving = true;
+    try {
+      return await settleBeforeLeaving();
+    } finally {
+      leaving = false;
+    }
+  };
+  const settleBeforeLeaving = async (): Promise<boolean> => {
     if (exporting()) {
       const go = await ask(t("An export is still running. Leaving now stops it."), {
         title: t("Stop the export?"),
@@ -5473,11 +5521,17 @@ export function createEditor() {
         cancelLabel: t("Keep exporting"),
       });
       if (!go) return false;
-      await invoke("cancel_export").catch(() => undefined);
     }
-    if (!hasClip()) return true;
+    // A project half written is no project: let a save that is running finish.
+    await saveDone;
+    if (hasClip() && !(await keepOrDropEdits())) return false;
+    // Only now is it certain: the question about the edits can still be answered with Cancel.
+    if (exporting()) await invoke("cancel_export").catch(() => undefined);
+    return true;
+  };
+  const keepOrDropEdits = async (): Promise<boolean> => {
     await flushEdits();
-    if (dirty() && projectDir() && editVersion !== exportedVersion) {
+    if (dirty() && projectDir()) {
       const answer = await askToSave(t('Save your changes to "{name}"?', { name: projectName() }), {
         title: t("Unsaved changes"),
         save: t("Save"),
@@ -5496,7 +5550,6 @@ export function createEditor() {
     return true;
   };
   if (!isMock) {
-    let leaving = false;
     let unlisten: (() => void) | undefined;
     let disposed = false;
     onCleanup(() => {
@@ -5507,18 +5560,15 @@ export function createEditor() {
       .onCloseRequested(async (event) => {
         // The record flow has its own way out (Stop, or Esc), and a second click on Close
         // while the question is up changes nothing.
-        if (leaving || ownsScreen(recordFlow())) {
+        if (ownsScreen(recordFlow())) {
           event.preventDefault();
           return;
         }
-        leaving = true;
         try {
           if (!(await readyToLeave())) event.preventDefault();
         } catch (e) {
           // Whatever went wrong here must never keep the window from closing.
           console.error("close check failed:", e);
-        } finally {
-          leaving = false;
         }
       })
       .then((un) => {
@@ -5680,6 +5730,7 @@ export function createEditor() {
     hasClip,
     clipId,
     outSize,
+    sourceSize,
     sourceFps,
     tlScrollLeft,
     dirty,
@@ -5818,6 +5869,7 @@ export function createEditor() {
     isGhost,
     annOpacity,
     liveGeom,
+    boxGeom,
     liveFont,
     hitTest,
     onPointerDown,

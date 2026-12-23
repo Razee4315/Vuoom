@@ -17,19 +17,34 @@ on:
       - '.github/workflows/pages.yml'
 
 permissions:
-  contents: write
+  contents: read
+
+# One release at a time: two at once would race on the version bump and the draft.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
+  # ─── Job 0: the checks. Nothing is released from a commit that fails them. ─
+  checks:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
   # ─── Job 1: version check + bump (cheap runner) ───────────────────────────
   check-and-bump:
+    needs: checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       should_release: ${{ steps.bump.outputs.should_release }}
       version: ${{ steps.bump.outputs.version }}
+      sha: ${{ steps.commit.outputs.sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
+          ref: main
           fetch-depth: 0 # full history: list tags + count commits since last tag
 
       - name: Check for changes and bump version
@@ -77,6 +92,21 @@ jobs:
             echo "version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
           fi
 
+      # Both platforms build this exact commit, whatever lands on main meanwhile. Only the
+      # version bump may sit between it and the commit the checks passed on.
+      - name: Pin the commit to release
+        id: commit
+        env:
+          CHECKED: ${{ github.sha }}
+        run: |
+          changed=$(git diff --name-only "$CHECKED" HEAD | grep -vxE 'Cargo.toml|package.json|src-tauri/tauri.conf.json' || true)
+          if [ -n "$changed" ]; then
+            echo "main moved on since the checks ran; the newer push releases instead:" >&2
+            echo "$changed" >&2
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   # ─── Job 2: build + upload (Windows + macOS) ──────────────────────────────
   #
   # Both matrix legs upload into a single draft release so tauri-action can merge
@@ -97,11 +127,13 @@ jobs:
           - platform: macos-15
             args: '--target aarch64-apple-darwin'
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository (with bumped version)
         uses: actions/checkout@v7
         with:
-          ref: main
+          ref: ${{ needs.check-and-bump.outputs.sha }}
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -149,6 +181,7 @@ jobs:
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
           tagName: v__VERSION__
+          releaseCommitish: ${{ needs.check-and-bump.outputs.sha }}
           releaseName: 'Vuoom v__VERSION__'
           releaseBody: |
             ## Vuoom v__VERSION__
@@ -170,6 +203,9 @@ jobs:
     needs: [check-and-bump, release]
     if: needs.check-and-bump.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write # start the website deploy
     steps:
       - name: Publish GitHub Release as Latest
         env:
@@ -182,7 +218,24 @@ jobs:
             echo "No release found for tag $TAG" >&2
             exit 1
           fi
+          # Every installer and a complete update manifest, or it stays a draft: a manifest
+          # without a platform would leave that platform's users unable to update.
+          names=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[].name')
+          for want in '_x64_en-US\.msi$' '_x64-setup\.exe$' '_aarch64\.dmg$' '^latest\.json$'; do
+            echo "$names" | grep -qE "$want" || { echo "The draft has no file matching $want" >&2; exit 1; }
+          done
+          manifest=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" --jq '.[] | select(.name == "latest.json") | .url')
+          gh api -H "Accept: application/octet-stream" "$manifest" |
+            jq -e '.platforms | has("windows-x86_64") and has("darwin-aarch64")' > /dev/null ||
+            { echo "latest.json does not list both platforms" >&2; exit 1; }
           gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
             -F draft=false \
             -f make_latest=true \
             --jq '{id, tag_name, draft, html_url}'
+
+      # A release published with the workflow's own token doesn't start other workflows, so
+      # the site (its download button and changelog) is told by hand.
+      - name: Refresh the website
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main

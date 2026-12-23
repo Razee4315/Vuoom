@@ -2,10 +2,14 @@ name: CI
 
 # Runs all builds, checks, and tests on GitHub Actions (not locally).
 # Adapted from the Tauri v2 CI/CD guide for Vuoom's pnpm + Cargo-workspace layout.
+#
+# Pushes to main are checked by release.yml, which calls this workflow and only builds the
+# release once it passes. The Windows and macOS checks are split into jobs that run side by
+# side, so the slowest one sets the time and not their sum.
 
 on:
   push:
-    branches: [main, 'ui/**']
+    branches: ['ui/**']
     paths-ignore:
       - 'website/**'
       - '.github/workflows/pages.yml'
@@ -14,6 +18,11 @@ on:
     paths-ignore:
       - 'website/**'
       - '.github/workflows/pages.yml'
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 # Cancel superseded runs on the same branch/PR.
 concurrency:
@@ -27,7 +36,7 @@ env:
   GGML_NATIVE: "OFF"
 
 jobs:
-  # The answer for a frontend change in about a minute, ahead of the long Windows job.
+  # The answer for a frontend change in about a minute, ahead of the long Rust jobs.
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -60,19 +69,70 @@ jobs:
           console.log(`dist/ (standalone): ${raw} B (${(raw / 1024).toFixed(1)} KB) raw / ${gz} B (${(gz / 1024).toFixed(1)} KB) gzip`);
           '
 
-  ci:
-    runs-on: windows-latest # Windows build: WGC/DXGI capture, Media Foundation, wgpu DX12
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Rust format check
+        run: cargo fmt --all --check
+
+  # Windows: WGC/DXGI capture, Media Foundation, wgpu DX12.
+  # macOS (Apple Silicon): ScreenCaptureKit, AVFoundation, wgpu Metal. The same checks on
+  # both, so neither platform's code can rot unseen. The tests that need a screen or the GPU
+  # are #[ignore]d (run them by hand on a Mac, see src-tauri/src/macos/e2e.rs).
+  rust:
+    name: ${{ matrix.check }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+        check: [clippy, test]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install Rust (stable + rustfmt + clippy)
+      - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.check }}
+
+      # Tauri's generate_context! only needs dist/ to exist; the frontend job builds the real one.
+      - name: Stand-in frontend
+        shell: bash
+        run: mkdir -p dist && echo '<!doctype html><title>ci</title>' > dist/index.html
+
+      - name: Clippy (deny warnings)
+        if: matrix.check == 'clippy'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust tests
+        if: matrix.check == 'test'
+        run: cargo test --workspace
+
+  # A Windows build to try by hand, for the ui/** branches.
+  preview:
+    if: startsWith(github.ref, 'refs/heads/ui/')
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: preview
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -87,32 +147,10 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Type-check frontend (tsc --noEmit)
-        run: pnpm run typecheck
-
-      - name: Lint frontend (Biome)
-        run: pnpm run lint
-
-      # Build the frontend FIRST: Tauri's generate_context! needs dist/ to exist
-      # before cargo can check/compile the app crate.
-      - name: Build frontend (vite -> dist/)
-        run: pnpm run build
-
-      - name: Rust format check
-        run: cargo fmt --all --check
-
-      - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust tests
-        run: cargo test --workspace
-
-      - name: Build Windows preview executable (ui/**)
-        if: startsWith(github.ref, 'refs/heads/ui/')
+      - name: Build Windows preview executable
         shell: pwsh
         env:
           TAURI_ENV_PLATFORM: windows
-          GGML_NATIVE: "OFF"
         run: |
           $cfg = Join-Path $env:RUNNER_TEMP "no_updater.json"
           '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $cfg -Encoding utf8
@@ -120,8 +158,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node -e "const fs=require('fs'),p=require('path'),z=require('zlib');const w=d=>fs.readdirSync(d,{withFileTypes:true}).flatMap(e=>e.isDirectory()?w(p.join(d,e.name)):[p.join(d,e.name)]);let r=0,g=0;for(const f of w('dist')){const b=fs.readFileSync(f);r+=b.length;g+=z.gzipSync(b,{level:9}).length;}const exe=fs.statSync('target/release/vuoom.exe').size;console.log('packaged dist/:',r,'B raw /',g,'B gz | vuoom.exe:',exe,'B');"
 
-      - name: Upload Windows preview executable (ui/**)
-        if: startsWith(github.ref, 'refs/heads/ui/')
+      - name: Upload Windows preview executable
         uses: actions/upload-artifact@v7
         with:
           name: vuoom-windows-x64
@@ -129,53 +166,9 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # ─── macOS build (Apple Silicon): ScreenCaptureKit, AVFoundation, wgpu Metal ─
-  # The same checks as the Windows job, so neither platform's code can rot unseen. The
-  # tests that need a screen or the GPU are #[ignore]d (run them by hand on a Mac, see
-  # src-tauri/src/macos/e2e.rs).
-  macos:
-    runs-on: macos-15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Install Rust (stable + rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-
-      - name: Setup Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Build frontend (vite -> dist/)
-        run: pnpm run build
-
-      - name: Rust format check
-        run: cargo fmt --all --check
-
-      - name: Clippy (deny warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Rust tests
-        run: cargo test --workspace
-
   # ─── Dependency + license audit (cheap ubuntu runner) ─────────────────────
-  # cargo-deny resolves the full dependency graph regardless of target, so it
-  # runs fine on Linux even though Vuoom is Windows-only. Enforces the
-  # Apache-2.0 / no-copyleft license posture (see deny.toml).
+  # cargo-deny resolves the full dependency graph regardless of target, so it runs fine on
+  # Linux. Enforces the Apache-2.0 / no-copyleft license posture (see deny.toml).
   cargo-deny:
     runs-on: ubuntu-latest
     steps:

@@ -6,7 +6,7 @@
 //! audio recoverable alongside its frames.
 
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// Interleaved 16-bit PCM held in memory.
@@ -37,6 +37,23 @@ impl Pcm {
         } else {
             self.frames() as f64 / f64::from(self.rate)
         }
+    }
+}
+
+pub(crate) const INVALID: &str = "This project's sound is damaged.";
+const MAX_IN_MEMORY: u64 = 8 << 30;
+
+#[must_use]
+pub fn valid_format(rate: u32, channels: u16) -> bool {
+    (8000..=384_000).contains(&rate) && matches!(channels, 1 | 2)
+}
+
+/// A crashed writer leaves zero, and a long take saturates the terminal data chunk.
+#[must_use]
+pub fn data_bytes(size: u32, available: u64) -> u64 {
+    match size {
+        0 | u32::MAX => available,
+        _ => available.min(u64::from(size)),
     }
 }
 
@@ -202,7 +219,7 @@ pub fn parse(bytes: &[u8]) -> Result<Pcm, String> {
         let size = u32_at(pos + 4) as usize;
         let body = pos + 8;
         if id == b"fmt " {
-            if body + 16 > bytes.len() {
+            if size < 16 || body + 16 > bytes.len() {
                 return Err("truncated WAV format".into());
             }
             let tag = u16_at(body);
@@ -215,23 +232,24 @@ pub fn parse(bytes: &[u8]) -> Result<Pcm, String> {
             fmt = Some((channels, rate, bits));
         } else if id == b"data" {
             let (channels, rate, _) = fmt.ok_or("WAV data before format")?;
-            if channels == 0 || rate == 0 {
-                return Err("invalid WAV format".into());
+            if !valid_format(rate, channels) {
+                return Err(INVALID.into());
             }
-            let avail = bytes.len() - body;
-            let len = if size == 0 || size > avail {
-                avail
-            } else {
-                size
-            };
+            let len = data_bytes(size as u32, (bytes.len() - body) as u64) as usize;
             let block = usize::from(channels) * 2;
             let len = len - len % block;
-            let samples = bytes[body..body + len]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| i16::from_le_bytes(*c))
-                .collect();
+            if len as u64 > MAX_IN_MEMORY {
+                return Err(INVALID.into());
+            }
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(len / 2).map_err(|_| INVALID)?;
+            samples.extend(
+                bytes[body..body + len]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c)),
+            );
             return Ok(Pcm {
                 rate,
                 channels,
@@ -249,7 +267,17 @@ pub fn parse(bytes: &[u8]) -> Result<Pcm, String> {
 /// # Errors
 /// Returns a message if the file can't be read or isn't 16-bit PCM.
 pub fn read(path: &Path) -> Result<Pcm, String> {
-    parse(&std::fs::read(path).map_err(|e| format!("audio file: {e}"))?)
+    let mut file = File::open(path).map_err(|e| format!("audio file: {e}"))?;
+    let len = file.metadata().map_err(|_| INVALID)?.len();
+    if len > MAX_IN_MEMORY {
+        return Err(INVALID.into());
+    }
+    let len = usize::try_from(len).map_err(|_| INVALID)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| INVALID)?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).map_err(|_| INVALID)?;
+    parse(&bytes)
 }
 
 /// A WAV file's bytes with correct RIFF/data sizes, for consumers (like a browser's audio
@@ -330,6 +358,19 @@ mod tests {
         bytes[40..44].copy_from_slice(&0u32.to_le_bytes());
         bytes.extend_from_slice(&5i16.to_le_bytes()); // half a frame
         assert_eq!(parse(&bytes).unwrap().samples, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn saturated_data_runs_to_the_last_whole_frame() {
+        let len = u64::from(u32::MAX) + 101;
+        assert_eq!(data_bytes(u32::MAX, len), len);
+        assert_eq!(data_bytes(4, len), 4);
+        let mut bytes = header(48_000, 2, u32::MAX).to_vec();
+        bytes.extend_from_slice(&[1, 0, 2, 0, 3, 0]);
+        assert_eq!(parse(&bytes).unwrap().samples, [1, 2]);
+        for (rate, ch) in [(1, 1), (48_000, 500)] {
+            assert!(parse(&header(rate, ch, 0)).is_err());
+        }
     }
 
     #[test]

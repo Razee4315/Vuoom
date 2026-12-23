@@ -330,15 +330,19 @@ impl Project {
 
         let mut value: serde_json::Value = serde_json::from_str(s)?;
 
-        // Bundles predating the `schema` field are v1 by definition.
-        let schema = value
-            .get("schema")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(1) as u32;
+        // Bundles predating the `schema` field are v1 by definition. One that holds anything
+        // but a version number is damaged, not old.
+        let schema = match value.get("schema") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| serde_json::Error::custom("its version number is invalid"))?,
+        };
 
         // A newer bundle may have renamed or retyped fields this build has never
         // seen; deserializing it would silently drop or mangle data, so refuse.
-        if schema > Self::SCHEMA {
+        if schema > u64::from(Self::SCHEMA) {
             return Err(serde_json::Error::custom(format!(
                 "this project was saved by a newer Vuoom (schema {schema}, this build \
                  understands up to schema {}); please update Vuoom to open it",
@@ -347,7 +351,7 @@ impl Project {
         }
 
         // Advance the raw document one version at a time until it matches SCHEMA.
-        for from in schema..Self::SCHEMA {
+        for from in schema as u32..Self::SCHEMA {
             migrate(from, &mut value);
         }
 
@@ -384,6 +388,27 @@ fn migrate(from: u32, value: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_version_is_refused_not_guessed() {
+        let with = |schema: serde_json::Value| {
+            let json = Project::new(sample_source()).to_json().unwrap();
+            let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+            doc["schema"] = schema;
+            Project::from_json(&doc.to_string())
+        };
+        assert!(with(1.into()).is_ok());
+        // 2^32 + 2 must not wrap around to 2.
+        for bad in [
+            0.into(),
+            (-1).into(),
+            1.5.into(),
+            "2".into(),
+            4_294_967_298_u64.into(),
+        ] {
+            assert!(with(bad).is_err());
+        }
+    }
 
     #[test]
     fn a_take_joins_the_end_of_the_timeline() {

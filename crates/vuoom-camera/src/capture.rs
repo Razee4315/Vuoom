@@ -427,7 +427,7 @@ mod imp {
     use windows::core::{Error, Interface, GUID, PWSTR};
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Media::MediaFoundation::*;
-    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::System::Performance::QueryPerformanceCounter;
 
     fn err(e: Error) -> String {
@@ -442,14 +442,39 @@ mod imp {
         ((v >> 32) as u32, v as u32)
     }
 
-    /// COM and Media Foundation for this thread (both no-ops when already up).
-    fn startup() -> Result<(), String> {
-        // SAFETY: per-thread COM initialization, then Media Foundation's reference-counted
-        // startup with the SDK version.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(err)
+    struct MediaFoundation {
+        _com: Option<crate::Com>,
+    }
+
+    impl Drop for MediaFoundation {
+        fn drop(&mut self) {
+            // SAFETY: the reader and device objects are gone, COM is still live.
+            let _ = unsafe { MFShutdown() };
         }
+    }
+
+    fn startup() -> Result<MediaFoundation, String> {
+        let com = crate::com();
+        // SAFETY: pair each successful startup with one shutdown on this worker.
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(err)?;
+        Ok(MediaFoundation { _com: com })
+    }
+
+    #[test]
+    fn nested_startups_release_the_worker_apartment() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        std::thread::spawn(|| {
+            let outer = startup().unwrap();
+            drop(startup().unwrap());
+            drop(outer);
+            // SAFETY: a fresh initialization after both guards have gone away.
+            let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert_eq!(status.0, 0);
+            // SAFETY: balance the probe.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
     }
 
     /// The performance counter now.
@@ -477,7 +502,6 @@ mod imp {
 
     /// Every video capture device, with its activation object.
     fn devices() -> Result<Vec<(IMFActivate, Camera)>, String> {
-        startup()?;
         // SAFETY: device enumeration; each element of the returned array is taken out
         // (so nothing is released twice) and the array is then freed as the API requires.
         unsafe {
@@ -507,6 +531,7 @@ mod imp {
     }
 
     pub fn list() -> Result<Vec<Camera>, String> {
+        let _mf = startup()?;
         Ok(devices()?.into_iter().map(|(_, c)| c).collect())
     }
 
@@ -525,6 +550,29 @@ mod imp {
             // SAFETY: shutting the device down releases it (and turns its light off).
             let _ = unsafe { self.source.Shutdown() };
         }
+    }
+
+    fn layout(reader: &IMFSourceReader, stream: u32) -> Result<(u32, u32, i32), String> {
+        // SAFETY: query the complete current layout before accepting another sample.
+        unsafe {
+            let current = reader.GetCurrentMediaType(stream).map_err(err)?;
+            let subtype = current.GetGUID(&MF_MT_SUBTYPE).map_err(err)?;
+            let size = current.GetUINT64(&MF_MT_FRAME_SIZE).map_err(err)?;
+            let stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok();
+            checked_layout(subtype, size, stride)
+                .ok_or_else(|| "its video format isn't supported".into())
+        }
+    }
+
+    fn checked_layout(subtype: GUID, size: u64, stride: Option<u32>) -> Option<(u32, u32, i32)> {
+        let (w, h) = unpack(size);
+        let row = w.checked_mul(4)?;
+        let pitch = stride.unwrap_or(row) as i32;
+        if subtype != MFVideoFormat_RGB32 || w == 0 || h == 0 || pitch.unsigned_abs() < row {
+            return None;
+        }
+        row.checked_mul(h)?;
+        Some((w, h, pitch))
     }
 
     fn open(id: Option<&str>) -> Result<Opened, String> {
@@ -589,14 +637,7 @@ mod imp {
                     .SetCurrentMediaType(stream, None, &t)
                     .map_err(|e| format!("{} has no usable format ({e})", camera.name))?;
             }
-            let current = reader.GetCurrentMediaType(stream).map_err(err)?;
-            let size = current.GetUINT64(&MF_MT_FRAME_SIZE).map_err(err)?;
-            let (width, height) = unpack(size);
-            if width == 0 || height == 0 {
-                return Err(format!("{} reported no frame size", camera.name));
-            }
-            let default_stride = current.GetUINT32(&MF_MT_DEFAULT_STRIDE).ok();
-            let stride = default_stride.map_or(width as i32 * 4, |s| s as i32);
+            let (width, height, stride) = layout(&reader, stream)?;
             Ok(Opened {
                 source,
                 reader,
@@ -623,6 +664,36 @@ mod imp {
         }
     }
 
+    // Both ends must fit, including the rows before scanline zero for bottom-up frames.
+    fn rows_fit(offset: usize, pitch: i32, row: usize, h: usize, len: usize) -> bool {
+        let step = pitch.unsigned_abs() as usize;
+        let Some(span) = step.checked_mul(h.saturating_sub(1)) else {
+            return false;
+        };
+        if step < row || h == 0 || row > len || offset > len - row {
+            return false;
+        }
+        if pitch < 0 {
+            span <= offset
+        } else {
+            span <= len - row - offset
+        }
+    }
+
+    #[test]
+    fn reject_bad_renegotiations_and_short_locks() {
+        let size = pack(8, 2);
+        assert!(checked_layout(MFVideoFormat_RGB32, size, None).is_some());
+        assert!(checked_layout(MFVideoFormat_RGB32, size, Some(31)).is_none());
+        assert!(checked_layout(MFVideoFormat_RGB32, pack(8, 0), None).is_none());
+        assert!(checked_layout(MFVideoFormat_NV12, size, None).is_none());
+        assert!(rows_fit(0, 40, 32, 2, 72));
+        assert!(rows_fit(40, -40, 32, 2, 72));
+        assert!(!rows_fit(39, -40, 32, 2, 72));
+        assert!(!rows_fit(0, 40, 32, 2, 71));
+        assert!(!rows_fit(0, 40, 32, 2, 0));
+    }
+
     /// Copy a sample's pixels into `out` as tightly packed top-down BGRA.
     fn pixels_into(
         sample: &IMFSample,
@@ -636,15 +707,25 @@ mod imp {
         // within the locked scanlines (2D) or the reported buffer length.
         unsafe {
             let buffer = sample.ConvertToContiguousBuffer()?;
-            if let Ok(flat) = buffer.cast::<IMF2DBuffer>() {
+            if let Ok(flat) = buffer.cast::<IMF2DBuffer2>() {
+                if (flat.GetContiguousLength()? as usize) < row * h {
+                    return Err(Error::from(E_FAIL));
+                }
                 let mut row0: *mut u8 = std::ptr::null_mut();
                 let mut pitch = 0i32;
-                flat.Lock2D(&mut row0, &mut pitch)?;
-                let abs_pitch = pitch.unsigned_abs() as usize;
-                let contig = flat.GetContiguousLength().unwrap_or(0) as usize;
-                let valid = !row0.is_null()
-                    && abs_pitch >= row
-                    && (contig == 0 || contig >= row.saturating_mul(h));
+                let mut start = std::ptr::null_mut();
+                let mut len = 0;
+                flat.Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut row0,
+                    &mut pitch,
+                    &mut start,
+                    &mut len,
+                )?;
+                let valid = !start.is_null()
+                    && (row0 as usize)
+                        .checked_sub(start as usize)
+                        .is_some_and(|offset| rows_fit(offset, pitch, row, h, len as usize));
                 if valid {
                     copy_rows_into(row0, pitch as isize, w, h, out);
                 }
@@ -657,8 +738,9 @@ mod imp {
             let mut data: *mut u8 = std::ptr::null_mut();
             let mut len = 0u32;
             buffer.Lock(&mut data, None, Some(addr_of_mut!(len)))?;
-            let pitch = (cam.stride.unsigned_abs() as usize).max(row);
-            if (len as usize) >= pitch * (h - 1) + row {
+            let pitch = cam.stride.unsigned_abs() as usize;
+            let offset = if cam.stride < 0 { pitch * (h - 1) } else { 0 };
+            if !data.is_null() && rows_fit(offset, cam.stride, row, h, len as usize) {
                 if cam.stride < 0 {
                     copy_rows_into(data.add(pitch * (h - 1)), -(pitch as isize), w, h, out);
                 } else {
@@ -701,23 +783,7 @@ mod imp {
                 return Err("the camera stopped sending frames".into());
             }
             if flags & changed != 0 {
-                // Re-read current dimensions & stride so a webcam renegotiating to a smaller
-                // format can never over-read the new sample buffer.
-                // SAFETY: querying current media type on our live source reader.
-                unsafe {
-                    if let Ok(current) = cam.reader.GetCurrentMediaType(stream) {
-                        if let Ok(sz) = current.GetUINT64(&MF_MT_FRAME_SIZE) {
-                            let (nw, nh) = unpack(sz);
-                            if nw > 0 && nh > 0 {
-                                cam.width = nw;
-                                cam.height = nh;
-                                cam.stride = current
-                                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
-                                    .map_or(nw as i32 * 4, |s| s as i32);
-                            }
-                        }
-                    }
-                }
+                (cam.width, cam.height, cam.stride) = layout(&cam.reader, stream)?;
             }
             // A gap in the stream, not a frame.
             let Some(sample) = sample else {
@@ -762,9 +828,10 @@ mod imp {
             let _ = ready.send(Err(e.clone()));
             Err(e)
         };
-        if let Err(e) = startup() {
-            return fail(e);
-        }
+        let _mf = match startup() {
+            Ok(mf) => mf,
+            Err(e) => return fail(e),
+        };
         let mut cam = match open(id) {
             Ok(c) => c,
             Err(e) => return fail(e),
@@ -897,6 +964,36 @@ mod tests {
         assert_eq!(track.len(), 2);
         assert!((track.time(0).unwrap() - 0.5).abs() < 1e-9);
         assert_eq!(track.read(1).unwrap(), b"c");
+    }
+
+    #[test]
+    fn a_terminal_camera_error_still_closes_the_usable_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("camera.vcam");
+        let (tx, done) = mpsc::channel();
+        let recorder = CameraRecorder {
+            shared: Arc::new(Shared {
+                stop: AtomicBool::new(false),
+                frames: AtomicU64::new(0),
+                latest: Mutex::new(None),
+                sink: Mutex::new(None),
+            }),
+            done: Some(done),
+            size: (2, 2),
+        };
+        recorder
+            .record(
+                &path,
+                Clock {
+                    start_qpc: 0,
+                    freq: 1000,
+                },
+            )
+            .unwrap();
+        recorder.shared.deliver(0, 0, vec![1]).unwrap();
+        tx.send(Err("disconnected".into())).unwrap();
+        assert_eq!(recorder.finish().unwrap_err(), "disconnected");
+        assert_eq!(crate::TrackReader::open(&path).unwrap().len(), 1);
     }
 
     #[test]

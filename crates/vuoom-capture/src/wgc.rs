@@ -208,6 +208,46 @@ fn supervise(
     Ok(())
 }
 
+/// Whether the system lets this app record without its yellow border.
+static BORDERLESS: AtomicBool = AtomicBool::new(true);
+
+/// Ask to record without the system's yellow border, which an app from the Store may only do
+/// after asking. Windows can show the question, so call it off the UI thread and before the
+/// first recording. Recordings made without the permission have the border.
+pub fn ask_for_borderless() {
+    use windows::Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind};
+    use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
+
+    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        return;
+    }
+    BORDERLESS.store(false, Ordering::Relaxed);
+    let answer = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        .and_then(|asked| asked.join());
+    match answer {
+        Ok(status) => {
+            tracing::info!("recording without a border: {status:?}");
+            BORDERLESS.store(
+                status == AppCapabilityAccessStatus::Allowed,
+                Ordering::Relaxed,
+            );
+        }
+        Err(e) => tracing::warn!("asking to record without a border failed: {e}"),
+    }
+}
+
+/// Capture without the OS "being captured" highlight where the platform allows it (Windows
+/// 11+, via the `IsBorderRequired` API). On Windows 10 that API is absent and the border can't
+/// be removed: requesting a specific value there makes the capture session fail to start.
+fn border_setting() -> DrawBorderSettings {
+    let removable = GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false);
+    if removable && BORDERLESS.load(Ordering::Relaxed) {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    }
+}
+
 /// Resolve a window by HWND among the enumerable top-level windows.
 fn pick_window(hwnd: isize) -> Result<Window, CaptureError> {
     let windows = Window::enumerate().map_err(|e| CaptureError::Start(e.to_string()))?;
@@ -223,7 +263,7 @@ fn pick_window(hwnd: isize) -> Result<Window, CaptureError> {
 /// # Errors
 /// Returns [`CaptureError`] if the window or capture session cannot be started.
 pub(crate) fn run_window(
-    out: Output,
+    out: impl FnOnce(u32, u32) -> Output,
     stop: Arc<AtomicBool>,
     crop: Option<CropRegion>,
     hwnd: isize,
@@ -231,15 +271,14 @@ pub(crate) fn run_window(
     ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
     let window = pick_window(hwnd)?;
-    let border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-        DrawBorderSettings::WithoutBorder
-    } else {
-        DrawBorderSettings::Default
-    };
+    let (w, h) = window.rect().map_or((3840, 2160), |r| {
+        (r.right.abs_diff(r.left), r.bottom.abs_diff(r.top))
+    });
+    let out = out(w, h);
     let settings = Settings::new(
         window,
         cursor_setting(opts.cursor),
-        border,
+        border_setting(),
         SecondaryWindowSettings::Default,
         update_interval(opts.max_fps),
         DirtyRegionSettings::Default,
@@ -288,19 +327,10 @@ pub(crate) fn run_display(
     ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
     let monitor = pick_monitor(monitor)?;
-    // Capture without the OS "being captured" highlight where the platform allows it
-    // (Windows 11+, via the `IsBorderRequired` API). On Windows 10 that API is absent and the
-    // border can't be removed, so we fall back to Default, requesting a specific value there
-    // makes the capture session fail to start.
-    let border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
-        DrawBorderSettings::WithoutBorder
-    } else {
-        DrawBorderSettings::Default
-    };
     let settings = Settings::new(
         monitor,
         cursor_setting(opts.cursor),
-        border,
+        border_setting(),
         SecondaryWindowSettings::Default,
         update_interval(opts.max_fps),
         DirtyRegionSettings::Default,
@@ -330,7 +360,7 @@ pub fn duplication_available(monitor: Option<&str>) -> bool {
 /// Capture a display, **blocking** until stopped: with Desktop Duplication when it can record
 /// this display, else with WGC. `ready` hears which one runs before the first frame.
 fn run_monitor(
-    out: Output,
+    out: impl FnOnce(u32, u32) -> Output,
     stop: Arc<AtomicBool>,
     crop: Option<CropRegion>,
     monitor: Option<&str>,
@@ -338,6 +368,10 @@ fn run_monitor(
     ready: &Sender<Backend>,
 ) -> Result<(), CaptureError> {
     let picked = pick_monitor(monitor)?;
+    let out = out(
+        picked.width().unwrap_or(3840),
+        picked.height().unwrap_or(2160),
+    );
     let mut active = false;
     let started = || {
         active = true;
@@ -356,7 +390,7 @@ fn run_monitor(
 /// Run a capture of `source`, **blocking** until stopped; `ready` hears which API runs.
 pub(crate) fn run(
     source: &CaptureSource,
-    out: Output,
+    out: impl FnOnce(u32, u32) -> Output,
     stop: Arc<AtomicBool>,
     crop: Option<CropRegion>,
     opts: CaptureOptions,

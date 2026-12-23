@@ -84,11 +84,27 @@ pub fn placement(target: i64, written: u64, first: bool, rate: u32) -> (u64, u64
     }
 }
 
+/// A finalized track can still be useful when its device stopped early.
+#[derive(Debug, Default)]
+pub struct CaptureOutcome {
+    pub frames: u64,
+    pub warning: Option<String>,
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn outcome(source: &Source, frames: u64, failure: Option<String>) -> CaptureOutcome {
+    let warning = failure.or_else(|| {
+        (frames == 0 && matches!(source, Source::Mic(_)))
+            .then(|| "the microphone sent no sound".into())
+    });
+    CaptureOutcome { frames, warning }
+}
+
 /// A running capture. Dropping it stops the capture (and finalizes the file).
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
-    thread: Option<JoinHandle<Result<u64, String>>>,
+    thread: Option<JoinHandle<Result<CaptureOutcome, String>>>,
 }
 
 impl Recorder {
@@ -136,11 +152,26 @@ impl Recorder {
     ///
     /// # Errors
     /// Returns a message if the capture failed or the file couldn't be finalized.
-    pub fn finish(mut self) -> Result<u64, String> {
+    pub fn finish(self) -> Result<u64, String> {
+        let result = self.finish_with_status()?;
+        if let Some(warning) = result.warning {
+            if result.frames == 0 {
+                return Err(warning);
+            }
+            tracing::warn!("{warning}");
+        }
+        Ok(result.frames)
+    }
+
+    /// Stop and report any loss alongside the usable part of the track.
+    ///
+    /// # Errors
+    /// Returns a message if the worker failed or the file couldn't be finalized.
+    pub fn finish_with_status(mut self) -> Result<CaptureOutcome, String> {
         self.stop.store(true, Ordering::Relaxed);
         match self.thread.take() {
             Some(t) => t.join().map_err(|_| "audio thread panicked".to_string())?,
-            None => Ok(0),
+            None => Ok(CaptureOutcome::default()),
         }
     }
 }
@@ -245,28 +276,72 @@ fn convert_masked(data: &[u8], kind: SampleKind, in_ch: usize, out_ch: u16, mask
     let mut out = Vec::with_capacity(data.len() / frame.max(1) * usize::from(out_ch));
     for f in data.chunks_exact(frame) {
         let ch = |c: usize| kind.read(&f[c * kind.bytes()..]);
-        if out_ch == 1 {
-            let sum: f32 = (0..in_ch).map(ch).sum();
-            out.push(crate::mix::to_i16(sum / in_ch as f32));
-        } else if in_ch == 1 {
-            let v = crate::mix::to_i16(ch(0));
-            out.extend([v, v]);
-        } else {
-            let (l, r) = if weights.is_empty() {
-                (ch(0), ch(1))
-            } else {
-                weights
-                    .iter()
-                    .enumerate()
-                    .fold((0.0, 0.0), |(l, r), (i, (wl, wr))| {
-                        let sample = ch(i);
-                        (l + sample * wl, r + sample * wr)
-                    })
-            };
-            out.extend([crate::mix::to_i16(l), crate::mix::to_i16(r)]);
-        }
+        push_frame(&mut out, ch, in_ch, out_ch, &weights);
     }
     out
+}
+
+fn push_frame(
+    out: &mut Vec<i16>,
+    ch: impl Fn(usize) -> f32,
+    in_ch: usize,
+    out_ch: u16,
+    weights: &[(f32, f32)],
+) {
+    if out_ch == 1 {
+        let sum: f32 = (0..in_ch).map(ch).sum();
+        out.push(crate::mix::to_i16(sum / in_ch as f32));
+    } else if in_ch == 1 {
+        let v = crate::mix::to_i16(ch(0));
+        out.extend([v, v]);
+    } else {
+        let (l, r) = if weights.is_empty() {
+            (ch(0), ch(1))
+        } else {
+            weights
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(l, r), (i, (wl, wr))| {
+                    let sample = ch(i);
+                    (l + sample * wl, r + sample * wr)
+                })
+        };
+        out.extend([crate::mix::to_i16(l), crate::mix::to_i16(r)]);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct FloatPcm {
+    samples: Vec<i16>,
+    weights: Vec<(f32, f32)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FloatPcm {
+    fn convert(&mut self, data: &[f32], channels: usize, out_ch: u16) -> &[i16] {
+        let channels = channels.max(1);
+        if channels > 2 && out_ch == 2 {
+            if self.weights.len() != channels {
+                self.weights = stereo_weights(channels, 0);
+            }
+        } else {
+            self.weights.clear();
+        }
+        self.samples.clear();
+        self.samples
+            .reserve(data.len() / channels * usize::from(out_ch));
+        for frame in data.chunks_exact(channels) {
+            push_frame(
+                &mut self.samples,
+                |i| frame[i],
+                channels,
+                out_ch,
+                &self.weights,
+            );
+        }
+        &self.samples
+    }
 }
 
 #[cfg(windows)]
@@ -289,10 +364,11 @@ mod imp {
         PropVariantClear, PropVariantToStringAlloc,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
-        STGM_READ,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM_READ,
     };
 
+    const LOST: &str = "the audio device was disconnected";
     const FORMAT_PCM: u16 = 1;
     const FORMAT_FLOAT: u16 = 3;
     const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -301,15 +377,56 @@ mod imp {
     /// Endpoint buffer: generous, so a 10 ms poll can never overflow it.
     const BUFFER_HNS: i64 = 10_000_000;
 
-    fn com() {
-        // SAFETY: per-thread COM init; an already-initialized apartment is fine.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    struct Com;
+
+    fn com() -> Option<Com> {
+        // S_FALSE still needs balancing. Leave a different apartment alone.
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+            return None;
+        }
+        Some(Com)
+    }
+
+    impl Drop for Com {
+        fn drop(&mut self) {
+            // SAFETY: balances one successful initialization on this worker.
+            unsafe { CoUninitialize() };
         }
     }
 
+    #[test]
+    fn an_existing_sta_is_left_alone() {
+        use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+        std::thread::spawn(|| {
+            // SAFETY: initialize this test thread as an STA and balance it below.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+                .ok()
+                .unwrap();
+            assert!(com().is_none());
+            assert!(com().is_none());
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn nested_com_guards_balance_both_initializations() {
+        std::thread::spawn(|| {
+            let outer = com().unwrap();
+            drop(com().unwrap());
+            drop(outer);
+            // SAFETY: probe the same thread after both guards have gone away.
+            let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            assert_eq!(status.0, 0);
+            // SAFETY: balance the probe.
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+    }
+
     fn enumerator() -> Result<IMMDeviceEnumerator, String> {
-        com();
         // SAFETY: plain COM activation of the system device enumerator.
         let en = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
         en.map_err(|e| format!("audio devices: {e}"))
@@ -341,6 +458,7 @@ mod imp {
     }
 
     pub fn list_inputs() -> Result<Vec<Device>, String> {
+        let _com = com();
         let en = enumerator()?;
         // SAFETY: COM calls on a live enumerator; every returned interface is owned.
         unsafe {
@@ -369,6 +487,7 @@ mod imp {
     }
 
     pub fn has_output() -> bool {
+        let _com = com();
         enumerator().is_ok_and(|en| {
             // SAFETY: query only.
             let device = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) };
@@ -495,8 +614,8 @@ mod imp {
         stop: &AtomicBool,
         level: &AtomicU32,
         ready: &Sender<Result<(), String>>,
-    ) -> Result<u64, String> {
-        com();
+    ) -> Result<super::CaptureOutcome, String> {
+        let _com = com();
         let stream = match start_stream(source) {
             Ok(s) => s,
             Err(e) => {
@@ -534,6 +653,7 @@ mod imp {
                         Err(e) => {
                             // Device unplugged or invalidated: keep what was captured.
                             tracing::warn!("audio capture ended: {e}");
+                            failure = Some(LOST.into());
                             break 'capture;
                         }
                     }
@@ -549,6 +669,7 @@ mod imp {
                         Some(std::ptr::addr_of_mut!(qpc)),
                     ) {
                         tracing::warn!("audio capture ended: {e}");
+                        failure = Some(LOST.into());
                         break 'capture;
                     }
                     let len = frames as usize * frame_bytes;
@@ -558,7 +679,11 @@ mod imp {
                         let bytes = std::slice::from_raw_parts(data, len);
                         convert_masked(bytes, stream.kind, stream.channels, out_ch, stream.mask)
                     };
-                    let _ = stream.capture.ReleaseBuffer(frames);
+                    if let Err(e) = stream.capture.ReleaseBuffer(frames) {
+                        tracing::warn!("audio capture ended: {e}");
+                        failure = Some(LOST.into());
+                        break 'capture;
+                    }
                     (samples, flags & bad_time == 0, qpc)
                 };
                 let (samples, timed, qpc) = packet;
@@ -591,13 +716,9 @@ mod imp {
         }
         // SAFETY: stopping a started client.
         let _ = unsafe { stream.client.Stop() };
-        let frames = match writer {
-            Some(w) => w.finish()?,
-            None => 0,
-        };
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(frames),
+        match writer {
+            Some(w) => Ok(super::outcome(source, w.finish()?, failure)),
+            None => Ok(super::CaptureOutcome::default()),
         }
     }
 }
@@ -628,7 +749,7 @@ mod imp {
         _stop: &AtomicBool,
         _level: &AtomicU32,
         ready: &Sender<Result<(), String>>,
-    ) -> Result<u64, String> {
+    ) -> Result<super::CaptureOutcome, String> {
         let e = "audio capture is Windows-only".to_string();
         let _ = ready.send(Err(e.clone()));
         Err(e)
@@ -654,6 +775,16 @@ pub fn has_output() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_tracks_keep_their_frames_and_only_empty_mics_warn() {
+        let mic = Source::Mic(None);
+        let partial = outcome(&mic, 42, Some("lost".into()));
+        assert_eq!(partial.frames, 42);
+        assert_eq!(partial.warning.as_deref(), Some("lost"));
+        assert!(outcome(&mic, 0, None).warning.is_some());
+        assert!(outcome(&Source::System, 0, None).warning.is_none());
+    }
 
     #[test]
     fn first_packet_is_placed_exactly() {
@@ -727,6 +858,21 @@ mod tests {
             0x60f,
         );
         assert!(rear[0] > 0 && rear[1] == 0);
+    }
+
+    #[test]
+    fn float_packets_reuse_pcm_storage_and_match_the_byte_converter() {
+        let samples = [1.0, -0.25, 0.5, 0.0, -1.0, 0.125];
+        let mut pcm = FloatPcm::default();
+        let first = pcm.convert(&samples, 1, 2).as_ptr();
+        for channels in [1, 2, 6] {
+            for out in [1, 2] {
+                let expected = convert(&f32_bytes(&samples), SampleKind::F32, channels, out);
+                let got = pcm.convert(&samples, channels, out);
+                assert_eq!(got, expected);
+                assert_eq!(got.as_ptr(), first);
+            }
+        }
     }
 
     #[test]

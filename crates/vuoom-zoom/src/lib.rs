@@ -20,7 +20,7 @@ pub use config::ZoomConfig;
 pub use edit::{insert_sorted, move_to, remove, resize, sort_by_start, MIN_LEN};
 pub use event::{InputEvent, MouseButton};
 pub use keyframe::{ZoomKeyframe, ZoomMode, ZoomStyle};
-pub use planner::plan_zooms;
+pub use planner::{plan_zooms, plan_zooms_from_clicks};
 
 /// Convenience: plan zoom segments and simulate the camera in one call.
 ///

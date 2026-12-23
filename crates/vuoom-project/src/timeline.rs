@@ -129,11 +129,13 @@ impl TimelineMap {
     #[must_use]
     pub fn output_to_source(&self, t_out: f64) -> f64 {
         for &(s, e, f, out_start, out_end) in &self.segs {
-            if out_end - out_start > 1e-12 && t_out <= out_end {
+            if out_end - out_start > 1e-12 && t_out < out_end {
                 return (s + (t_out - out_start) * f).min(e);
             }
         }
-        self.source_duration
+        // The very end: where the last played part stops, not inside a cut after it.
+        let last = self.segs.iter().rev().find(|s| s.4 - s.3 > 1e-12);
+        last.map_or(self.source_duration, |s| s.1)
     }
 
     #[must_use]
@@ -176,16 +178,7 @@ pub fn output_to_source(
     regions: &[SpeedRegion],
     cuts: &[Trim],
 ) -> f64 {
-    let mut acc = 0.0;
-    for (s, e, f) in segments(source_duration, regions, cuts) {
-        let out_len = (e - s) / f;
-        // Zero-length (cut) segments can never own an output time.
-        if out_len > 1e-12 && t_out <= acc + out_len {
-            return s + (t_out - acc) * f;
-        }
-        acc += out_len;
-    }
-    source_duration
+    TimelineMap::new(source_duration, regions, cuts).output_to_source(t_out)
 }
 
 /// Map a source time to where it plays on the output timeline: the inverse of
@@ -230,6 +223,9 @@ mod tests {
             let back = source_to_output(src, 6.0, &regions, &cuts);
             assert!((back - t_out).abs() < 1e-9, "{t_out} -> {src} -> {back}");
         }
+        assert_eq!(output_to_source(2.5, 6.0, &regions, &cuts), 5.0);
+        let map = TimelineMap::new(6.0, &regions, &cuts);
+        assert_eq!(map.output_to_source(2.5), 5.0);
         // Anywhere inside the cut lands on the instant it collapses to (output 2.5).
         assert!((source_to_output(3.0, 6.0, &regions, &cuts) - 2.5).abs() < 1e-9);
         assert!((source_to_output(4.2, 6.0, &regions, &cuts) - 2.5).abs() < 1e-9);
@@ -341,8 +337,21 @@ mod tests {
             end: 8.0,
         }];
         assert!((output_duration(10.0, &regions, &cuts) - 5.5).abs() < 1e-9);
-        // Output 3.5 lands mid sped span: 2 + (3.5-2)*2 = 5.0.
-        assert!((output_to_source(3.5, 10.0, &regions, &cuts) - 5.0).abs() < 1e-9);
+        // Output 3.0 is inside the sped span: 2 + (3-2)*2 = 4.0.
+        assert!((output_to_source(3.0, 10.0, &regions, &cuts) - 4.0).abs() < 1e-9);
+        // Output 3.5 is where the cut was: what plays there is what follows it.
+        assert!((output_to_source(3.5, 10.0, &regions, &cuts) - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_clip_that_ends_in_a_cut_never_shows_what_was_cut() {
+        let cuts = [Trim {
+            start: 8.0,
+            end: 10.0,
+        }];
+        assert_eq!(output_to_source(8.0, 10.0, &[], &cuts), 8.0);
+        assert_eq!(output_to_source(9.0, 10.0, &[], &cuts), 8.0);
+        assert_eq!(output_to_source(10.0, 10.0, &[], &[]), 10.0);
     }
 
     #[test]
@@ -417,7 +426,7 @@ mod tests {
             end: 6.0,
         }];
         assert!((output_duration(10.0, &regions, &cuts) - 7.0).abs() < 1e-9);
-        // Output 3.0 lands mid sped span: 2 + (3.0-2)*2 = 4.0 (right at the cut start, still valid source).
-        assert!((output_to_source(3.0, 10.0, &regions, &cuts) - 4.0).abs() < 1e-9);
+        // Output 3.0 is where the cut was: what plays there is what follows it.
+        assert!((output_to_source(3.0, 10.0, &regions, &cuts) - 6.0).abs() < 1e-9);
     }
 }

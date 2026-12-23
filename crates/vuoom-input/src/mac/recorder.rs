@@ -12,7 +12,7 @@
 
 use super::{mac_to_vk, to_pixels, Modifiers};
 use crate::clock::Clock;
-use crate::event::{MouseButton, RawEvent, RawEventKind};
+use crate::event::{EventSink, MouseButton, RawEvent, RawEventKind};
 use objc2_core_foundation::{
     kCFRunLoopCommonModes, kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop,
 };
@@ -24,13 +24,13 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 struct Tap {
-    tx: Sender<RawEvent>,
+    tx: EventSink,
     clock: Clock,
     port: Option<CFRetained<CFMachPort>>,
     /// Modifiers last seen, to turn `flagsChanged` into key downs and ups.
@@ -45,9 +45,9 @@ thread_local! {
     static TAP: RefCell<Option<Tap>> = const { RefCell::new(None) };
 }
 
-fn emit(tap: &Tap, kind: RawEventKind, x: i32, y: i32) {
+fn emit(tap: &mut Tap, kind: RawEventKind, x: i32, y: i32) {
     let qpc = tap.clock.now();
-    let _ = tap.tx.send(RawEvent { qpc, x, y, kind });
+    tap.tx.send(RawEvent { qpc, x, y, kind });
 }
 
 fn mask(types: &[CGEventType]) -> CGEventMask {
@@ -271,9 +271,10 @@ impl InputRecorder {
                 rl.add_source(Some(src), unsafe { kCFRunLoopCommonModes });
             }
             TAP.with(|t| {
+                let clock = Clock::new();
                 *t.borrow_mut() = Some(Tap {
-                    tx,
-                    clock: Clock::new(),
+                    tx: EventSink::new(tx, clock.freq()),
+                    clock,
                     port: port.clone(),
                     mods: super::modifiers_down(),
                     active,

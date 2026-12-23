@@ -26,9 +26,13 @@ pub use capture::{
     spawn_capture, spawn_primary_display, spawn_region, Backend, CaptureError, CaptureHandle,
     CaptureOptions, CaptureSource, CapturedFrame, CropRegion,
 };
+#[cfg(windows)]
+pub use wgc::ask_for_borderless;
+
 #[cfg(any(windows, target_os = "macos"))]
 pub use os::duplication_available;
 #[cfg(target_os = "macos")]
 pub use sck::{
-    request_screen_access, screen_access, shareable_windows, ShareableWindow, PERMISSION_ERROR,
+    request_screen_access, screen_access, shareable_windows, window_position, ShareableWindow,
+    PERMISSION_ERROR,
 };

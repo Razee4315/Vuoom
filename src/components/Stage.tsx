@@ -147,11 +147,10 @@ export default function Stage() {
         <For each={ed.anns().highlights}>
           {(b) => {
             const sel = () => ed.isSelected("box", b.id);
-            const baseGeom = [b.rect.x, b.rect.y, b.rect.w, b.rect.h];
             return (
               <Show when={ed.inView(b.range, sel())}>
                 {(() => {
-                  const g = () => ed.liveGeom("box", b.id, baseGeom);
+                  const g = () => ed.liveGeom("box", b.id, ed.boxGeom(b));
                   const a = () => ed.px({ x: g()[0], y: g()[1] });
                   const s = () => ed.px({ x: g()[2], y: g()[3] });
                   return (
@@ -496,7 +495,7 @@ export default function Stage() {
                 y={a.y}
                 width={w}
                 height={h}
-                fill="rgba(10,10,13,0.85)"
+                fill="var(--scrim-strong)"
                 stroke="var(--record-text)"
                 stroke-width={1.5}
                 stroke-dasharray="5 3"
@@ -513,7 +512,7 @@ export default function Stage() {
             return (
               <path
                 fill-rule="evenodd"
-                fill="rgba(0,0,0,0.6)"
+                fill="var(--scrim)"
                 stroke="var(--t-box)"
                 stroke-width={1.5}
                 d={`M0 0H${ed.stage().w}V${ed.stage().h}H0Z M${a.x} ${a.y}h${w}v${h}h${-w}Z`}
@@ -596,7 +595,7 @@ export default function Stage() {
         <InlineTextEditor />
       </Show>
         <Show when={ed.cropEdit()}>
-          <CropEditor lock={cropLock()} sourcePx={sourcePx()} />
+          <CropEditor lock={cropLock()} sourcePx={ed.sourceSize() ?? sourcePx()} />
         </Show>
         </div>
       </div>
@@ -663,6 +662,7 @@ function InlineTextEditor() {
       }
       onInput={(e) => ed.editTextLive(e.currentTarget.value)}
       onKeyDown={(e) => {
+        if (e.isComposing) return;
         // Shift+Enter starts a new line; Enter alone is done.
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();

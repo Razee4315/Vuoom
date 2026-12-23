@@ -436,6 +436,9 @@ export function ExportDialog(props: {
             : f === "webp"
               ? { lossless: prefs.webpLossless() }
               : { dither: prefs.gifDither() };
+        // Cancelled while the last edits were still landing: the engine starts every export
+        // afresh, so it would not know.
+        if (cancelling()) throw "export cancelled";
         await invoke(cmd, {
           path,
           fps: fps(),

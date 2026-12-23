@@ -1,6 +1,7 @@
 // The status bar: semantic status indicator on the left, stage magnification and next-take
 // capture defaults on the right.
 import { Show } from "solid-js";
+import { jobLabel } from "../editor/captions";
 import { useEditor } from "../editor/context";
 import { t } from "../i18n";
 import { Icon } from "../icons";
@@ -19,10 +20,15 @@ export default function StatusBar() {
     return pct > 0 && pct < 100 ? pct : null;
   };
 
-  const isError = () => ed.statusKind() === "error";
+  const capJob = () => ed.captions.job();
+  const isError = () => !capJob() && ed.statusKind() === "error";
   // Busy means real work in flight; playback is not work, so it gets a calm static dot.
-  const isBusy = () => ed.statusKind() === "busy";
+  const isBusy = () => !!capJob() || ed.statusKind() === "busy";
   const isPlaying = () => !isBusy() && ed.playing();
+  const statusText = () => {
+    const j = capJob();
+    return j ? jobLabel(j) : ed.status();
+  };
   return (
     <footer class="statusbar">
       <span class="sb-status" classList={{ error: isError() }} role="status" aria-live="polite">
@@ -34,8 +40,18 @@ export default function StatusBar() {
         >
           <Icon name="warning" size={12} class="sb-err-icon" />
         </Show>
-        <span>{ed.status()}</span>
+        <span>{statusText()}</span>
       </span>
+      <Show when={capJob()}>
+        <button
+          type="button"
+          class="sb-item sb-btn sb-cancel"
+          disabled={ed.captions.cancelling()}
+          onClick={ed.captions.cancel}
+        >
+          {ed.captions.cancelling() ? t("Cancelling…") : t("Cancel")}
+        </button>
+      </Show>
       <span class="grow" />
       <Show when={ed.hasClip() && !ed.cropEdit()}>
         <Seg

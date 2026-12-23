@@ -106,7 +106,7 @@ function handleMock(cmd: string, a: Record<string, unknown>): unknown {
     }
     case "seek":
       m.seek(a.t as number);
-      return null;
+      return m.maskView(!!a.uncropped);
     case "clip_state":
       return m.clipState();
     case "list_annotations":

@@ -243,6 +243,17 @@
     background: var(--record-pressed);
     border-color: var(--record-pressed);
   }
+  .btn.record[aria-busy="true"]:disabled {
+    opacity: 0.8;
+  }
+  .btn-spinner {
+    width: 13px;
+    height: 13px;
+    flex: none;
+    border-width: 1.75px;
+    border-color: color-mix(in srgb, currentColor 28%, transparent);
+    border-top-color: currentColor;
+  }
   .btn.danger {
     color: var(--record-text);
   }
@@ -1153,14 +1164,6 @@
   }
 
   /* ── consolidated UI primitives ───────────────────────────────────────── */
-
-  .modal-body {
-    display: flex;
-    flex-direction: column;
-    gap: var(--s-3);
-    min-height: 0;
-    overflow-y: auto;
-  }
 
   .island {
     display: inline-flex;

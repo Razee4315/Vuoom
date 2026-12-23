@@ -43,7 +43,27 @@
         var bg = BACKDROPS[resolved] || "#110f0e";
         var ink = INKS[resolved] || "#f6efe5";
         var isLight = resolved === "daylight" || resolved === "mono-light";
+        var lang = "";
+        try {
+          var ql = new URLSearchParams(window.location.search).get("lang");
+          if (ql === "en" || ql === "zh-CN") lang = ql;
+          else {
+            var rawLang = localStorage.getItem("vuoom-pref:language");
+            if (rawLang) {
+              var parsedLang = JSON.parse(rawLang);
+              if (parsedLang === "en" || parsedLang === "zh-CN") lang = parsedLang;
+            }
+          }
+        } catch (e) {}
+        if (!lang) {
+          try {
+            lang = navigator.language && navigator.language.indexOf("zh") === 0 ? "zh-CN" : "en";
+          } catch (e) {
+            lang = "en";
+          }
+        }
         var root = document.documentElement;
+        root.lang = lang;
         root.dataset.theme = resolved;
         root.style.colorScheme = isLight ? "light" : "dark";
         root.style.setProperty("--splash-bg", bg);
@@ -88,6 +108,30 @@
       #splash svg path {
         stroke: var(--splash-ink, #f6efe5);
       }
+      #splash-msg {
+        margin: 0;
+        min-height: 18px;
+        color: color-mix(in srgb, var(--splash-ink, #f6efe5) 75%, transparent);
+        font: 500 13px/18px system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+        opacity: 0;
+        animation: splash-msg-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) 2s forwards;
+      }
+      @keyframes splash-msg-in {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      :root[data-motion="reduced"] #splash-msg {
+        animation: splash-msg-in 1ms steps(1, end) 2s forwards;
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #splash-msg {
+          animation: splash-msg-in 1ms steps(1, end) 2s forwards;
+        }
+      }
       @media (prefers-reduced-motion: no-preference) {
         :root:not([data-motion="reduced"]) #splash {
           transition: opacity 0.14s cubic-bezier(0.3, 0, 1, 1);
@@ -109,6 +153,13 @@
         />
         <circle cx="25.5" cy="8" r="4.6" fill="#e5484d" />
       </svg>
+      <p id="splash-msg" role="status"></p>
+      <script>
+        (() => {
+          var el = document.getElementById("splash-msg");
+          if (el) el.textContent = document.documentElement.lang === "zh-CN" ? "正在启动引擎…" : "Starting engine…";
+        })();
+      </script>
     </div>
     <div id="root"></div>
 

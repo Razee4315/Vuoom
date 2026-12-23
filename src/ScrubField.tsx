@@ -1,4 +1,5 @@
-import { createSignal, createEffect, Show, type JSX } from "solid-js";
+import { createSignal, createEffect, on, onCleanup, Show, type JSX } from "solid-js";
+import { t } from "./i18n";
 
 /**
  * A numeric field you can **drag to scrub**, **click to type**, or **step with the
@@ -42,14 +43,40 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
   // Overrides props.value while a drag is in flight, so the readout tracks the cursor
   // even before the parent round-trips the committed value back through props.
   const [live, setLive] = createSignal<number | null>(null);
-  // After a commit, `live` STAYS until the parent's model actually catches up (the engine
-  // acknowledged and the optimistic patch landed in props.value). The old behavior cleared
-  // it immediately, so the readout flashed back to the stale value for the round-trip.
+  let startX = 0;
+  let startVal = 0;
+  let moved = false;
+  let activePointer = -1;
+  let settleTimer: number | undefined;
+  const clearSettle = () => {
+    if (settleTimer !== undefined) {
+      window.clearTimeout(settleTimer);
+      settleTimer = undefined;
+    }
+  };
+  // After a commit, `live` holds briefly so async commits don't flash the pre-drag value,
+  // then clears as soon as props.value updates (even if clamped) or after a short fallback.
   createEffect(() => {
     const v = props.value;
     const l = live();
-    if (l !== null && v !== null && Math.abs(v - l) <= Math.abs(props.step) / 2) setLive(null);
+    if (l !== null && v !== null && Math.abs(v - l) <= Math.abs(props.step) / 2) {
+      clearSettle();
+      setLive(null);
+    }
   });
+  createEffect(
+    on(
+      () => props.value,
+      () => {
+        if (activePointer === -1 && live() !== null) {
+          clearSettle();
+          setLive(null);
+        }
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(clearSettle);
   // When true, the edit input seeds the caret at the end (typed-to-edit) instead of
   // selecting all (clicked/Enter-to-edit).
   const [seedAtEnd, setSeedAtEnd] = createSignal(false);
@@ -65,14 +92,10 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
     (storeVal * scale()).toFixed(decimalsOf(props.step * scale()));
   const shown = () => live() ?? props.value;
 
-  let startX = 0;
-  let startVal = 0;
-  let moved = false;
-  let activePointer = -1;
-
   const onPointerDown = (e: PointerEvent) => {
     if (props.disabled || editing()) return;
     e.preventDefault();
+    clearSettle();
     try {
       (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     } catch {
@@ -94,15 +117,26 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
     props.onInput?.(v);
   };
   const endDrag = (commit: boolean) => {
-    if (moved && commit) {
-      const v = live();
-      if (v !== null) props.onCommit(v);
-      // Keep `live` so the readout holds until props.value catches up (see effect above).
+    const wasMoved = moved;
+    const v = live();
+    activePointer = -1;
+    moved = false;
+    clearSettle();
+    if (wasMoved && commit && v !== null) {
+      // Hold `live` briefly so async commits don't flash the pre-drag value; if the
+      // parent clamps, rejects, or no-ops without changing props.value, settle anyway.
+      settleTimer = window.setTimeout(() => {
+        settleTimer = undefined;
+        if (activePointer === -1) setLive(null);
+      }, 250);
+      props.onCommit(v);
+      if (props.value !== null && Math.abs(props.value - v) <= Math.abs(props.step) / 2) {
+        clearSettle();
+        setLive(null);
+      }
     } else if (!commit) {
       setLive(null);
     }
-    activePointer = -1;
-    moved = false;
   };
   const onPointerUp = (e: PointerEvent) => {
     if (activePointer !== e.pointerId) return;
@@ -110,6 +144,8 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
       endDrag(true);
     } else {
       activePointer = -1;
+      clearSettle();
+      setLive(null);
       // A plain click (no drag) → switch to type mode with the whole value selected.
       beginEdit(props.value === null ? "" : fmt(props.value), false);
     }
@@ -128,6 +164,7 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
   };
 
   const commitEdit = (raw: string, refocus: boolean) => {
+    if (!editing()) return; // Enter or Esc already ended it; this is the blur that follows
     setEditing(false);
     if (refocus) queueMicrotask(() => scrubEl?.focus());
     const cleaned = raw.replace(/[^0-9.+-]/g, "").trim();
@@ -239,7 +276,7 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
         aria-valuemax={props.max * scale()}
         aria-valuenow={shown() === null ? undefined : shown()! * scale()}
         aria-valuetext={
-          shown() === null ? "mixed" : `${fmt(shown()!)}${props.suffix ?? ""}`
+          shown() === null ? t("Mixed") : `${fmt(shown()!)}${props.suffix ?? ""}`
         }
         onKeyDown={onKeyDown}
         onPointerDown={onPointerDown}

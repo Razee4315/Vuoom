@@ -10,6 +10,7 @@ import { TOOLS } from "../shortcuts";
 import { applyTheme, THEMES } from "../themes";
 import type { Tool } from "../types";
 import { Kbd } from "../ui";
+import { requestInspectorPage } from "./inspectorNav";
 
 interface Command {
   id: string;
@@ -97,7 +98,18 @@ export default function CommandPalette() {
     { id: "cut", label: t("Cut at playhead"), group: t("Edit"), icon: "cut", kbd: "C", run: () => void ed.addCutAtPlayhead(), when: clip },
     { id: "auto", label: t("Auto zooms from clicks"), group: t("Edit"), icon: "sparkle", run: () => void ed.planZoomAuto(), when: clip },
     { id: "skim", label: t("Toggle skim idle"), group: t("Edit"), icon: "speed", run: () => ed.toggleSkim(), when: clip },
-    { id: "captions", label: t("Make captions from the narration"), group: t("Captions"), icon: "captions", run: () => void ed.captions.generate(), when: () => clip() && ed.audio.hasAudio() },
+    {
+      id: "captions",
+      label: t("Make captions from the narration"),
+      group: t("Captions"),
+      icon: "captions",
+      run: () => {
+        layout.inspectorOpen.set(true);
+        requestInspectorPage("captions");
+        void ed.captions.generate();
+      },
+      when: () => clip() && ed.audio.hasAudio(),
+    },
     { id: "caption-add", label: t("Add caption at playhead"), group: t("Captions"), icon: "plus", run: () => void ed.addCaptionAtPlayhead(), when: clip },
     { id: "caption-srt", label: t("Save captions as .srt…"), group: t("Captions"), icon: "download", run: () => void ed.captions.saveSrt(), when: () => ed.captions.list().length > 0 },
     { id: "clicks", label: t("Toggle click ripples"), group: t("Edit"), icon: "clicks", run: () => ed.toggleClicks(), when: clip },
@@ -225,6 +237,7 @@ export default function CommandPalette() {
             value={q()}
             onInput={(e) => setQ(e.currentTarget.value)}
             onKeyDown={(e) => {
+              if (e.isComposing) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
                 move(1);

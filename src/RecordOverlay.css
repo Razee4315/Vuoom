@@ -205,6 +205,7 @@
     display: flex;
     align-items: center;
     gap: var(--s-2);
+    min-width: 0;
     height: 34px;
     padding: 0 var(--s-2);
     border: 0;
@@ -214,6 +215,14 @@
     font-size: var(--fs-sm);
     font-weight: var(--fw-medium);
     white-space: nowrap;
+  }
+  .hud-options > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hud-options > svg {
+    flex: none;
   }
   .hud-options:hover,
   .hud-options.on {
@@ -420,18 +429,56 @@
     background: transparent;
     color: var(--text-2);
 }
-  .rec-icon-btn:hover {
+  .rec-icon-btn:hover:not(:disabled) {
     background: var(--chip-hover);
     border-color: color-mix(in srgb, var(--text) 16%, transparent);
     color: var(--text);
   }
+  .rec-icon-btn:disabled {
+    opacity: 0.4;
+  }
   .rec-icon-btn:focus-visible,
+  .rec-resume-btn:focus-visible,
   .rec-stop:focus-visible,
   .rec-pause:focus-visible,
   .rec-start-now:focus-visible,
   .rec-cancel:focus-visible {
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
+  }
+  .rec-trouble {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+    margin: 0 10px 6px;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    background: var(--warn-soft);
+    border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+    color: var(--text);
+    font-size: var(--fs-xs);
+    line-height: 1.35;
+  }
+  .rec-trouble > svg {
+    flex: none;
+    color: var(--warn);
+  }
+  .rec-trouble > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .rec-trouble.mini {
+    margin: 0;
+    padding: 3px 12px;
+    border-radius: 0;
+    border-width: 0 0 1px;
+    line-height: 1.2;
+  }
+  .rec-trouble.mini > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   /* ── live stage ─────────────────────────────────────────────────────────── */
@@ -453,6 +500,10 @@
     height: 100%;
     object-fit: contain;
     display: block;
+  }
+  .rec-still {
+    position: absolute;
+    inset: 0;
   }
   .rec-audio {
     position: absolute;
@@ -521,7 +572,8 @@
     font-size: var(--fs-xs);
     font-weight: var(--fw-medium);
   }
-  .rec-paused-veil {
+  .rec-paused-veil,
+  .rec-saving-veil {
     position: absolute;
     inset: 0;
     display: flex;
@@ -532,6 +584,24 @@
     padding: 16px;
     text-align: center;
     background: var(--veil);
+  }
+  .rec-resume-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    margin-top: 2px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: var(--r-md);
+    background: var(--ink);
+    color: var(--ink-text);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-semibold);
+    white-space: nowrap;
+  }
+  .rec-resume-btn:hover {
+    background: var(--key-light);
   }
   /* ── bottom control deck ────────────────────────────────────────────────── */
 
@@ -688,8 +758,9 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex: 1;
+    min-height: 0;
     width: 100%;
-    height: 100%;
     padding: 0 12px;
     cursor: move;
   }

@@ -1,8 +1,8 @@
 // Settings: appearance, recording defaults, editing behavior, storage, the full shortcut
 // sheet and app info, in one tabbed dialog (Ctrl+, / "?" opens it on Shortcuts).
-import { createResource, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createResource, createSignal, For, onCleanup, Show } from "solid-js";
 import { getVersion } from "@tauri-apps/api/app";
-import { invoke, isMock } from "../bridge";
+import { invoke, isMock, storeBuild } from "../bridge";
 import { dialogA11y } from "../dialog";
 import { useEditor } from "../editor/context";
 import { fmtBytes } from "../format";
@@ -109,6 +109,9 @@ function CapturePresets() {
   );
 }
 
+// Single-active hotkey capture across all HotkeyField instances.
+const [listeningHotkeyId, setListeningHotkeyId] = createSignal<string | null>(null);
+
 /** One rebindable hotkey: shows the chord; click it, then press the new one. */
 function HotkeyField(props: {
   id: string;
@@ -119,8 +122,13 @@ function HotkeyField(props: {
   /** Chords this one may not take, with what already uses each. */
   taken: () => { keys: string; clash: string }[];
 }) {
-  const [listening, setListening] = createSignal(false);
+  const listening = () => listeningHotkeyId() === props.id;
   const [problem, setProblem] = createSignal("");
+  let btnEl: HTMLButtonElement | undefined;
+  const stop = () => {
+    if (listeningHotkeyId() === props.id) setListeningHotkeyId(null);
+    setProblem("");
+  };
   // Listens ahead of everything else, so pressed chords reach neither editor shortcuts nor dialog Esc.
   const onKey = (e: KeyboardEvent) => {
     // Allow Tab / Shift+Tab to exit capture cleanly and continue keyboard focus traversal.
@@ -149,24 +157,37 @@ function HotkeyField(props: {
     pushHotkeys();
     stop();
   };
-  const stop = () => {
-    window.removeEventListener("keydown", onKey, true);
-    setListening(false);
-    setProblem("");
+  const onPointerDown = (e: PointerEvent) => {
+    if (btnEl?.contains(e.target as Node)) return;
+    stop();
   };
+  createEffect(() => {
+    if (!listening()) {
+      setProblem("");
+      return;
+    }
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    onCleanup(() => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("pointerdown", onPointerDown, true);
+    });
+  });
   const listen = () => {
     if (listening()) return stop();
-    setListening(true);
     setProblem("");
-    window.addEventListener("keydown", onKey, true);
+    setListeningHotkeyId(props.id);
   };
-  onCleanup(() => window.removeEventListener("keydown", onKey, true));
+  onCleanup(() => {
+    if (listeningHotkeyId() === props.id) setListeningHotkeyId(null);
+  });
 
   const errId = `${props.id}-problem`;
   return (
     <Field label={props.label} hint={props.hint}>
       <div class="hotkey-field">
         <button
+          ref={btnEl}
           type="button"
           class="btn sm hotkey-btn"
           classList={{ on: listening() }}
@@ -209,6 +230,19 @@ export default function Settings() {
   const [version] = createResource(async () => (isMock ? "dev" : await getVersion().catch(() => "?")));
   let navEl: HTMLElement | undefined;
 
+  // Signal to global shortcut listeners that a HotkeyField is capturing the next chord.
+  createEffect(() => {
+    if (listeningHotkeyId() !== null) {
+      document.documentElement.dataset.hotkeyCapture = "";
+    } else {
+      delete document.documentElement.dataset.hotkeyCapture;
+    }
+  });
+  onCleanup(() => {
+    setListeningHotkeyId(null);
+    delete document.documentElement.dataset.hotkeyCapture;
+  });
+
   const palettes = () => THEMES().filter((th) => th.id !== "system");
   const resolvedName = () => THEMES().find((th) => th.id === ed.resolvedTheme())?.name ?? ed.resolvedTheme();
   const recoveryText = () => {
@@ -245,6 +279,7 @@ export default function Settings() {
                   aria-current={tab() === item.id ? "page" : undefined}
                   onClick={(e) => {
                     setConfirmClear(false);
+                    setListeningHotkeyId(null);
                     ed.setSettingsTab(item.id);
                     e.currentTarget.focus({ preventScroll: true });
                   }}
@@ -600,6 +635,8 @@ export default function Settings() {
                 <Show
                   when={ed.update()}
                   fallback={
+                    // The Store's copy is updated by the Store.
+                    <Show when={!storeBuild}>
                     <button
                       type="button"
                       class="btn sm"
@@ -608,11 +645,42 @@ export default function Settings() {
                     >
                       <Icon name="reset" size={13} /> {ed.checkingUpdate() ? t("Checking…") : t("Check for updates")}
                     </button>
+                    </Show>
                   }
                 >
-                  <button type="button" class="btn primary sm" disabled={ed.updating()} onClick={() => void ed.runUpdate()}>
-                    <Icon name="download" size={13} /> {t("Install v{version}", { version: ed.update()!.version })}
+                  <button
+                    type="button"
+                    class="btn primary sm"
+                    disabled={ed.updating()}
+                    aria-busy={ed.updating()}
+                    onClick={() => void ed.runUpdate()}
+                  >
+                    <Show when={ed.updating()} fallback={<Icon name="download" size={13} />}>
+                      <span class="spinner btn-spinner" aria-hidden="true" />
+                    </Show>
+                    {ed.updating() ? t("Updating…") : t("Install v{version}", { version: ed.update()!.version })}
                   </button>
+                </Show>
+                <Show when={ed.updating()}>
+                  <div class="about-update-progress" role="status">
+                    <Show when={ed.updateProgress() !== null}>
+                      <div
+                        class="about-progress-bar"
+                        role="progressbar"
+                        aria-label={t("Downloading update…")}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(ed.updateProgress()! * 100)}
+                      >
+                        <i style={{ "--progress": String(Math.max(0, Math.min(1, ed.updateProgress()!))) }} />
+                      </div>
+                    </Show>
+                    <p class="note tabular">
+                      {ed.updateProgress() !== null
+                        ? t("Downloading update… {percent}%", { percent: Math.round(ed.updateProgress()! * 100) })
+                        : t("Downloading update…")}
+                    </p>
+                  </div>
                 </Show>
                 <Show when={ed.update()?.body?.trim()}>
                   {(notes) => (
@@ -622,7 +690,7 @@ export default function Settings() {
                     </div>
                   )}
                 </Show>
-                <Show when={ed.updateNote()}>
+                <Show when={!ed.updating() && ed.updateNote()}>
                   <p class="note" classList={{ "update-error": !!ed.updateNote()!.error }} role="status">
                     {ed.updateNote()!.text}
                   </p>

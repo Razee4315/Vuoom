@@ -630,9 +630,39 @@
     outline: 2px solid var(--focus-ring);
     outline-offset: 2px;
   }
+  .tl-zoom .tl-seg-label,
+  .tl-speed .tl-seg-label {
+    font-variant-numeric: tabular-nums;
+  }
   .tl-zoom .tl-seg-body,
   .tl-ann .tl-seg-body {
     justify-content: flex-start;
+  }
+  .tl-seg.compact .tl-seg-body {
+    justify-content: center;
+    padding: 0 4px;
+    gap: 0;
+  }
+  .tl-seg.compact .tl-seg-icon,
+  .tl-seg.compact .tl-seg-extra {
+    display: none;
+  }
+  .tl-seg.icon-only .tl-seg-body {
+    justify-content: center;
+    padding: 0 2px;
+    gap: 0;
+  }
+  .tl-seg.icon-only .tl-seg-label,
+  .tl-seg.icon-only .tl-seg-extra {
+    display: none;
+  }
+  .tl-seg.bare .tl-seg-body {
+    padding: 0;
+  }
+  .tl-seg.bare .tl-seg-icon,
+  .tl-seg.bare .tl-seg-label,
+  .tl-seg.bare .tl-seg-extra {
+    display: none;
   }
 
   .tl-handle {

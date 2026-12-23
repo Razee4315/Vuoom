@@ -128,6 +128,7 @@ export default function WindowPicker(props: {
   return (
     <div
       class="sel-root"
+      data-theme="tungsten"
       classList={{ full: !activeWindow() }}
       ref={(el) => {
         surfaceEl = el;

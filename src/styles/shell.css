@@ -507,6 +507,14 @@
     background: var(--hover);
     color: var(--text);
   }
+  .sb-cancel {
+    flex: none;
+    border: 1px solid var(--hairline);
+    color: var(--text-2);
+  }
+  .sb-cancel:disabled {
+    opacity: 0.5;
+  }
   @keyframes pulse {
     50% {
       opacity: 0.35;

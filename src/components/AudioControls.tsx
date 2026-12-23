@@ -10,6 +10,8 @@ import type { AudioDevices } from "../types";
 import { Menu, type MenuItem } from "../ui";
 
 const NO_DEVICES: AudioDevices = { inputs: [], has_output: false };
+const [devices, setDevices] = createSignal<AudioDevices>(NO_DEVICES);
+let devicesGen = 0;
 let devicesCache: Promise<AudioDevices> | null = null;
 const [audioLoadError, setAudioLoadError] = createSignal(false);
 export { audioLoadError };
@@ -17,22 +19,30 @@ export { audioLoadError };
 /** Microphones and system-sound availability (cached; `refresh` re-reads the system). */
 export function loadAudioDevices(refresh = false): Promise<AudioDevices> {
   if (!devicesCache || refresh) {
+    const gen = ++devicesGen;
     setAudioLoadError(false);
-    devicesCache = invoke<AudioDevices>("list_audio_devices").catch(() => {
-      setAudioLoadError(true);
-      return NO_DEVICES;
-    });
+    devicesCache = invoke<AudioDevices>("list_audio_devices")
+      .then((res) => {
+        if (gen === devicesGen) setDevices(res);
+        return res;
+      })
+      .catch(() => {
+        if (gen === devicesGen) {
+          setAudioLoadError(true);
+          setDevices(NO_DEVICES);
+        }
+        return NO_DEVICES;
+      });
   }
   return devicesCache;
 }
 
 export const retryAudioDevices = (): Promise<AudioDevices> => loadAudioDevices(true);
 
-/** A signal holding the device list, loaded on mount. */
+/** A signal holding the shared device list, refreshed on mount. */
 export function createAudioDevices() {
-  const [devices, setDevices] = createSignal<AudioDevices>(NO_DEVICES);
   onMount(() => {
-    void loadAudioDevices(true).then(setDevices);
+    void loadAudioDevices(true);
   });
   return devices;
 }
@@ -205,7 +215,10 @@ export function AudioPicker(props: { class?: string }): JSX.Element {
           classList={{ on: m.open, off: off() }}
           ref={m.ref}
           data-tip={prefs.recordMic() ? micName(devices()) : t("Record your voice or the computer's sound")}
-          onClick={m.toggle}
+          onClick={() => {
+            if (!m.open) void loadAudioDevices(true);
+            m.toggle();
+          }}
         >
           <Icon name={prefs.recordMic() ? "mic" : prefs.recordSystem() ? "volume" : "micOff"} size={14} />
           <span>{audioSummary()}</span>

@@ -45,6 +45,7 @@ export function dialogA11y(
     Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((n) => n.offsetParent !== null);
   queueMicrotask(() => (opts?.initialFocus?.() ?? items()[0] ?? el).focus());
   const onKey = (e: KeyboardEvent) => {
+    if (e.isComposing) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();

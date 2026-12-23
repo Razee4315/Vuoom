@@ -29,7 +29,8 @@ export default function Timeline() {
     if (d <= 0) return 0;
     return (Math.max(0, Math.min(d, ed.playhead())) / d) * trackPx();
   };
-  const isNarrow = (s: number, e: number) => ((ed.pct(e) - ed.pct(s)) / 100) * Math.max(trackPx(), 200) < 42;
+  const segPx = (s: number, e: number) => ((ed.pct(e) - ed.pct(s)) / 100) * Math.max(trackPx(), 200);
+  const isNarrow = (s: number, e: number) => segPx(s, e) < 42;
   // As many thumbnails as fit at their real aspect across the (possibly zoomed) track,
   // each picked from the fetched set at its slot's moment (memoized once per layout/thumbs change).
   const filmSlots = createMemo(() => {
@@ -425,7 +426,10 @@ export default function Timeline() {
 
           <div
             class="tl"
-            ref={ed.refs.timeline}
+            ref={(el) => {
+              ed.refs.timeline(el);
+              onCleanup(() => ed.detachTimeline(el));
+            }}
             onPointerDown={ed.onTlDown}
             onPointerMove={ed.frameTl(ed.onTlPointerMove)}
             onPointerCancel={ed.onTlCancel}
@@ -486,10 +490,22 @@ export default function Timeline() {
                     {(z, i) => {
                       const g = () => ed.zoomGeom(i(), z);
                       const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
+                      const pxW = () => segPx(g().start, g().end);
+                      const hasTarget = () => typeof z.mode === "object";
+                      const compact = () => pxW() < (hasTarget() ? 76 : 62) && pxW() >= 38;
+                      const iconOnly = () => pxW() < 38 && pxW() >= 20;
+                      const bare = () => pxW() < 20;
                       return (
                         <div
                           class="tl-seg tl-zoom"
-                          classList={{ selected: ed.isZoomSelected(i()), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
+                          classList={{
+                            selected: ed.isZoomSelected(i()),
+                            swallowed: gone(),
+                            narrow: isNarrow(g().start, g().end),
+                            compact: compact(),
+                            "icon-only": iconOnly(),
+                            bare: bare(),
+                          }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
                           <span class="tl-handle l" onPointerDown={ed.onZoomDown(i(), z, "l")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={(e) => void ed.onZoomUp(e)} onPointerCancel={ed.onZoomCancel} onLostPointerCapture={() => void ed.onZoomUp()} />
@@ -498,7 +514,7 @@ export default function Timeline() {
                             class="tl-seg-body"
                             aria-label={t("Zoom {amount} times, {start} to {end} seconds", { amount: z.amount.toFixed(1), start: z.start.toFixed(1), end: z.end.toFixed(1) })}
                             aria-pressed={ed.isZoomSelected(i())}
-                            data-tip={gone() ? t("Hidden by a cut, never exported") : undefined}
+                            data-tip={gone() ? t("Hidden by a cut, never exported") : iconOnly() || bare() ? `${z.amount.toFixed(1)}×` : undefined}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
@@ -514,10 +530,10 @@ export default function Timeline() {
                             onPointerCancel={ed.onZoomCancel}
                             onLostPointerCapture={() => void ed.onZoomUp()}
                           >
-                            <Icon name="zoomIn" size={11} />
+                            <Icon name="zoomIn" size={11} class="tl-seg-icon" />
                             <span class="tl-seg-label">{z.amount.toFixed(1)}×</span>
-                            <Show when={typeof z.mode === "object"}>
-                              <Icon name="target" size={10} />
+                            <Show when={hasTarget()}>
+                              <Icon name="target" size={10} class="tl-seg-extra" />
                             </Show>
                           </button>
                           <span class="tl-handle r" onPointerDown={ed.onZoomDown(i(), z, "r")} onPointerMove={ed.frameZoom(ed.onZoomMove)} onPointerUp={(e) => void ed.onZoomUp(e)} onPointerCancel={ed.onZoomCancel} onLostPointerCapture={() => void ed.onZoomUp()} />
@@ -536,10 +552,17 @@ export default function Timeline() {
                     {(b, i) => {
                       const g = () => ed.annGeom(b);
                       const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
+                      const pxW = () => segPx(g().start, g().end);
                       return (
                         <div
                           class={`tl-seg tl-ann tl-${b.kind}`}
-                          classList={{ selected: ed.isSelected(b.kind, b.id), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
+                          classList={{
+                            selected: ed.isSelected(b.kind, b.id),
+                            swallowed: gone(),
+                            narrow: isNarrow(g().start, g().end),
+                            "icon-only": pxW() < 42 && pxW() >= 20,
+                            bare: pxW() < 20,
+                          }}
                           style={{
                             left: `${ed.pct(g().start)}%`,
                             width: w(g().start, g().end),
@@ -552,7 +575,7 @@ export default function Timeline() {
                             class="tl-seg-body"
                             aria-label={t("{label}, {start} to {end} seconds", { label: b.label, start: g().start.toFixed(1), end: g().end.toFixed(1) })}
                             aria-pressed={ed.isSelected(b.kind, b.id)}
-                            data-tip={gone() ? t("Hidden by a cut, never exported") : undefined}
+                            data-tip={gone() ? t("Hidden by a cut, never exported") : pxW() < 42 ? b.label : undefined}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
@@ -568,7 +591,7 @@ export default function Timeline() {
                             onPointerCancel={ed.onAnnCancel}
                             onLostPointerCapture={() => void ed.onAnnUp()}
                           >
-                            <Icon name={b.kind === "text" ? "text" : b.kind === "arrow" ? "arrow" : b.kind === "stroke" ? "pen" : "shape"} size={11} />
+                            <Icon name={b.kind === "text" ? "text" : b.kind === "arrow" ? "arrow" : b.kind === "stroke" ? "pen" : "shape"} size={11} class="tl-seg-icon" />
                             <span class="tl-seg-label">{b.label}</span>
                           </button>
                           <span class="tl-handle r" onPointerDown={ed.onAnnDown(b, "r")} onPointerMove={ed.frameAnn(ed.onAnnMove)} onPointerUp={(e) => void ed.onAnnUp(e)} onPointerCancel={ed.onAnnCancel} onLostPointerCapture={() => void ed.onAnnUp()} />
@@ -587,10 +610,18 @@ export default function Timeline() {
                     {(r, i) => {
                       const g = () => ed.speedGeom(i(), r);
                       const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
+                      const pxW = () => segPx(g().start, g().end);
                       return (
                         <div
                           class="tl-seg tl-speed"
-                          classList={{ selected: ed.isSpeedSelected(i()), swallowed: gone(), narrow: isNarrow(g().start, g().end) }}
+                          classList={{
+                            selected: ed.isSpeedSelected(i()),
+                            swallowed: gone(),
+                            narrow: isNarrow(g().start, g().end),
+                            compact: pxW() < 56 && pxW() >= 36,
+                            "icon-only": pxW() < 36 && pxW() >= 20,
+                            bare: pxW() < 20,
+                          }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
                           <span class="tl-handle l" onPointerDown={ed.onSpeedDown(i(), r, "l")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={(e) => void ed.onSpeedUp(e)} onPointerCancel={ed.onSpeedCancel} onLostPointerCapture={() => void ed.onSpeedUp()} />
@@ -599,6 +630,7 @@ export default function Timeline() {
                             class="tl-seg-body"
                             aria-label={t("Plays at {factor} times, {start} to {end} seconds", { factor: r.factor, start: g().start.toFixed(1), end: g().end.toFixed(1) })}
                             aria-pressed={ed.isSpeedSelected(i())}
+                            data-tip={pxW() < 36 ? `${r.factor}×` : undefined}
                             onKeyDown={(e) => {
                               if (e.key === "Enter" || e.key === " ") {
                                 e.preventDefault();
@@ -614,7 +646,7 @@ export default function Timeline() {
                             onPointerCancel={ed.onSpeedCancel}
                             onLostPointerCapture={() => void ed.onSpeedUp()}
                           >
-                            <Icon name="speed" size={11} />
+                            <Icon name="speed" size={11} class="tl-seg-icon" />
                             <span class="tl-seg-label">{r.factor}×</span>
                           </button>
                           <span class="tl-handle r" onPointerDown={ed.onSpeedDown(i(), r, "r")} onPointerMove={ed.frameSpeed(ed.onSpeedMove)} onPointerUp={(e) => void ed.onSpeedUp(e)} onPointerCancel={ed.onSpeedCancel} onLostPointerCapture={() => void ed.onSpeedUp()} />
@@ -625,10 +657,17 @@ export default function Timeline() {
                   <For each={ed.cuts()}>
                     {(c, i) => {
                       const g = () => ed.cutGeom(i(), c);
+                      const pxW = () => segPx(g().start, g().end);
                       return (
                         <div
                           class="tl-seg tl-cut"
-                          classList={{ selected: ed.isCutSelected(i()), narrow: isNarrow(g().start, g().end) }}
+                          classList={{
+                            selected: ed.isCutSelected(i()),
+                            narrow: isNarrow(g().start, g().end),
+                            compact: pxW() < 52 && pxW() >= 34,
+                            "icon-only": pxW() < 34 && pxW() >= 20,
+                            bare: pxW() < 20,
+                          }}
                           style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                         >
                           <span class="tl-handle l" onPointerDown={ed.onCutDown(i(), c, "l")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={(e) => void ed.onCutUp(e)} onPointerCancel={ed.onCutCancel} onLostPointerCapture={() => void ed.onCutUp()} />
@@ -653,7 +692,7 @@ export default function Timeline() {
                             onPointerCancel={ed.onCutCancel}
                             onLostPointerCapture={() => void ed.onCutUp()}
                           >
-                            <Icon name="cut" size={11} />
+                            <Icon name="cut" size={11} class="tl-seg-icon" />
                             <span class="tl-seg-label">{t("Cut")}</span>
                           </button>
                           <span class="tl-handle r" onPointerDown={ed.onCutDown(i(), c, "r")} onPointerMove={ed.frameCut(ed.onCutMove)} onPointerUp={(e) => void ed.onCutUp(e)} onPointerCancel={ed.onCutCancel} onLostPointerCapture={() => void ed.onCutUp()} />
@@ -678,6 +717,7 @@ export default function Timeline() {
                               swallowed: gone(),
                               empty: !c.text.trim(),
                               narrow: isNarrow(g().start, g().end),
+                              bare: segPx(g().start, g().end) < 28,
                             }}
                             style={{ left: `${ed.pct(g().start)}%`, width: w(g().start, g().end) }}
                           >

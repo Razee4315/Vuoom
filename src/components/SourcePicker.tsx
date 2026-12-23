@@ -7,7 +7,7 @@ import { useEditor } from "../editor/context";
 import { t } from "../i18n";
 import { Icon } from "../icons";
 import type { DisplayInfo, WindowInfo } from "../types";
-import { EmptyState, IconButton, Seg } from "../ui";
+import { Banner, EmptyState, IconButton, Seg } from "../ui";
 import { WindowOutlineArt } from "./StudioArt";
 
 export default function SourcePicker() {
@@ -15,6 +15,7 @@ export default function SourcePicker() {
   const close = () => ed.closeSourcePicker();
   const [query, setQuery] = createSignal("");
   const [refreshing, setRefreshing] = createSignal(false);
+  const [refreshError, setRefreshError] = createSignal(false);
   const [overrideSources, setOverrideSources] = createSignal<{
     displays: DisplayInfo[];
     windows: WindowInfo[];
@@ -42,12 +43,21 @@ export default function SourcePicker() {
   const refresh = async () => {
     if (refreshing()) return;
     setRefreshing(true);
+    setRefreshError(false);
+    let failed = false;
     try {
       const [nextDisplays, nextWindows] = await Promise.all([
-        invoke<DisplayInfo[]>("list_displays").catch(() => displays()),
-        invoke<WindowInfo[]>("list_windows").catch(() => windows()),
+        invoke<DisplayInfo[]>("list_displays").catch(() => {
+          failed = true;
+          return displays();
+        }),
+        invoke<WindowInfo[]>("list_windows").catch(() => {
+          failed = true;
+          return windows();
+        }),
       ]);
       setOverrideSources({ displays: nextDisplays, windows: nextWindows });
+      if (failed) setRefreshError(true);
     } finally {
       setRefreshing(false);
     }
@@ -68,7 +78,7 @@ export default function SourcePicker() {
           <IconButton icon="close" size={14} tip={t("Close")} onClick={close} />
         </header>
 
-        <Show when={windows().length > 0 && displays().length > 0}>
+        <Show when={windows().length > 0 || displays().length > 0}>
           <Seg
             full
             label={t("Capture source type")}
@@ -120,17 +130,28 @@ export default function SourcePicker() {
               />
             </Show>
           </div>
-          <IconButton
-            icon="reset"
-            size={14}
-            class="source-refresh"
-            tip={t("Refresh sources")}
+          <button
+            type="button"
+            class="ibtn source-refresh"
+            aria-label={t("Refresh sources")}
+            aria-busy={refreshing()}
+            data-tip={t("Refresh sources")}
             disabled={refreshing()}
             onClick={() => void refresh()}
-          />
+          >
+            <Show when={refreshing()} fallback={<Icon name="reset" size={14} />}>
+              <span class="spinner btn-spinner" aria-hidden="true" />
+            </Show>
+          </button>
         </div>
 
-        <div class="source-list">
+        <Show when={refreshError()}>
+          <Banner kind="error" onDismiss={() => setRefreshError(false)}>
+            {t("Couldn't refresh displays or windows.")}
+          </Banner>
+        </Show>
+
+        <div class="source-list" aria-busy={refreshing()}>
           <Show
             when={ed.sourceTab() === "display"}
             fallback={
@@ -195,55 +216,72 @@ export default function SourcePicker() {
               </Show>
             }
           >
-            <For
-              each={filteredDisplays()}
+            <Show
+              when={displays().length > 0}
               fallback={
                 <EmptyState
                   class="source-empty"
                   art={<WindowOutlineArt />}
-                  title={t("No matches")}
-                  description={t('No displays match "{query}".', { query: query() })}
+                  title={t("No displays available")}
+                  description={t("Connect a display, then refresh the list.")}
                   actions={
-                    <button
-                      type="button"
-                      class="btn sm"
-                      onClick={() => {
-                        setQuery("");
-                        queueMicrotask(() => searchEl?.focus());
-                      }}
-                    >
-                      {t("Clear search")}
+                    <button type="button" class="btn sm" disabled={refreshing()} onClick={() => void refresh()}>
+                      <Icon name="reset" size={13} /> {t("Refresh")}
                     </button>
                   }
                 />
               }
             >
-              {(d) => (
-                <button
-                  type="button"
-                  class="source-item"
-                  onClick={() =>
-                    void ed.beginRecordWith({ kind: "display", name: d.name, label: t("Display {index}", { index: d.index }) })
-                  }
-                >
-                  <span class="source-icon">
-                    <span class="source-screen" style={{ "aspect-ratio": `${d.w} / ${d.h}` }} />
-                  </span>
-                  <span class="source-meta">
-                    <strong>
-                      {t("Display {index}", { index: d.index })}
-                      <Show when={d.primary}>
-                        <span class="badge">{t("Primary")}</span>
-                      </Show>
-                    </strong>
-                    <small>
-                      {d.w} × {d.h}
-                    </small>
-                  </span>
-                  <Icon name="chevronRight" size={14} class="source-go" />
-                </button>
-              )}
-            </For>
+              <For
+                each={filteredDisplays()}
+                fallback={
+                  <EmptyState
+                    class="source-empty"
+                    art={<WindowOutlineArt />}
+                    title={t("No matches")}
+                    description={t('No displays match "{query}".', { query: query() })}
+                    actions={
+                      <button
+                        type="button"
+                        class="btn sm"
+                        onClick={() => {
+                          setQuery("");
+                          queueMicrotask(() => searchEl?.focus());
+                        }}
+                      >
+                        {t("Clear search")}
+                      </button>
+                    }
+                  />
+                }
+              >
+                {(d) => (
+                  <button
+                    type="button"
+                    class="source-item"
+                    onClick={() =>
+                      void ed.beginRecordWith({ kind: "display", name: d.name, label: t("Display {index}", { index: d.index }) })
+                    }
+                  >
+                    <span class="source-icon">
+                      <span class="source-screen" style={{ "aspect-ratio": `${d.w} / ${d.h}` }} />
+                    </span>
+                    <span class="source-meta">
+                      <strong>
+                        {t("Display {index}", { index: d.index })}
+                        <Show when={d.primary}>
+                          <span class="badge">{t("Primary")}</span>
+                        </Show>
+                      </strong>
+                      <small>
+                        {d.w} × {d.h}
+                      </small>
+                    </span>
+                    <Icon name="chevronRight" size={14} class="source-go" />
+                  </button>
+                )}
+              </For>
+            </Show>
           </Show>
         </div>
       </div>

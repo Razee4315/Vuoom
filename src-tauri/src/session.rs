@@ -448,8 +448,8 @@ struct Edited {
     /// Counts every change to the project, and what it stood at when it was last saved.
     edits: u64,
     saved_edits: u64,
-    /// The clip is a copy of a project opened from its own folder, whose unsaved edits are
-    /// kept for recovery. The sample has none worth keeping, and a take is kept anyway.
+    /// The clip has a project folder of its own, so edits not saved there are kept for
+    /// recovery. A sample just opened has none worth keeping, and a take is kept anyway.
     opened: bool,
 }
 
@@ -5157,6 +5157,8 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         if edited.clip_rev == saving.0 {
             edited.saved_edits = saving.1;
+            // A sample is a project like any other from now on.
+            edited.opened = true;
         }
         Ok(())
     }

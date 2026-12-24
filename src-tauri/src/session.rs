@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -429,6 +429,9 @@ struct Edited {
     /// `Arc`-wrapped for O(1) zero-copy snapshots in `seek()` and `export_snapshot()`.
     project: Option<Arc<Project>>,
     track: Option<Arc<CameraTrack>>,
+    /// Built outside the edit lock on the first preview with a redrawn cursor. Edits and
+    /// undo keep the input log. Loading or joining a clip creates a fresh `Edited`.
+    preview_drags: Arc<OnceLock<DragIndex>>,
     start_qpc: i64,
     /// Cached measured recording FPS from `frames`, avoiding an O(N) scan over all frame
     /// timestamps on every `clip_state()` snapshot.
@@ -2345,15 +2348,16 @@ impl Session {
         if is_stale() {
             return Ok(None);
         }
-        // Snapshot the consistent (project, track, frames, epoch, clip_rev) tuple under a
+        // Snapshot the project, track, drag index, frames, epoch and clip revision under a
         // short lock, then release it before the disk read + GPU composite + readback
         // (~50-150ms at 4K) so a scrub never serializes with edits. Cloning the handles
         // together preserves a coherent snapshot the same way the export paths do.
-        let (project, track, store, start_qpc, clip_rev) = {
+        let (project, track, drags, store, start_qpc, clip_rev) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
             (
                 Arc::clone(edited.project.as_ref().ok_or("no recording")?),
                 Arc::clone(edited.track.as_ref().ok_or("no recording")?),
+                Arc::clone(&edited.preview_drags),
                 Arc::clone(edited.frames.as_ref().ok_or("no frames")?),
                 edited.start_qpc,
                 edited.clip_rev,
@@ -2374,7 +2378,7 @@ impl Session {
         let max_width = max_width.map(|w| w.max(PREVIEW_MIN_WIDTH));
         let (out_w, out_h) = scaled_dims(out_w, out_h, max_width, false);
         let view = mask_view(&project, &track, out_w, out_h, t);
-        let scene = build_preview_scene(&project, &track, out_w, out_h, t);
+        let scene = build_preview_scene(&project, &track, out_w, out_h, t, &drags);
         let cam_frames = scene.camera.and_then(|_| self.camera_frames(clip_rev));
         let cam_idx = cam_frames
             .as_deref()
@@ -6117,9 +6121,14 @@ fn build_preview_scene(
     out_w: u32,
     out_h: u32,
     t: f64,
+    drags: &OnceLock<DragIndex>,
 ) -> vuoom_render::Scene {
     let options = SceneOptions {
         skip_svg: true,
+        drag_index: project
+            .cursor
+            .as_ref()
+            .map(|_| drags.get_or_init(|| DragIndex::new(&project.events))),
         ..SceneOptions::default()
     };
     build_scene_with_options(project, track, out_w, out_h, t, options)
@@ -7723,6 +7732,41 @@ mod tests {
     }
 
     #[test]
+    fn preview_drags_belong_to_one_clip_even_with_equal_length_logs() {
+        let track = simulate(&[], &[], 10.0, 60.0, &ZoomConfig::default());
+        let preview = |events| {
+            let mut project = test_project();
+            project.cursor = Some(CursorStyle::default());
+            project.events = events;
+            let edited = Edited {
+                project: Some(Arc::new(project)),
+                ..Edited::default()
+            };
+            let project = edited.project.as_ref().unwrap();
+            let drags = &edited.preview_drags;
+            let scene = build_preview_scene(project, &track, 800, 600, 0.1, drags);
+            assert!(drags.get().is_some());
+            assert_eq!(
+                scene,
+                vuoom_render::build_scene(project, &track, 800, 600, 0.1)
+            );
+            scene.cursor.unwrap().x
+        };
+        // A 200 ms gap interpolates only while the button is held.
+        let a = DVec2::new(0.2, 0.5);
+        let b = DVec2::new(0.8, 0.5);
+        let drag = preview(vec![
+            InputEvent::DragStart { t: 0.0, pos: a },
+            InputEvent::DragEnd { t: 0.2, pos: b },
+        ]);
+        let movement = preview(vec![
+            InputEvent::Move { t: 0.0, pos: a },
+            InputEvent::Move { t: 0.2, pos: b },
+        ]);
+        assert!(drag > movement);
+    }
+
+    #[test]
     fn preview_scene_strips_svg_annotations_and_keeps_gpu_overlays() {
         let mut project = Project::new(SourceInfo {
             path: String::new(),
@@ -7789,7 +7833,9 @@ mod tests {
         });
         let track = simulate(&[], &[], 5.0, 60.0, &ZoomConfig::default());
 
-        let scene_a = build_preview_scene(&project, &track, 1280, 720, 1.0);
+        let drags = OnceLock::new();
+        let scene_a = build_preview_scene(&project, &track, 1280, 720, 1.0, &drags);
+        assert!(drags.get().is_none());
         assert!(scene_a.texts.is_empty());
         assert!(scene_a.arrows.is_empty());
         assert!(scene_a.highlights.is_empty());
@@ -7812,7 +7858,7 @@ mod tests {
 
         // Mutating an SVG-owned text annotation produces a visually equal preview scene.
         project.texts[0].text = "Updated".into();
-        let scene_b = build_preview_scene(&project, &track, 1280, 720, 1.0);
+        let scene_b = build_preview_scene(&project, &track, 1280, 720, 1.0, &drags);
         assert!(key.matches(1, 1280, 720, 42, None, bg, None, None, &scene_b));
         // Changing dimensions, frame pixels_id, or clip_rev invalidates the preview cache.
         assert!(!key.matches(1, 1920, 1080, 42, None, bg, None, None, &scene_b));
@@ -7820,7 +7866,7 @@ mod tests {
         assert!(!key.matches(2, 1280, 720, 42, None, bg, None, None, &scene_b));
         // Moving a GPU-owned hide mask invalidates the preview cache.
         project.highlights[1].rect.x = 0.6;
-        let scene_c = build_preview_scene(&project, &track, 1280, 720, 1.0);
+        let scene_c = build_preview_scene(&project, &track, 1280, 720, 1.0, &drags);
         assert!(!key.matches(1, 1280, 720, 42, None, bg, None, None, &scene_c));
     }
 }

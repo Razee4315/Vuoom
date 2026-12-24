@@ -7,6 +7,7 @@
 //! `docs/11-Editor-and-Annotations.md`.
 
 use crate::{SpeedRegion, Trim};
+use std::cmp::Ordering;
 
 /// Build a gap-filled, sorted list of `(src_start, src_end, factor)` covering
 /// `[0, source_duration]`.
@@ -70,18 +71,24 @@ fn segments(source_duration: f64, regions: &[SpeedRegion], cuts: &[Trim]) -> Vec
     bounds.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
 
     let mut segs: Vec<(f64, f64, f64)> = Vec::new();
+    let mut speeds = speeds.into_iter().peekable();
+    let mut cuts = cuts_merged.into_iter().peekable();
     for w in bounds.windows(2) {
         let (a, b) = (w[0], w[1]);
         if b - a <= 1e-12 {
             continue;
         }
         let mid = 0.5 * (a + b);
-        let factor = if cuts_merged.iter().any(|&(s, e)| mid >= s && mid < e) {
+        // Midpoints only advance. Discard expired spans at the front, keeping
+        // the first unexpired speed even when later speeds end before it.
+        while cuts.next_if(|&(_, end)| end <= mid).is_some() {}
+        while speeds.next_if(|r| r.end <= mid).is_some() {}
+        let factor = if cuts.peek().is_some_and(|&(start, _)| mid >= start) {
             f64::INFINITY
         } else {
             speeds
-                .iter()
-                .find(|r| mid >= r.start && mid < r.end)
+                .peek()
+                .filter(|r| mid >= r.start)
                 .map_or(1.0, |r| r.factor)
         };
         // Coalesce touching sub-spans that share a factor for a tidy list
@@ -94,13 +101,23 @@ fn segments(source_duration: f64, regions: &[SpeedRegion], cuts: &[Trim]) -> Vec
     segs
 }
 
+#[derive(Debug, Clone)]
+struct Segment {
+    src_start: f64,
+    src_end: f64,
+    factor: f64,
+    out_start: f64,
+    /// Output end of the last playable span up to and including this one.
+    playable_end: f64,
+}
+
 /// Precomputed, allocation-free timeline mapper for hot loops (export, playback, scrubbing).
 #[derive(Debug, Clone)]
 pub struct TimelineMap {
     source_duration: f64,
-    /// `(src_start, src_end, factor, out_start, out_end)` for every segment in order.
-    segs: Vec<(f64, f64, f64, f64, f64)>,
+    segs: Vec<Segment>,
     total_output: f64,
+    last_played_source: f64,
 }
 
 impl TimelineMap {
@@ -108,16 +125,31 @@ impl TimelineMap {
     pub fn new(source_duration: f64, regions: &[SpeedRegion], cuts: &[Trim]) -> Self {
         let raw = segments(source_duration, regions, cuts);
         let mut acc = 0.0;
+        let mut playable_end = f64::NEG_INFINITY;
+        let mut last_played_source = source_duration;
         let mut segs = Vec::with_capacity(raw.len());
-        for (s, e, f) in raw {
-            let out_len = (e - s) / f;
-            segs.push((s, e, f, acc, acc + out_len));
-            acc += out_len;
+        for (src_start, src_end, factor) in raw {
+            let out_start = acc;
+            acc += (src_end - src_start) / factor;
+            // Carry the previous end across cuts and tiny outputs so the
+            // search skips them without rounding away any accumulated time.
+            if acc - out_start > 1e-12 {
+                playable_end = acc;
+                last_played_source = src_end;
+            }
+            segs.push(Segment {
+                src_start,
+                src_end,
+                factor,
+                out_start,
+                playable_end,
+            });
         }
         Self {
             source_duration,
             segs,
             total_output: acc,
+            last_played_source,
         }
     }
 
@@ -126,27 +158,33 @@ impl TimelineMap {
         self.total_output
     }
 
+    // Find the first strictly later end, skipping cuts at a boundary.
+    // A short scan costs less on small timelines. Both paths skip NaN.
+    fn segment_at(&self, t: f64, end: impl Fn(&Segment) -> f64) -> Option<&Segment> {
+        if self.segs.len() <= 16 {
+            return self.segs.iter().find(|s| t < end(s));
+        }
+        let i = self
+            .segs
+            .partition_point(|s| end(s).partial_cmp(&t) != Some(Ordering::Greater));
+        self.segs.get(i)
+    }
+
     #[must_use]
     pub fn output_to_source(&self, t_out: f64) -> f64 {
-        for &(s, e, f, out_start, out_end) in &self.segs {
-            if out_end - out_start > 1e-12 && t_out < out_end {
-                return (s + (t_out - out_start) * f).min(e);
-            }
+        match self.segment_at(t_out, |s| s.playable_end) {
+            Some(s) => (s.src_start + (t_out - s.out_start) * s.factor).min(s.src_end),
+            None => self.last_played_source,
         }
-        // The very end: where the last played part stops, not inside a cut after it.
-        let last = self.segs.iter().rev().find(|s| s.4 - s.3 > 1e-12);
-        last.map_or(self.source_duration, |s| s.1)
     }
 
     #[must_use]
     pub fn source_to_output(&self, t_src: f64) -> f64 {
         let t = t_src.clamp(0.0, self.source_duration);
-        for &(s, e, f, out_start, _) in &self.segs {
-            if t < e {
-                return out_start + (t - s).max(0.0) / f;
-            }
+        match self.segment_at(t, |s| s.src_end) {
+            Some(s) => s.out_start + (t - s.src_start).max(0.0) / s.factor,
+            None => self.total_output,
         }
-        self.total_output
     }
 }
 
@@ -206,6 +244,68 @@ pub fn source_to_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_cuts_skip_to_the_next_frame_at_exact_boundaries() {
+        let cuts: Vec<_> = (0..32)
+            .map(|i| Trim {
+                start: 2.0 * f64::from(i),
+                end: 2.0 * f64::from(i) + 1.0,
+            })
+            .collect();
+        let map = TimelineMap::new(65.0, &[], &cuts);
+        for (i, cut) in cuts.iter().enumerate() {
+            assert_eq!(map.output_to_source(i as f64), cut.end);
+            assert_eq!(map.source_to_output(cut.start + 0.5), i as f64);
+        }
+        assert_eq!(map.output_to_source(f64::INFINITY), 65.0);
+        assert_eq!(map.output_to_source(f64::NAN), 65.0);
+        assert_eq!(map.source_to_output(f64::NAN), 33.0);
+    }
+
+    #[test]
+    fn tiny_outputs_count_toward_duration_but_are_never_sampled() {
+        let tiny = SpeedRegion {
+            start: 0.0,
+            end: 1.0,
+            factor: 1e13,
+        };
+        let tail = SpeedRegion {
+            start: 2.0,
+            end: 3.0,
+            ..tiny
+        };
+        let map = TimelineMap::new(3.0, &[tiny, tail], &[]);
+        assert!(map.output_duration() > 1.0);
+        assert_eq!(map.output_to_source(0.0), 1.0 - 1e-13);
+        assert_eq!(map.output_to_source(1.0 + 1e-13), 2.0);
+        assert_eq!(map.output_to_source(map.output_duration()), 2.0);
+        let all_tiny = TimelineMap::new(1.0, &[tiny], &[]);
+        assert_eq!(all_tiny.output_to_source(0.0), 1.0);
+    }
+
+    #[test]
+    fn tied_speeds_keep_input_order_and_skip_expired_overlaps() {
+        let first = SpeedRegion {
+            start: 0.0,
+            end: 4.0,
+            factor: 2.0,
+        };
+        let nested = SpeedRegion {
+            end: 2.0,
+            factor: 3.0,
+            ..first
+        };
+        let longer = SpeedRegion {
+            end: 6.0,
+            factor: 4.0,
+            ..first
+        };
+        assert_eq!(
+            output_segments(6.0, &[first, nested, longer], &[]),
+            vec![(0.0, 4.0, 2.0), (4.0, 6.0, 4.0)]
+        );
+    }
 
     #[test]
     fn source_to_output_inverts_the_mapping() {

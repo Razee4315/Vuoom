@@ -2259,20 +2259,10 @@ impl Session {
         use crate::sample::{self, FPS, HEIGHT, SECONDS, WIDTH};
         // Build in an unused scratch store so even retrying the sample is safe.
         let dir = self.scratch_for_open();
-        let mut writer = FrameWriter::create(dir.clone())?;
+        let writer = FrameWriter::create(dir.clone())?;
         let start_qpc = self.clock.now();
         let tick = self.clock.freq() as f64 / f64::from(FPS);
-        for i in 0..SECONDS * FPS {
-            let spare = writer.take_spare().unwrap_or_default();
-            writer.push(CapturedFrame {
-                width: WIDTH,
-                height: HEIGHT,
-                bgra: sample::frame_into(f64::from(i) / f64::from(FPS), spare),
-                qpc: start_qpc + (f64::from(i) * tick) as i64,
-                dirty: None,
-            })?;
-        }
-        let store = writer.finish()?;
+        let store = sample::write_frames(writer, start_qpc, tick)?;
         let duration = f64::from(SECONDS);
         let mut project = Project::new(SourceInfo {
             path: String::new(),

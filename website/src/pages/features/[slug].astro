@@ -3,11 +3,13 @@ import Base from '../../layouts/Base.astro';
 import PageHead from '../../components/PageHead.astro';
 import Button from '../../components/Button.astro';
 import Shot from '../../components/Shot.astro';
+import StoreBadge from '../../components/StoreBadge.astro';
+import ZoomDemo from '../../components/ZoomDemo.astro';
 import Scene from '../../components/Scene.astro';
 import Keycap from '../../components/Keycap.astro';
 import Faq from '../../components/Faq.astro';
 import { FEATURE_PAGES, type FeaturePage } from '../../data/featurePages';
-import { url } from '../../lib/site';
+import { absolute, url } from '../../lib/site';
 import { softwareApp, faqPage, howTo } from '../../lib/schema';
 import type { PagePath } from '../../data/pages';
 
@@ -22,13 +24,31 @@ const schema = [
   await softwareApp(),
   faqPage(page.faq),
   howTo(page.title.replace(/\.$/, ''), page.steps.map((s, i) => ({ name: `Step ${i + 1}`, text: s }))),
+  ...(page.slug === 'auto-zoom'
+    ? [{
+        '@type': 'VideoObject',
+        name: 'Vuoom auto-zoom in 14 seconds',
+        description: 'Two clicks in a screen recording, and Vuoom zooms to each one by itself. Free, open source, no watermark.',
+        thumbnailUrl: absolute('/media/vuoom-zoom.jpg'),
+        contentUrl: absolute('/media/vuoom-zoom.mp4'),
+        uploadDate: '2026-12-24T00:00:00Z',
+        duration: 'PT14S',
+      }]
+    : []),
 ];
 ---
 <Base path={path} tone={page.scene.tone} crumbs={[{ href: '/features/', label: 'Features' }, { href: path, label: page.label }]} schema={schema}>
   <div class="band"><Scene id={page.scene.id} label={page.scene.label} fit="band" /></div>
   <PageHead title={page.title} sub={page.sub}>
     <Button href="/download/" size="lg">Download free</Button>
+    <StoreBadge from="website-features" />
   </PageHead>
+
+  {page.slug === 'auto-zoom' && (
+    <section class="wrap" aria-label="Auto-zoom in 14 seconds" data-reveal>
+      <ZoomDemo />
+    </section>
+  )}
 
   {page.shot && (
     <section class="wrap" aria-label="In the app" data-reveal>

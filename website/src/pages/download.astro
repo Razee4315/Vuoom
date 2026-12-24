@@ -4,6 +4,7 @@ import PageHead from '../components/PageHead.astro';
 import Button from '../components/Button.astro';
 import Faq from '../components/Faq.astro';
 import Icon from '../components/Icon.astro';
+import StoreBadge from '../components/StoreBadge.astro';
 import { SITE, url } from '../lib/site';
 import { latest, mb, humanDate } from '../lib/github';
 import { softwareApp, faqPage } from '../lib/schema';
@@ -14,11 +15,15 @@ const msi = r.msi;
 const dmg = r.dmg;
 const faq = [
   {
-    q: 'Why does SmartScreen or Gatekeeper warn me?',
-    a: 'Installers are not signed with paid certificates yet. On Windows click More info, then Run anyway. On macOS right-click Vuoom in Applications and click Open once. Every binary is compiled publicly by GitHub Actions.',
+    q: 'Microsoft Store or .exe?',
+    a: 'The same app, free both ways. The Store copy is signed by Microsoft, opens without a warning and updates through the Store. It needs Windows 10 version 2004 or later. The .exe comes from GitHub and offers its own updates.',
   },
   {
-    q: 'Which file should I pick on Windows?',
+    q: 'Why does SmartScreen or Gatekeeper warn me?',
+    a: 'The installers here are not signed with paid certificates yet. The Microsoft Store copy is signed, so it opens without a warning. On Windows click More info, then Run anyway. On macOS right-click Vuoom in Applications and click Open once. Every binary is compiled publicly by GitHub Actions.',
+  },
+  {
+    q: 'The .exe or the .msi?',
     a: 'The .exe for most people. The .msi suits managed or company machines. Both install the same app.',
   },
   {
@@ -27,7 +32,7 @@ const faq = [
   },
   {
     q: 'How do I update?',
-    a: 'Vuoom checks GitHub Releases when it starts. When a new version is out, an Update button appears in the top bar. Nothing installs until you click it.',
+    a: 'The Microsoft Store updates its own copy. Installed from here, Vuoom checks GitHub Releases when it starts. When a new version is out, an Update button appears in the top bar. Nothing installs until you click it.',
   },
 ];
 ---
@@ -45,6 +50,7 @@ const faq = [
       <p>Windows 10 and 11, 64-bit</p>
       <div class="plat__get">
         <a class="get" href={exe?.url ?? SITE.latestUrl} data-dl="exe"><Icon name="windows" size={20} /> Download <small data-dl-size="exe">{mb(exe?.size) || '8 MB'}</small></a>
+        <StoreBadge on="dark" from="website-download" />
         <a class="alt" href={msi?.url ?? SITE.latestUrl} data-dl="msi">or the .msi, <span data-dl-size="msi">{mb(msi?.size) || '11 MB'}</span></a>
       </div>
     </section>
@@ -67,7 +73,7 @@ const faq = [
     <div class="wrap narrow">
       <h2 id="install-h" class="h3">Install.</h2>
       <ol class="steps" role="list">
-        <li><span>1</span><p>Open the <code>.exe</code>, or drag Vuoom from the <code>.dmg</code> to Applications.</p></li>
+        <li><span>1</span><p>From the Microsoft Store, press <strong>Get</strong> and skip to 3. Or open the <code>.exe</code>, or drag Vuoom from the <code>.dmg</code> to Applications.</p></li>
         <li><span>2</span><p>First launch only: on Windows choose <strong>More info</strong>, then <strong>Run anyway</strong>. On a Mac right-click the app and choose <strong>Open</strong>.</p></li>
         <li><span>3</span><p>Press <strong>Record</strong>.</p></li>
       </ol>
@@ -78,7 +84,7 @@ const faq = [
     <div class="wrap narrow">
       <h2 id="req-h" class="h3">What you need.</h2>
       <dl class="req">
-        <div><dt>Windows</dt><dd>Windows 10 (1809 or later) or Windows 11, 64-bit. Windows 11 gives borderless window capture.</dd></div>
+        <div><dt>Windows</dt><dd>Windows 10 (1809 or later, 2004 for the Microsoft Store) or Windows 11, 64-bit. Windows 11 gives borderless window capture.</dd></div>
         <div><dt>macOS</dt><dd>macOS 14 Sonoma or newer on Apple silicon (M1 or later).</dd></div>
         <div><dt>Graphics</dt><dd>A modern GPU. MP4 export uses NVENC, Quick Sync, AMF or Apple VideoToolbox.</dd></div>
         <div><dt>Internet</dt><dd>Not needed to record. Only for update checks and the one-time 57 MB captions model.</dd></div>

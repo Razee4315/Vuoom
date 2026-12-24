@@ -19,7 +19,7 @@ const TOC = [
 ];
 const schema = [
   howTo('Record your first screen recording with Vuoom', [
-    { name: 'Install', text: 'Download the installer from the Vuoom website and run it.' },
+    { name: 'Install', text: 'Get Vuoom from the Microsoft Store, or download the installer from the Vuoom website and run it.' },
     { name: 'Record', text: 'Press Record, pick a region, a window or a full screen, and press Start.' },
     { name: 'Zoom', text: 'Press Ctrl+Shift+Z (Shift+Command+Z on Mac) while recording to zoom into the pointer.' },
     { name: 'Stop', text: 'Press Ctrl+Shift+X (Shift+Command+X on Mac) to stop.' },
@@ -40,8 +40,8 @@ const schema = [
     <article class="prose">
       <h2 id="install">Install</h2>
       <ol>
-        <li><a href={url('/download/')}>Download</a> the <code>.exe</code> / <code>.msi</code> for Windows or the <code>.dmg</code> for Apple Silicon macOS.</li>
-        <li>On first run: Windows SmartScreen requires <strong>More info</strong> then <strong>Run anyway</strong>; macOS requires right-click then <strong>Open</strong>.</li>
+        <li>On Windows, get it from the <a href={SITE.storeUrl} rel="noopener">Microsoft Store</a>. Or <a href={url('/download/')}>download</a> the <code>.exe</code> / <code>.msi</code> for Windows or the <code>.dmg</code> for Apple Silicon macOS.</li>
+        <li>On first run of a downloaded file: Windows SmartScreen requires <strong>More info</strong> then <strong>Run anyway</strong>; macOS requires right-click then <strong>Open</strong>.</li>
         <li>Open Vuoom. On macOS, grant Screen Recording and Accessibility access when prompted on Home.</li>
       </ol>
 
@@ -89,7 +89,7 @@ const schema = [
       <h3>The GIF is too big</h3>
       <p>Lower the width or frame rate, trim or skim idle parts, or set Fit under. MP4 is usually far smaller for the same video.</p>
       <h3>Something else</h3>
-      <p>Check the <a href={url('/faq/')}>FAQ</a>, ask in <a href={SITE.discussionsUrl} rel="noopener">Discussions</a>, or <a href={SITE.newIssueUrl} rel="noopener">report a bug</a> with your OS version and steps to reproduce. See all <a href={url('/shortcuts/')}>keyboard shortcuts</a>.</p>
+      <p>Check the <a href={url('/faq/')}>FAQ</a>, or <a href={SITE.newIssueUrl} rel="noopener">ask or report a bug</a> on GitHub with your OS version and steps to reproduce. See all <a href={url('/shortcuts/')}>keyboard shortcuts</a>.</p>
     </article>
   </div>
 </Base>

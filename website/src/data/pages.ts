@@ -12,14 +12,14 @@ export const PAGES = {
   '/': {
     title: 'Vuoom | Free Auto-Zoom Screen Recorder for Windows & Mac',
     description:
-      'Record polished demos with Vuoom, the free open-source screen recorder for Windows and macOS. Auto-zoom on click, timeline editing, offline captions and GIF or MP4 export.',
+      'Free, open-source screen recorder for Windows and macOS. Auto-zoom on click, a simple timeline, offline captions, GIF and MP4 export. No watermark.',
     og: 'Record your screen. Direct the take.',
     kicker: 'Free for Windows & macOS',
   },
   '/download/': {
     title: 'Download Vuoom for Windows and macOS (free)',
     description:
-      'Download the free Vuoom screen recorder for Windows 10/11 and macOS 14+ Apple Silicon. Small native installer, no account, no watermark, Apache-2.0.',
+      'Get the free Vuoom screen recorder from the Microsoft Store, or download the installer for Windows 10/11 and macOS 14+. No account, no watermark.',
     og: 'Download Vuoom.',
     kicker: 'Download',
   },

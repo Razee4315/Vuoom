@@ -17,7 +17,7 @@ export const FAQ_GENERAL: QA[] = [
   },
   {
     q: 'Why does Windows SmartScreen or macOS Gatekeeper warn?',
-    a: 'Builds are not code-signed with paid developer certificates yet. On Windows click More info, then Run anyway. On macOS right-click the app and choose Open the first time. Every installer is built in public by GitHub Actions from source.',
+    a: 'The Microsoft Store copy is signed, so it opens without a warning. The files on GitHub are not code-signed with paid developer certificates yet. On Windows click More info, then Run anyway. On macOS right-click the app and choose Open the first time. Every installer is built in public by GitHub Actions from source.',
   },
   {
     q: 'Does Vuoom upload my recordings?',
@@ -52,7 +52,7 @@ export const FAQ_MORE: QA[] = [
   },
   {
     q: 'How do updates work?',
-    a: 'On launch Vuoom checks GitHub Releases for a newer signed update manifest. When one exists, an Update button appears in the top bar; nothing installs until you click it.',
+    a: 'The Microsoft Store updates its own copy. Installed from GitHub, Vuoom checks GitHub Releases on launch for a newer signed update manifest. When one exists, an Update button appears in the top bar; nothing installs until you click it.',
   },
   {
     q: 'What happens if Vuoom crashes mid-recording?',

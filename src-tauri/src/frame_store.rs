@@ -117,8 +117,8 @@ pub const KEY_EVERY: u32 = 30;
 /// what makes a delta cheap: one that didn't change costs nothing to store or decode, so a
 /// strip of a 4K frame (under 70 rows) confines a caret or a pointer to a sliver of the
 /// frame. Readers take the count from the payload, so stores cut differently still open.
-fn strip_count(h: u32) -> usize {
-    (h as usize / 64).clamp(1, 64)
+fn strip_count(h: u32, target_rows: u32) -> usize {
+    (h / target_rows.max(1)).clamp(1, 64) as usize
 }
 
 /// Byte ranges of each of `n` strips inside a tightly packed `w`×`h` BGRA frame.
@@ -227,12 +227,13 @@ fn encode_frame(
     cur: &[u8],
     prev: Option<&[u8]>,
     (w, h): (u32, u32),
+    target_rows: u32,
     band: Option<(u32, u32)>,
     strips: &mut Vec<StripScratch>,
     mut out: Vec<u8>,
 ) -> (Vec<u8>, bool) {
     use rayon::prelude::*;
-    let count = strip_count(h);
+    let count = strip_count(h, target_rows);
     strips.resize_with(count, StripScratch::default);
     let row = w as usize * 4;
     encode_pool().install(|| {
@@ -1094,6 +1095,15 @@ impl FrameWriter {
     /// Takes the frame by value so a distinct frame's buffer MOVES into the `prev` slot,
     /// cloning it would add a multi-MB memcpy per frame to the drain's hot path.
     pub fn push(&mut self, f: CapturedFrame) -> Result<(), String> {
+        self.push_with_strip_height(f, 64)
+    }
+
+    /// Choose finer strips for content where only a few rows change at a time.
+    pub fn push_with_strip_height(
+        &mut self,
+        f: CapturedFrame,
+        target_rows: u32,
+    ) -> Result<(), String> {
         let raw_len = frame_bytes(f.width, f.height)? as u64;
         let same_dims = self
             .prev
@@ -1142,8 +1152,15 @@ impl FrameWriter {
                 .packed_spare
                 .take()
                 .unwrap_or_else(|| self.disk.take_buf());
-            let (mut packed, all_unchanged) =
-                encode_frame(&f.bgra, prev_px, dims, band, &mut self.strips, out_buf);
+            let (mut packed, all_unchanged) = encode_frame(
+                &f.bgra,
+                prev_px,
+                dims,
+                target_rows,
+                band,
+                &mut self.strips,
+                out_buf,
+            );
             if all_unchanged {
                 if packed.capacity() <= MAX_RECYCLED_PACKED {
                     self.packed_spare = Some(packed);

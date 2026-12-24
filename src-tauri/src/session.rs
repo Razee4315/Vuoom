@@ -724,7 +724,7 @@ pub struct Session {
     take_defaults: Mutex<TakeDefaults>,
     camera: crate::camera::Camera,
     /// Serialize storage replacement with jobs that still need the files by name.
-    storage: Mutex<()>,
+    storage: Mutex<Option<bundle::SavedMedia>>,
     /// Set by `cancel_export` (Cancel button / window-close) to abort an in-flight export.
     /// The GIF/MP4 loops poll it every frame and bail early, deleting the partial file. Reset
     /// to `false` at the start of each export. Only one export runs at a time from the UI, so a
@@ -963,7 +963,7 @@ impl Session {
             camera_choice: Mutex::new(CameraChoice::default()),
             take_defaults: Mutex::new(TakeDefaults::default()),
             camera: crate::camera::Camera::default(),
-            storage: Mutex::new(()),
+            storage: Mutex::new(None),
             export_cancel: AtomicBool::new(false),
             estimate_gen: AtomicU64::new(0),
             clip_rev: AtomicU64::new(0),
@@ -4937,19 +4937,35 @@ impl Session {
     }
 
     fn save_bundle_impl(&self, dir: &Path) -> Result<(), String> {
-        let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         // Snapshot the project + the store's location under a short lock, then release it so
         // the file copy below never freezes scrubbing/editing. An edit that lands mid-save just
         // means the bundle captures the pre-edit project, a self-consistent snapshot.
-        let (project, start_qpc, src) = {
+        let (project, start_qpc, src, clip_rev) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
             edited.frames.as_ref().ok_or("no recording")?;
             (
                 edited.project.as_ref().ok_or("no recording")?.clone(),
                 edited.start_qpc,
                 edited.dir.clone().ok_or("no recording")?,
+                edited.clip_rev,
             )
         };
+        let source = bundle::MediaSource::capture(&src, clip_rev, start_qpc, &project);
+        if saved
+            .as_ref()
+            .is_some_and(|last| last.matches(dir, source.as_ref()))
+        {
+            // The manifest is the only entry that can differ. Its synced temporary file
+            // and atomic rename keep the previous save usable if writing fails.
+            let json = project.to_json().map_err(|e| e.to_string())?;
+            if let Some(free) = frame_store::free_space_bytes(dir) {
+                bundle::check_space(free, json.len() as u64, "save this project")?;
+            }
+            frame_store::write_manifest(dir, &json).map_err(|e| e.to_string())?;
+            frame_store::mark_kept(&src);
+            return Ok(());
+        }
         // Nothing is written until the drive has room for the whole project, and the new
         // save goes into a folder beside `dir` that is swapped in once complete: a save cut
         // off half way (full disk, crash) never touches an earlier save of this project.
@@ -4962,7 +4978,9 @@ impl Session {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(e);
         }
+        let media = source.and_then(|source| source.staged(&staging, dir));
         bundle::swap_in(&staging, dir)?;
+        *saved = media;
         frame_store::mark_kept(&src);
         Ok(())
     }

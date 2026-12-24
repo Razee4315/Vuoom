@@ -11,7 +11,9 @@ Record your screen, the camera glides into the action, and you export a small,
 crisp **demo GIF or MP4** ready for your GitHub README, changelog, Slack, or
 product post. No account, no watermark, no subscription.
 
-**[Website](https://razee4315.github.io/Vuoom/)** · **[Download](https://razee4315.github.io/Vuoom/download/)** · **[Guide](https://razee4315.github.io/Vuoom/guide/)**
+<a href="https://apps.microsoft.com/detail/9P3LZBNTXNVW?referrer=appbadge&cid=github-readme"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg"><img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download Vuoom from the Microsoft Store" width="205"></picture></a>
+
+**[Download from GitHub](https://github.com/Razee4315/Vuoom/releases/latest)** (Windows and macOS) · **[Website](https://razee4315.github.io/Vuoom/)** · **[Guide](https://razee4315.github.io/Vuoom/guide/)**
 
 [![Latest release](https://img.shields.io/github/v/release/Razee4315/Vuoom?label=download&color=e5484d)](https://github.com/Razee4315/Vuoom/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Razee4315/Vuoom/total?color=2ea44f)](https://github.com/Razee4315/Vuoom/releases)
@@ -19,7 +21,7 @@ product post. No account, no watermark, no subscription.
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
 ![Platform: Windows 10/11 and macOS 14+](https://img.shields.io/badge/platform-Windows%2010%2F11%20%7C%20macOS%2014%2B-0078d4)
 
-<img src=".github/assets/screenshot-editor.png" alt="The Vuoom editor: zoom blocks, annotation lanes, speed regions and cuts on one timeline" width="820" />
+<img src=".github/assets/demo-zoom.webp" alt="Two clicks in a shop dashboard, and the picture zooms to each one by itself. Free, open source, stays on your computer, no watermark, no subscription." width="820" />
 
 </div>
 
@@ -37,6 +39,8 @@ Windows, in a small native app:
 you can paste anywhere.**
 
 ## A studio, not a toolbar
+
+<img src=".github/assets/screenshot-editor.png" alt="The Vuoom editor: zoom blocks, annotation lanes, speed regions and cuts on one timeline" width="820" />
 
 The interface is a quiet workspace built from floating panels you control:
 
@@ -129,9 +133,12 @@ The interface is a quiet workspace built from floating panels you control:
 
 ## Quick start
 
-1. **[Download](https://github.com/Razee4315/Vuoom/releases/latest)** the
-   `.msi` (recommended) or `.exe` installer.
-   > Builds are not yet code-signed: SmartScreen will warn. Click
+1. On Windows, get Vuoom from the
+   **[Microsoft Store](https://apps.microsoft.com/detail/9P3LZBNTXNVW)**: it is
+   signed by Microsoft and the Store keeps it up to date (Windows 10 version 2004
+   or later). Or **[download](https://github.com/Razee4315/Vuoom/releases/latest)**
+   the `.exe` or `.msi` installer, or the `.dmg` for macOS.
+   > The files on GitHub are not yet code-signed: SmartScreen will warn. Click
    > *More info, then Run anyway*.
 2. Press **Record**, frame your shot, turn on the microphone if you want to
    narrate, hit **Start**.

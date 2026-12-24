@@ -11,6 +11,10 @@ Vuoom ships two Windows editions from one code base:
 
 The two can be installed side by side. They keep separate settings, logs and unsaved takes.
 
+Vuoom has been in the Store since 2026-12-24:
+<https://apps.microsoft.com/detail/9P3LZBNTXNVW>. A GitHub release does not update it: each
+version needs its own package and its own submission (**Start update** in Partner Center).
+
 ## What the Store edition changes
 
 `cargo` feature `store` (in `src-tauri/Cargo.toml`) and the build variable `VUOOM_STORE=1`
@@ -72,3 +76,6 @@ The listing text, in English and Chinese, is in `packaging/msix/listing.md`. The
   `Ctrl+Shift+X` stops it, and that no account is needed.
 - **System requirements.** Windows 10 2004 (build 19041) or later, x64. The interface needs the
   WebView2 runtime, which Windows 11 has and Windows 10 gets through Edge.
+- **Store logos.** The Store shows the 1:1 box art and the 9:16 poster as the app's icon, in its
+  install window for one. Both must be the app's own mark, large and centred, not a wordmark or a
+  picture: at that size anything else is unreadable.

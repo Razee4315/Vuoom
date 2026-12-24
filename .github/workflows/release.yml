@@ -15,6 +15,12 @@ on:
     paths-ignore:
       - 'website/**'
       - '.github/workflows/pages.yml'
+      # Words and pictures about the app are not a new version of it.
+      - '*.md'
+      - 'docs/**'
+      - '.github/assets/**'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/workflows/release.yml'
 
 permissions:
   contents: read

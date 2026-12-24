@@ -28,6 +28,21 @@ You'll need: **Windows 10/11**, [Rust stable](https://rustup.rs),
 (wgpu/DX12) and screen capture need a real display, runtime testing happens on
 your machine, while CI verifies compilation, lints, and the pure-logic test suite.
 
+On a Mac you need the Xcode command line tools, CMake (`brew install cmake`, for whisper.cpp),
+Rust and pnpm. `pnpm tauri build` makes the installers.
+
+### The interface without Rust
+
+The frontend has a browser mock of the engine:
+
+```sh
+pnpm dev            # then open the printed localhost URL with ?mock=1
+```
+
+More flags: `&demo=1` (load a sample take), `&export=1` (open export), `&record=1` (jump to the
+region selector), `&theme=graphite` (force a theme), `&lang=zh-CN` (force the language). The
+packaged app never uses the mock.
+
 ## Project layout
 
 | Path | What lives there |

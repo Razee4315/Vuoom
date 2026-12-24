@@ -17,6 +17,7 @@ export const GET: APIRoute = () => {
 Vuoom is a free, open-source (Apache-2.0) screen recorder for Windows 10 and 11, often used as a Screen Studio alternative on Windows. While you record, the camera zooms into each click with smooth spring motion. It records microphone, system sound and a webcam bubble, removes noise, makes captions offline with whisper.cpp, and exports GIF or MP4. No account, no watermark, no cloud. Built with Rust, Tauri and wgpu.
 
 - Download: ${absolute('/download/')}
+- Microsoft Store: ${SITE.storeUrl}
 - Source: ${SITE.repoUrl}
 - Licence: Apache-2.0
 

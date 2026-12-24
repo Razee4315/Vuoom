@@ -2,6 +2,7 @@
 // The homepage. A poster, six scenes and the editor. See src/take/journey.ts for the moving parts.
 import Wordmark from './Wordmark.astro';
 import Icon from './Icon.astro';
+import StoreBadge from './StoreBadge.astro';
 import { url } from '../lib/site';
 import { mb, type Release } from '../lib/github';
 
@@ -33,6 +34,7 @@ const caps = ['record', undefined, undefined, undefined, undefined, 'export'];
               <h1>Screen recordings that zoom where it matters.</h1>
               <div class="cap__act">
                 <a class="pill" href={url('/download/')}>Download free</a>
+                <StoreBadge from="website-home" class="cap__store" />
                 <a class="pill pill--film" href={url('/media/vuoom-film.mp4')} data-open-film aria-haspopup="dialog"><i aria-hidden="true"></i>Watch the film</a>
               </div>
             </div>
@@ -54,6 +56,7 @@ const caps = ['record', undefined, undefined, undefined, undefined, 'export'];
               <a class="pill" href={release.dmg?.url ?? url('/download/')} data-dl="dmg">
                 <Icon name="apple" size={18} /> macOS <small data-dl-size="dmg">{mb(release.dmg?.size)}</small>
               </a>
+              <StoreBadge from="website-end" />
             </div>
             <p class="cap__fine">Free. No account, no watermark. <span data-end-note></span></p>
           </div>
@@ -155,7 +158,8 @@ const caps = ['record', undefined, undefined, undefined, undefined, 'export'];
     letter-spacing: -0.045em;
     text-wrap: balance;
   }
-  .cap__act { display: flex; align-items: center; gap: 10px; }
+  .cap--home h1 { flex: 1 1 0; }
+  .cap__act { display: flex; flex: none; align-items: center; gap: 10px; }
 
   .pill {
     display: inline-flex;
@@ -239,7 +243,9 @@ const caps = ['record', undefined, undefined, undefined, undefined, 'export'];
     .cap { --m: 20px; bottom: calc(66px + env(safe-area-inset-bottom)); font-size: 1.0625rem; }
     .cap--home { flex-direction: column; align-items: flex-start; gap: 22px; bottom: calc(28px + env(safe-area-inset-bottom)); }
     .cap h1 { font-size: clamp(1.75rem, 8vw, 3.25rem); }
-    .cap__act { width: 100%; }
+    .cap--home h1 { flex: none; }
+    .cap__act { flex-wrap: wrap; width: 100%; }
+    .cap__act :global(.cap__store) { order: 1; }
     .cap__act .pill { flex: 1; padding: 0 14px; }
     .rail { left: 20px; right: 20px; bottom: calc(20px + env(safe-area-inset-bottom)); }
     .rail__rec { margin-right: auto; }
@@ -254,6 +260,7 @@ const caps = ['record', undefined, undefined, undefined, undefined, 'export'];
     .cap { font-size: 0.9375rem; bottom: 18px; }
     .cap h1 { font-size: 1.375rem; }
     .pill { min-height: 44px; padding: 0 20px; font-size: 0.9375rem; }
+    .cap :global(.msb img) { width: 161px; }
     .rail { bottom: 12px; }
     .rail__rec { display: none; }
     .cap--end { top: 60px; bottom: 12px; gap: 10px; }

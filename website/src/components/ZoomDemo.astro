@@ -1,0 +1,35 @@
+---
+// Fourteen seconds of the zoom. The recording in it was zoomed by Auto zooms and exported by
+// Vuoom; only the words around it are ours. Muted, in view only, and still with reduced motion.
+import Icon from './Icon.astro';
+import { url } from '../lib/site';
+---
+<figure class="demo" data-video="auto">
+  <video width="1920" height="1080" muted loop playsinline preload="none" poster={url('/media/vuoom-zoom.jpg')} aria-label="Two clicks in a shop dashboard. The picture zooms to each one by itself. Then: Free. Open source. Stays on your computer. No watermark. No subscription.">
+    <source src={url('/media/vuoom-zoom-720.mp4')} type="video/mp4" media="(max-width: 820px)" />
+    <source src={url('/media/vuoom-zoom.mp4')} type="video/mp4" />
+  </video>
+  <button type="button" data-video-toggle aria-pressed="false" aria-label="Play or pause the demo">
+    <Icon name="play" size={18} class="demo__play" /><Icon name="pause" size={18} class="demo__pause" />
+  </button>
+</figure>
+
+<style>
+  .demo { position: relative; margin: 0; border-radius: clamp(16px, 2.4vw, 32px); overflow: clip; background: #1a6ff0; }
+  video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }
+  button {
+    position: absolute;
+    right: clamp(10px, 1.6vw, 20px);
+    bottom: clamp(10px, 1.6vw, 20px);
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border-radius: 44px;
+    background: #111114;
+    color: #fff;
+  }
+  button:hover { background: var(--rec); }
+  button :global(.demo__pause), button[aria-pressed='true'] :global(.demo__play) { display: none; }
+  button[aria-pressed='true'] :global(.demo__pause) { display: block; }
+</style>

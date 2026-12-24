@@ -1,0 +1,29 @@
+---
+// Microsoft's own Store badge (apps.microsoft.com/badge), unaltered. Hosted here because this
+// site loads nothing from third parties. `on` is the ground it sits on: Microsoft asks for the
+// dark badge on light and the light badge on dark. Leave it out to follow the page's theme.
+import { SITE, url } from '../lib/site';
+
+interface Props {
+  on?: 'light' | 'dark';
+  /** Says in Partner Center which badge an install came from. */
+  from: string;
+  class?: string;
+}
+const { on, from, class: cls } = Astro.props;
+const href = `${SITE.storeUrl}?referrer=appbadge&cid=${from}`;
+const art = on ? [on === 'light' ? 'dark' : 'light'] : ['dark', 'light'];
+---
+<a class:list={['msb', !on && 'msb--auto', cls]} href={href} rel="noopener" aria-label="Download Vuoom from the Microsoft Store">
+  {art.map((a) => <img class={`msb__${a}`} src={url(`/badges/ms-store-${a}.svg`)} width="205" height="56" alt="" decoding="async" loading={on ? undefined : 'lazy'} />)}
+</a>
+
+<style>
+  .msb { display: inline-flex; flex: none; border-radius: 7px; pointer-events: auto; -webkit-tap-highlight-color: transparent; }
+  .msb img { display: block; width: 205px; max-width: 100%; height: auto; aspect-ratio: 161 / 44; }
+  .msb--auto .msb__light { display: none; }
+  :global([data-theme='dark']) .msb--auto .msb__dark { display: none; }
+  :global([data-theme='dark']) .msb--auto .msb__light { display: block; }
+  .msb:active { transform: scale(0.97); }
+  @media (prefers-reduced-motion: no-preference) { .msb { transition: transform 0.12s; } }
+</style>

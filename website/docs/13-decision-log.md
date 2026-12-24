@@ -172,3 +172,13 @@ canvas and the few page reveals use the browser's own animation.
 
 The first build of the poster flew a camera into the letters on scroll. The owner found it dizzying.
 Scenes now slide over each other with native scrolling, and the camera is gone.
+
+## ADR-018, The Microsoft Store badge
+2026-12-24, owner. Vuoom is in the Store as 9P3LZBNTXNVW. The badge stands next to the download
+button (front page, closing scene, download page, feature pages); the GitHub installers stay.
+It is Microsoft's own artwork from apps.microsoft.com/badge, unaltered, and links to the product
+page rather than to a direct .exe, so a phone or a Mac gets a page and not a file. The site hosts
+the two SVG files itself, because the privacy page says it loads nothing from third parties; the
+README uses Microsoft's copy, which GitHub serves through its own proxy. `cid` in the link only
+names the page, so Partner Center can tell which badge an install came from.
+`media/vuoom-zoom.mp4` (14 s) shows a zoom that Auto zooms planned and Vuoom exported.

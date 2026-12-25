@@ -15,6 +15,7 @@ import { fmt, hexRgb, rgbHex } from "../format";
 import { clamp01, outputDuration } from "../geometry";
 import { t } from "../i18n";
 import { Icon, type IconName } from "../icons";
+import { shortcutCode } from "../keys";
 import { mod } from "../platform";
 import { INSPECTOR_MAX, INSPECTOR_MIN, layout, prefs, setInspectorW } from "../prefs";
 import ScrubField from "../ScrubField";
@@ -95,7 +96,7 @@ export default function Inspector() {
   createEffect(on([page, query, tab], () => scrollEl?.scrollTo(0, 0)));
 
   const onFind = (e: KeyboardEvent) => {
-    if (mod(e) && !e.shiftKey && !e.altKey && e.code === "KeyF" && !ed.keysTaken()) {
+    if (mod(e) && !e.shiftKey && !e.altKey && shortcutCode(e) === "KeyF" && !ed.keysTaken()) {
       e.preventDefault();
       setManualTab("clip");
       queueMicrotask(() => {
@@ -1738,7 +1739,7 @@ function ClipPanel(props: {
               type="button"
               class="btn ghost"
               ref={back}
-              aria-label={t("Back to all edits")}
+              aria-label={t("{title}, back to all edits", { title: group()?.title ?? titles().info })}
               data-tip={t("Back to all edits")}
               onClick={() => navigate(null)}
             >

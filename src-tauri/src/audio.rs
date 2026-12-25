@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde::Serialize;
 use vuoom_audio::{Anchor, Pcm, Recorder, Source};
@@ -194,7 +195,35 @@ fn load_audio<T>(
             Err(e) => tracing::warn!("cached clean-up unreadable, redoing it: {e}"),
         }
     }
+    let source = stamp(&raw);
     let pcm = vuoom_audio::clean::clean(&vuoom_audio::wav::read(&raw)?, t.denoise, t.level)?;
+    if let Err(e) = cache_cleaned(&cached, &pcm, &raw, source) {
+        tracing::warn!("{:?} clean-up not cached: {e}", t.kind);
+        return cleaned(pcm, None);
+    }
+    cleaned(pcm, Some(&cached))
+}
+
+/// Tells one recording from another at the same path.
+fn stamp(file: &Path) -> Option<(u64, SystemTime)> {
+    let meta = fs::metadata(file).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// Keep the cleaned-up `pcm` at `cached`, beside the recording `raw` it was made from, which
+/// was `source` then. That took a while: another project may have been opened in the same
+/// folder since, and must not get this one's voice.
+fn cache_cleaned(
+    cached: &Path,
+    pcm: &Pcm,
+    raw: &Path,
+    source: Option<(u64, SystemTime)>,
+) -> Result<(), String> {
+    let unchanged = || {
+        let same = source.is_some() && stamp(raw) == source;
+        same.then_some(()).ok_or("the clip was closed meanwhile")
+    };
+    unchanged()?;
     // Written aside and renamed, so a half-written copy is never mistaken for a cache.
     let part = cached.with_extension("wav.part");
     let saved = (|| {
@@ -203,14 +232,13 @@ fn load_audio<T>(
             writer.write(chunk)?;
         }
         writer.finish()?;
-        std::fs::rename(&part, &cached).map_err(|e| e.to_string())
+        unchanged()?;
+        fs::rename(&part, cached).map_err(|e| e.to_string())
     })();
-    if let Err(e) = saved {
-        tracing::warn!("{:?} clean-up not cached: {e}", t.kind);
-        let _ = std::fs::remove_file(&part);
-        return cleaned(pcm, None);
+    if saved.is_err() {
+        let _ = fs::remove_file(&part);
     }
-    cleaned(pcm, Some(&cached))
+    saved
 }
 
 const JOIN_ERROR: &str = "The take's sound couldn't be added. Check that there is free disk space.";
@@ -438,6 +466,17 @@ pub fn recover(dir: &Path, project: &mut Project, first_frame_qpc: i64) {
             }
         }
     }
+}
+
+/// When the last of a recovered take's sound ends, in seconds from its start.
+pub fn recorded_until(dir: &Path, tracks: &[AudioTrack]) -> f64 {
+    tracks
+        .iter()
+        .filter_map(|t| {
+            let wav = WavStream::open(&dir.join(t.kind.file_name())).ok()?;
+            Some(t.offset + wav.frames as f64 / f64::from(wav.rate))
+        })
+        .fold(0.0, f64::max)
 }
 
 /// A seekable PCM WAV. Keep at most one page of input plus one interpolation frame.
@@ -898,6 +937,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recovered_take_lasts_as_long_as_its_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        let pcm = Pcm {
+            rate: 8_000,
+            channels: 1,
+            samples: vec![1; 16_000],
+        };
+        fs::write(dir.path().join("mic.wav"), vuoom_audio::wav::encode(&pcm)).unwrap();
+        let mic = AudioTrack {
+            offset: 0.5,
+            ..AudioTrack::new(AudioKind::Mic)
+        };
+        // The system track is listed but its file is gone: it adds nothing.
+        let tracks = [mic, AudioTrack::new(AudioKind::System)];
+        assert!((recorded_until(dir.path(), &tracks) - 2.5).abs() < 1e-9);
+        assert!(recorded_until(dir.path(), &[]).abs() < 1e-9);
+    }
+
+    #[test]
     fn staged_audio_converts_rates_and_channels_and_can_be_abandoned() {
         let base = tempfile::tempdir().unwrap();
         let take = tempfile::tempdir().unwrap();
@@ -1085,6 +1143,29 @@ mod tests {
         t.level = true;
         assert_eq!(track_pcm(dir.path(), &t).unwrap().samples[0], 0);
         assert!(dir.path().join("mic.denoise-level.wav").is_file());
+    }
+
+    #[test]
+    fn a_cleaned_voice_is_not_kept_beside_another_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let (raw, cached) = (dir.path().join("mic.wav"), dir.path().join("cleaned.wav"));
+        let pcm = Pcm {
+            rate: 16_000,
+            channels: 1,
+            samples: vec![0; 160],
+        };
+        fs::write(&raw, b"one").unwrap();
+        let source = stamp(&raw);
+        // Another project was opened in the folder while the voice was cleaned up.
+        fs::write(&raw, b"another").unwrap();
+        assert!(cache_cleaned(&cached, &pcm, &raw, source).is_err());
+        fs::remove_file(&raw).unwrap();
+        assert!(cache_cleaned(&cached, &pcm, &raw, stamp(&raw)).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        fs::write(&raw, b"one").unwrap();
+        cache_cleaned(&cached, &pcm, &raw, stamp(&raw)).unwrap();
+        assert!(cached.is_file());
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::audio::AudioChoice;
 use crate::bundle;
@@ -445,6 +445,15 @@ struct Edited {
     /// edits (typing, slider drags) collapse into one undo step.
     undo: Vec<(String, Project)>,
     redo: Vec<Project>,
+    /// When the newest undo step was last added to, or `None` after an undo or a redo. An
+    /// edit only joins it while the run it belongs to is still going (see [`MERGE_WITHIN`]).
+    last_edit: Option<Instant>,
+    /// Counts every change to the project, and what it stood at when it was last saved.
+    edits: u64,
+    saved_edits: u64,
+    /// The clip has a project folder of its own, so edits not saved there are kept for
+    /// recovery. A sample just opened has none worth keeping, and a take is kept anyway.
+    opened: bool,
 }
 
 impl Edited {
@@ -456,6 +465,11 @@ impl Edited {
         let current = Arc::make_mut(self.project.as_mut().ok_or("no recording")?);
         let mut next = clone_edits(current);
         let result = f(&mut next)?;
+        // Setting what is already set is no edit: it would be an undo step that does nothing
+        // visible, and take Redo away.
+        if without_logs(current, |now| *now == next) {
+            return Ok(result);
+        }
         let before = swap_edits(current, next);
         remember(self, tag, before);
         Ok(result)
@@ -469,6 +483,7 @@ impl Edited {
             || current.source.duration != next.source.duration
             || current.source.fps != next.source.fps;
         let previous = swap_edits(current, next);
+        self.edits += 1;
         if changed {
             resimulate(self);
         }
@@ -490,14 +505,19 @@ impl Edited {
 /// Undo only stores edits. The three immutable logs stay with the live project,
 /// including when undo and redo exchange it with an older version.
 fn clone_edits(project: &mut Project) -> Project {
+    without_logs(project, |p| p.clone())
+}
+
+/// Look at a project with its three logs set aside (they can be megabytes).
+fn without_logs<T>(project: &mut Project, look: impl FnOnce(&Project) -> T) -> T {
     let events = std::mem::take(&mut project.events);
     let shapes = std::mem::take(&mut project.pointer_shapes);
     let keys = std::mem::take(&mut project.key_taps);
-    let edits = project.clone();
+    let seen = look(project);
     project.events = events;
     project.pointer_shapes = shapes;
     project.key_taps = keys;
-    edits
+    seen
 }
 
 fn swap_edits(current: &mut Project, mut next: Project) -> Project {
@@ -510,24 +530,42 @@ fn swap_edits(current: &mut Project, mut next: Project) -> Project {
 /// Undo history depth.
 const UNDO_CAP: usize = 100;
 
-/// Record the current project state before a mutation. Consecutive snapshots carrying the
-/// same non-empty `tag` coalesce: only the first keeps its pre-state, so a typing run or a
-/// slider drag undoes as a single step. Any snapshot clears the redo branch.
+/// Edits of the same kind are one undo step while they follow each other this closely: typing,
+/// a slider being dragged. After a pause the next one is something the user did anew.
+const MERGE_WITHIN: Duration = Duration::from_millis(1200);
+
+/// Whether an edit tagged `tag` belongs to the newest undo step.
+fn joins_last(edited: &Edited, tag: &str) -> bool {
+    !tag.is_empty()
+        && edited.undo.last().is_some_and(|(t, _)| t == tag)
+        && edited
+            .last_edit
+            .is_some_and(|at| at.elapsed() < MERGE_WITHIN)
+}
+
+/// Record the current project state before a mutation. Snapshots following each other closely
+/// with the same non-empty `tag` coalesce: only the first keeps its pre-state, so a typing run
+/// or a slider drag undoes as a single step. Any snapshot clears the redo branch.
 fn snapshot(edited: &mut Edited, tag: &str) {
+    if joins_last(edited, tag) {
+        edited.redo.clear();
+        edited.last_edit = Some(Instant::now());
+        edited.edits += 1;
+        return;
+    }
     let Some(p) = edited.project.as_mut() else {
         return;
     };
-    if !tag.is_empty() && edited.undo.last().is_some_and(|(t, _)| t == tag) {
-        edited.redo.clear();
-        return;
-    }
     let before = clone_edits(Arc::make_mut(p));
     remember(edited, tag, before);
 }
 
 fn remember(edited: &mut Edited, tag: &str, before: Project) {
     edited.redo.clear();
-    if !tag.is_empty() && edited.undo.last().is_some_and(|(t, _)| t == tag) {
+    edited.edits += 1;
+    let joins = joins_last(edited, tag);
+    edited.last_edit = Some(Instant::now());
+    if joins {
         return;
     }
     edited.undo.push((tag.to_string(), before));
@@ -785,13 +823,14 @@ pub fn wait_for_exports(limit: Duration) {
 
 impl ExportPart {
     fn reserve(out: &Path) -> Result<Self, String> {
-        let stem = out.file_stem().unwrap_or_default().to_string_lossy();
         let ext = out
             .extension()
             .map(|s| format!(".{}", s.to_string_lossy()))
             .unwrap_or_default();
+        remove_stale_parts(out);
         loop {
-            let path = out.with_file_name(format!(".{stem}.vuoom-{:x}{ext}", short_id()));
+            // Without the video's own name: a long title would make the path too long.
+            let path = out.with_file_name(format!("{PART_NAME}{:x}{ext}", short_id()));
             match std::fs::File::create_new(&path) {
                 Ok(_) => {
                     EXPORTS.fetch_add(1, Ordering::SeqCst);
@@ -805,14 +844,82 @@ impl ExportPart {
         }
     }
 
-    fn finish(mut self, out: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    /// Put the finished export in its place and return where it is. When `out` can't be
+    /// replaced (an earlier export that is open in a player), minutes of work are not thrown
+    /// away: it goes beside it, under a name that is free.
+    fn finish(mut self, out: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
         if cancel.load(Ordering::SeqCst) {
             return Err("export cancelled".into());
         }
-        std::fs::rename(&self.0, out)
+        let kept = std::fs::rename(&self.0, out)
+            .map(|()| out.to_path_buf())
+            .or_else(|e| {
+                tracing::warn!("couldn't replace {}: {e}", out.display());
+                let beside = free_name(out).ok_or(e)?;
+                std::fs::rename(&self.0, &beside).map(|()| beside)
+            })
             .map_err(|e| format!("could not write {}: {e}", out.display()))?;
         self.0.clear();
-        Ok(())
+        Ok(kept)
+    }
+}
+
+/// How the error starts when the graphics card's encoder gave up part way. Those work in the
+/// background, so a session that can't be used may only say so many frames in, or at the end:
+/// the export then runs once more without it, instead of failing the same way every time.
+const HARDWARE_FAILED: &str = "hardware encoder: ";
+
+/// Mark an encoder error that the software encoder may not run into: not a cancelled export,
+/// and not a full disk.
+fn blame_hardware(hardware: bool, e: String) -> String {
+    let anyones = e.contains("export cancelled") || e.contains("0x80070070");
+    if hardware && !anyones {
+        format!("{HARDWARE_FAILED}{e}")
+    } else {
+        e
+    }
+}
+
+/// How the name of an unfinished export starts, before its id and its ending.
+const PART_NAME: &str = ".vuoom-export-";
+
+/// `name (2).ext` beside `out`, or the next number that isn't taken.
+fn free_name(out: &Path) -> Option<PathBuf> {
+    let stem = out.file_stem()?.to_string_lossy();
+    let ext = out
+        .extension()
+        .map(|s| format!(".{}", s.to_string_lossy()))
+        .unwrap_or_default();
+    (2..1000)
+        .map(|n| out.with_file_name(format!("{stem} ({n}){ext}")))
+        .find(|path| !path.exists())
+}
+
+/// Remove unfinished exports that a crash left beside `out`, if they are more than a day old
+/// (a younger one may be another Vuoom still at work).
+fn remove_stale_parts(out: &Path) {
+    let Some(entries) = out.parent().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let id = name.to_string_lossy();
+        let Some(id) = id
+            .strip_prefix(PART_NAME)
+            .and_then(|rest| rest.split('.').next())
+        else {
+            continue;
+        };
+        let ours = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit());
+        let old = entry
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        if ours && old {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -934,9 +1041,7 @@ impl Session {
         // Clear any scratch store left by a previous run's bundle open, its gigabytes would
         // otherwise linger. Recorded sessions are pruned per-take (see `new_session_dir`).
         frame_store::clear_leftovers();
-        for scratch in frame_store::scratch_dirs() {
-            let _ = std::fs::remove_dir_all(scratch);
-        }
+        frame_store::settle_scratch();
         // The GPU compositor backs both preview and export. If it can't be created (no adapter,
         // driver failure) every seek/export downstream returns "no GPU compositor", log it
         // once here at the source instead of leaving those failures unexplained.
@@ -1061,6 +1166,10 @@ impl Session {
         self.cancel_estimate();
         {
             let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
+            // The clip that goes was saved, or the user let go of its edits.
+            if let Some(old) = edited.dir.as_ref().filter(|old| **old != dir) {
+                frame_store::clear_edited(old);
+            }
             // Fresh clip → fresh (empty) undo history.
             *edited = Edited {
                 dir: Some(dir),
@@ -1336,12 +1445,17 @@ impl Session {
     /// bytes in source time, for the editor's waveform and preview playback. Cleaning a
     /// long take can take seconds the first time; the result is cached.
     pub fn audio_track_wav(&self, kind: AudioKind) -> Result<Vec<u8>, String> {
-        let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        // Only to look up where the clip is, and not while its sound is cleaned up: that takes
+        // seconds for a long take, and a recording started right after it would begin that
+        // much later than its countdown said. If the clip goes away meanwhile, nobody is
+        // waiting for the answer any more, and it isn't written where another clip is by then.
+        let storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
         let (project, dir) = self
             .edited
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .backing()?;
+        drop(storage);
         let track = project
             .audio
             .iter()
@@ -1680,6 +1794,12 @@ impl Session {
                 ..Edited::default()
             },
         );
+        if base_dir.is_none() {
+            // An opened project makes room for this take, and leaving its edits was asked about.
+            if let Some(dir) = &previous.dir {
+                frame_store::clear_edited(dir);
+            }
+        }
         let base = base_dir.map(|dir| (previous, dir));
         let hides_panel = window.is_some() || capture.backend().hides_excluded_windows();
         #[cfg(target_os = "macos")]
@@ -2091,10 +2211,19 @@ impl Session {
         } else {
             dropped_frames_warning(dropped, frame_count)
         };
+        let resized = session.capture.resized().then(|| {
+            "The window changed its size during the recording. The video keeps the size it had at the start."
+                .to_string()
+        });
         // Sound and camera trouble is worth knowing whatever happened to the picture.
-        let warning = [crate::audio::warning(&audio_failed), partial, camera_note]
-            .into_iter()
-            .fold(warning, combine_warnings);
+        let warning = [
+            resized,
+            crate::audio::warning(&audio_failed),
+            partial,
+            camera_note,
+        ]
+        .into_iter()
+        .fold(warning, combine_warnings);
         let mut warning = warning.or(session.space_warning.take());
         if let Some(e) = manifest_error {
             tracing::error!("final recording manifest failed: {e}");
@@ -2198,8 +2327,12 @@ impl Session {
             let reopen = |dir: &Path| FrameStore::open(dir).ok().map(Arc::new);
             match frame_store::promote_to_session(&dir) {
                 Ok(promoted) => {
+                    frame_store::clear_edited(&promoted);
+                    // An opened project noted it when it was copied in.
                     if let Err(e) = note_epoch(&promoted, base_qpc) {
-                        tracing::warn!("noting the clip's clock failed: {e}");
+                        if e.kind() != std::io::ErrorKind::AlreadyExists {
+                            tracing::warn!("noting the clip's clock failed: {e}");
+                        }
                     }
                     base.frames = reopen(&promoted);
                     promoted
@@ -2261,7 +2394,7 @@ impl Session {
         self.require_idle()?;
         use crate::sample::{self, FPS, HEIGHT, SECONDS, WIDTH};
         // Build in an unused scratch store so even retrying the sample is safe.
-        let dir = self.scratch_for_open();
+        let dir = self.scratch_for_open()?;
         let writer = FrameWriter::create(dir.clone())?;
         let start_qpc = self.clock.now();
         let tick = self.clock.freq() as f64 / f64::from(FPS);
@@ -2506,7 +2639,7 @@ impl Session {
         quality: u8,
         dither: bool,
         progress: &(dyn Fn(u32, u32) + Sync),
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let out = Path::new(&out_path);
         self.export_cancel.store(false, Ordering::SeqCst);
         let part = ExportPart::reserve(out)?;
@@ -2519,9 +2652,9 @@ impl Session {
             progress,
         )
         .and_then(|rev| {
-            part.finish(out, &self.export_cancel)?;
+            let kept = part.finish(out, &self.export_cancel)?;
             self.mark_take_kept(rev);
-            Ok(())
+            Ok(kept.to_string_lossy().into_owned())
         })
         .map_err(|e| {
             tracing::error!("GIF export failed: {e}");
@@ -2576,7 +2709,7 @@ impl Session {
         quality: u8,
         lossless: bool,
         progress: &(dyn Fn(u32, u32) + Sync),
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let out = Path::new(&out_path);
         self.export_cancel.store(false, Ordering::SeqCst);
         let part = ExportPart::reserve(out)?;
@@ -2589,9 +2722,9 @@ impl Session {
             progress,
         )
         .and_then(|rev| {
-            part.finish(out, &self.export_cancel)?;
+            let kept = part.finish(out, &self.export_cancel)?;
             self.mark_take_kept(rev);
-            Ok(())
+            Ok(kept.to_string_lossy().into_owned())
         })
         .map_err(|e| {
             tracing::error!("WebP export failed: {e}");
@@ -2901,29 +3034,41 @@ impl Session {
         quality: u8,
         audio: bool,
         progress: &(dyn Fn(u32, u32) + Sync),
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         let out = Path::new(&out_path);
         self.export_cancel.store(false, Ordering::SeqCst);
         let part = ExportPart::reserve(out)?;
-        self.export_mp4_impl(
-            part.0.to_string_lossy().into_owned(),
-            fps,
-            width,
-            quality,
-            audio,
-            progress,
-        )
-        .and_then(|rev| {
-            part.finish(out, &self.export_cancel)?;
-            self.mark_take_kept(rev);
-            Ok(())
-        })
-        .map_err(|e| {
-            tracing::error!("MP4 export failed: {e}");
-            e
-        })
+        let encode = |software: bool| {
+            self.export_mp4_impl(
+                part.0.to_string_lossy().into_owned(),
+                fps,
+                width,
+                quality,
+                audio,
+                software,
+                progress,
+            )
+        };
+        encode(false)
+            .or_else(|e| match e.strip_prefix(HARDWARE_FAILED) {
+                Some(why) => {
+                    tracing::warn!("hardware MP4 encoder failed ({why}), starting over without it");
+                    encode(true)
+                }
+                None => Err(e),
+            })
+            .and_then(|rev| {
+                let kept = part.finish(out, &self.export_cancel)?;
+                self.mark_take_kept(rev);
+                Ok(kept.to_string_lossy().into_owned())
+            })
+            .map_err(|e| {
+                tracing::error!("MP4 export failed: {e}");
+                e
+            })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn export_mp4_impl(
         &self,
         out_path: String,
@@ -2931,6 +3076,7 @@ impl Session {
         width: Option<u32>,
         quality: u8,
         audio: bool,
+        software: bool,
         progress: &(dyn Fn(u32, u32) + Sync),
     ) -> Result<u64, String> {
         enum Mp4Msg {
@@ -3003,14 +3149,12 @@ impl Session {
             });
             let (path, stopped_ref) = (out_path.as_str(), &stopped);
             let encoding = scope.spawn(move || -> Result<(), String> {
-                let mut encoder = crate::mp4::Mp4Encoder::new(
-                    Path::new(path),
-                    out_w,
-                    out_h,
-                    fps,
-                    quality,
-                    mix.is_some(),
-                )?;
+                let open = if software {
+                    crate::mp4::Mp4Encoder::new_software
+                } else {
+                    crate::mp4::Mp4Encoder::new
+                };
+                let mut encoder = open(Path::new(path), out_w, out_h, fps, quality, mix.is_some())?;
                 let mut mix = mix.filter(|_| encoder.has_audio());
                 let audio_rate = f64::from(vuoom_audio::OUTPUT_RATE);
                 let mut audio_done = 0u64;
@@ -3049,8 +3193,9 @@ impl Session {
                                 Mp4Msg::Repeat => encoder.write_repeat(0)?,
                             }
                         } else {
+                            let hardware = encoder.is_hardware();
                             encoder.cancel();
-                            return Err(hw_err);
+                            return Err(blame_hardware(hardware, hw_err));
                         }
                     }
                     if let Mp4Msg::Nv12(nv12) = msg {
@@ -3076,7 +3221,10 @@ impl Session {
                     encoder.cancel();
                     return Err("export cancelled".into());
                 }
-                encoder.finish(cancel)
+                let hardware = encoder.is_hardware();
+                encoder
+                    .finish(cancel)
+                    .map_err(|e| blame_hardware(hardware, e))
             });
 
             let mut frame_err: Option<String> = None;
@@ -3444,7 +3592,18 @@ impl Session {
     }
 
     /// Add an arrow between normalized points, visible for ~3s from time `t`. Returns its id.
-    pub fn add_arrow(&self, fx: f64, fy: f64, tx: f64, ty: f64, t: f64) -> Result<u32, String> {
+    /// It gets `color` and `thickness` when given (the last arrow's look), else the defaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_arrow(
+        &self,
+        fx: f64,
+        fy: f64,
+        tx: f64,
+        ty: f64,
+        t: f64,
+        color: Option<Color>,
+        thickness: Option<f32>,
+    ) -> Result<u32, String> {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         snapshot(&mut edited, "");
         let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
@@ -3454,8 +3613,8 @@ impl Session {
             id,
             from: DVec2::new(fx, fy),
             to: DVec2::new(tx, ty),
-            color: Color::rgb(0.95, 0.25, 0.25),
-            thickness: 0.006,
+            color: color.unwrap_or(Color::rgb(0.95, 0.25, 0.25)),
+            thickness: thickness.map_or(0.006, |t| t.clamp(0.001, 0.05)),
             style: ArrowStyle::Arrow,
             curve: 0.0,
             range,
@@ -3599,7 +3758,7 @@ impl Session {
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         let crop = crop.and_then(CropRect::sanitized);
         if edited.project.as_ref().ok_or("no recording")?.crop != crop {
-            snapshot(&mut edited, "crop");
+            snapshot(&mut edited, "");
             let project = Arc::make_mut(edited.project.as_mut().ok_or("no recording")?);
             // Fixed zooms stay on what they point at, like everything else. That may be outside
             // the new crop: the camera then stops at its edge, and a wider crop brings it back.
@@ -3797,11 +3956,15 @@ impl Session {
         progress: impl FnMut(i32) + 'static,
         job: CaptionJob,
     ) -> Result<Vec<Caption>, String> {
-        let pcm = {
+        let still_open = || {
             let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-            job.check(&self.edited.lock().unwrap_or_else(|e| e.into_inner()))?;
-            crate::audio::track_pcm(&job.dir, &job.track)?
+            job.check(&self.edited.lock().unwrap_or_else(|e| e.into_inner()))
         };
+        still_open()?;
+        // Without the lock, like the preview's sound: cleaning it up can take a while.
+        let pcm = crate::audio::track_pcm(&job.dir, &job.track);
+        still_open()?;
+        let pcm = pcm?;
         let audio = vuoom_captions::to_16k_mono(&pcm);
         drop(pcm);
         let language = language.filter(|l| !l.is_empty() && l != "auto");
@@ -3811,7 +3974,14 @@ impl Session {
             language.as_deref(),
             progress,
             Arc::clone(&job.cancel),
-        )?;
+        )
+        .inspect_err(|e| {
+            // A model that can't be loaded may have been damaged on the disk since it was
+            // downloaded. Then it goes, so that the next try fetches it again.
+            if e.starts_with(vuoom_captions::LOAD_FAILED) {
+                crate::captions::discard_if_damaged(model);
+            }
+        })?;
         tracing::info!(
             "captions: {} words, language {:?}",
             heard.words.len(),
@@ -3912,8 +4082,14 @@ impl Session {
         if cues.is_empty() {
             return Err("There are no captions in the part of the video that plays.".into());
         }
-        std::fs::write(path, vuoom_captions::srt::srt(&cues))
-            .map_err(|e| format!("couldn't save the captions: {e}"))
+        // Whole or not at all: this may replace captions the user corrected by hand.
+        let part = path.with_file_name(format!("{PART_NAME}{:x}.srt", short_id()));
+        std::fs::write(&part, vuoom_captions::srt::srt(&cues))
+            .and_then(|()| std::fs::rename(&part, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                format!("couldn't save the captions: {e}")
+            })
     }
 
     /// Set how the next take starts out (click ripples, keystrokes, frame, noise removal).
@@ -4381,10 +4557,13 @@ impl Session {
         italic: Option<bool>,
         background: Option<bool>,
         font: Option<String>,
+        group: Option<&str>,
     ) -> Result<(), String> {
         // Typing, the size slider, and position drags all fire per keystroke / per pointer
         // event, coalesce each run into one undo step. Style toggles stay discrete.
-        let tag = if text.is_some() {
+        let tag = if let Some(group) = group {
+            group.to_string()
+        } else if text.is_some() {
             format!("text:{id}")
         } else if font_size.is_some() {
             format!("font:{id}")
@@ -4427,10 +4606,21 @@ impl Session {
         })
     }
 
+    // The edits below take an optional `group`: an undo tag shared by everything one gesture
+    // changes (a group being moved or recolored), which is then undone in one step.
+
     /// Move an arrow's endpoints.
-    pub fn update_arrow(&self, id: u32, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<(), String> {
+    pub fn update_arrow(
+        &self,
+        id: u32,
+        fx: f64,
+        fy: f64,
+        tx: f64,
+        ty: f64,
+        group: Option<&str>,
+    ) -> Result<(), String> {
         // Geometry edits can stream during a drag, coalesce a run into one undo step.
-        self.with_project(&format!("geo:arrow:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("geo:arrow:{id}")), |p| {
             let a = p
                 .arrows
                 .iter_mut()
@@ -4443,9 +4633,17 @@ impl Session {
     }
 
     /// Move/resize a highlight box.
-    pub fn update_box(&self, id: u32, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+    pub fn update_box(
+        &self,
+        id: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        group: Option<&str>,
+    ) -> Result<(), String> {
         // Geometry edits can stream during a drag, coalesce a run into one undo step.
-        self.with_project(&format!("geo:box:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("geo:box:{id}")), |p| {
             let b = p
                 .highlights
                 .iter_mut()
@@ -4457,12 +4655,17 @@ impl Session {
     }
 
     /// Replace a pen stroke's path (moving or resizing it).
-    pub fn update_stroke(&self, id: u32, points: &[[f64; 2]]) -> Result<(), String> {
+    pub fn update_stroke(
+        &self,
+        id: u32,
+        points: &[[f64; 2]],
+        group: Option<&str>,
+    ) -> Result<(), String> {
         if points.is_empty() {
             return Err("a stroke needs at least one point".into());
         }
         // Geometry edits can stream during a drag, coalesce a run into one undo step.
-        self.with_project(&format!("geo:stroke:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("geo:stroke:{id}")), |p| {
             let s = p
                 .strokes
                 .iter_mut()
@@ -4474,11 +4677,18 @@ impl Session {
     }
 
     /// Tint any annotation (text, arrow, box, or stroke) by id.
-    pub fn set_annotation_color(&self, id: u32, r: f64, g: f64, b: f64) -> Result<(), String> {
+    pub fn set_annotation_color(
+        &self,
+        id: u32,
+        r: f64,
+        g: f64,
+        b: f64,
+        group: Option<&str>,
+    ) -> Result<(), String> {
         let (r, g, b) = (r as f32, g as f32, b as f32);
         // The color picker streams values while dragging, coalesce into one undo step.
         // Preserve each element's current alpha so recoloring a highlighter keeps its opacity.
-        self.with_project(&format!("color:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("color:{id}")), |p| {
             if let Some(a) = p.texts.iter_mut().find(|a| a.id == id) {
                 a.color = Color::rgba(r, g, b, a.color.a);
             } else if let Some(a) = p.arrows.iter_mut().find(|a| a.id == id) {
@@ -4495,9 +4705,14 @@ impl Session {
     }
 
     /// Set the alpha (0..1) of any annotation's color, backs the opacity slider.
-    pub fn set_annotation_opacity(&self, id: u32, a: f64) -> Result<(), String> {
+    pub fn set_annotation_opacity(
+        &self,
+        id: u32,
+        a: f64,
+        group: Option<&str>,
+    ) -> Result<(), String> {
         let alpha = (a as f32).clamp(0.0, 1.0);
-        self.with_project(&format!("opacity:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("opacity:{id}")), |p| {
             if let Some(x) = p.texts.iter_mut().find(|x| x.id == id) {
                 x.color = x.color.with_alpha(alpha);
             } else if let Some(x) = p.arrows.iter_mut().find(|x| x.id == id) {
@@ -4556,9 +4771,10 @@ impl Session {
         filled: Option<bool>,
         radius: Option<f64>,
         curve: Option<f64>,
+        group: Option<&str>,
     ) -> Result<(), String> {
         // The thickness slider streams values while dragging, coalesce per element.
-        self.with_project(&format!("style:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("style:{id}")), |p| {
             let th = thickness.map(|t| (t as f32).clamp(0.001, 0.05));
             let rad = radius.map(|r| (r as f32).clamp(0.0, HighlightBox::MAX_RADIUS));
             if let Some(a) = p.arrows.iter_mut().find(|a| a.id == id) {
@@ -4603,9 +4819,15 @@ impl Session {
     }
 
     /// Retime any annotation (text, arrow, or box): set when it appears/disappears.
-    pub fn update_annotation_range(&self, id: u32, start: f64, end: f64) -> Result<(), String> {
+    pub fn update_annotation_range(
+        &self,
+        id: u32,
+        start: f64,
+        end: f64,
+        group: Option<&str>,
+    ) -> Result<(), String> {
         // Timeline band drags stream this per pointer event, coalesce into one undo step.
-        self.with_project(&format!("range:{id}"), |p| {
+        self.with_project(group.unwrap_or(&format!("range:{id}")), |p| {
             let d = p.source.duration;
             let s = start.clamp(0.0, (d - 0.1).max(0.0));
             let e = end.clamp(s + 0.1, d.max(s + 0.1));
@@ -4675,48 +4897,6 @@ impl Session {
             range.fade_in = fade_in.clamp(0.0, half);
             range.fade_out = fade_out.clamp(0.0, half);
             Ok(())
-        })
-    }
-
-    /// Duplicate any annotation: same style and timing, nudged down-right so the copy is
-    /// visible next to the original. Returns the new id.
-    pub fn duplicate_annotation(&self, id: u32) -> Result<u32, String> {
-        const NUDGE: f64 = 0.03;
-        let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-        edited.edit("", |project| {
-            let new_id = next_id(project);
-            if let Some(t) = project.texts.iter().find(|t| t.id == id).cloned() {
-                let mut c = t;
-                c.id = new_id;
-                c.pos = (c.pos + DVec2::splat(NUDGE)).clamp(DVec2::ZERO, DVec2::ONE);
-                project.texts.push(c);
-                return Ok(new_id);
-            }
-            if let Some(a) = project.arrows.iter().find(|a| a.id == id).copied() {
-                let mut c = a;
-                c.id = new_id;
-                c.from = (c.from + DVec2::splat(NUDGE)).clamp(DVec2::ZERO, DVec2::ONE);
-                c.to = (c.to + DVec2::splat(NUDGE)).clamp(DVec2::ZERO, DVec2::ONE);
-                project.arrows.push(c);
-                return Ok(new_id);
-            }
-            if let Some(b) = project.highlights.iter().find(|b| b.id == id).copied() {
-                let mut c = b;
-                c.id = new_id;
-                c.rect.x = (c.rect.x + NUDGE).clamp(0.0, 1.0);
-                c.rect.y = (c.rect.y + NUDGE).clamp(0.0, 1.0);
-                project.highlights.push(c);
-                return Ok(new_id);
-            }
-            if let Some(mut c) = project.strokes.iter().find(|s| s.id == id).cloned() {
-                c.id = new_id;
-                for p in &mut c.points {
-                    *p = (*p + DVec2::splat(NUDGE)).clamp(DVec2::ZERO, DVec2::ONE);
-                }
-                project.strokes.push(c);
-                return Ok(new_id);
-            }
-            Err("no such annotation".into())
         })
     }
 
@@ -4887,14 +5067,22 @@ impl Session {
     }
 
     /// Set the loaded project's persisted display title (supports undo & recovery autosave).
-    pub fn set_project_name(&self, name: &str) -> Result<Option<String>, String> {
+    /// `quiet` names it for good, without an undo step: the name it was just saved under.
+    pub fn set_project_name(&self, name: &str, quiet: bool) -> Result<Option<String>, String> {
         let trimmed = name.trim();
         let next = (!trimmed.is_empty()).then(|| trimmed.to_string());
         // The first name a take gets isn't an edit: undoing it would leave it without one.
         let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(project) = edited.project.as_mut() {
-            if project.display_name.is_none() {
-                Arc::make_mut(project).display_name = next.clone();
+            if quiet || project.display_name.is_none() {
+                Arc::make_mut(project).display_name.clone_from(&next);
+                if quiet {
+                    // Undoing an earlier edit must not bring the old name back.
+                    let Edited { undo, redo, .. } = &mut *edited;
+                    for step in undo.iter_mut().map(|(_, p)| p).chain(redo) {
+                        step.display_name.clone_from(&next);
+                    }
+                }
                 return Ok(next);
             }
         }
@@ -4935,7 +5123,7 @@ impl Session {
         // Snapshot the project + the store's location under a short lock, then release it so
         // the file copy below never freezes scrubbing/editing. An edit that lands mid-save just
         // means the bundle captures the pre-edit project, a self-consistent snapshot.
-        let (project, start_qpc, src, clip_rev) = {
+        let (project, start_qpc, src, clip_rev, edits) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
             edited.frames.as_ref().ok_or("no recording")?;
             (
@@ -4943,6 +5131,7 @@ impl Session {
                 edited.start_qpc,
                 edited.dir.clone().ok_or("no recording")?,
                 edited.clip_rev,
+                edited.edits,
             )
         };
         let source = bundle::MediaSource::capture(&src, clip_rev, start_qpc, &project);
@@ -4957,25 +5146,32 @@ impl Session {
                 bundle::check_space(free, json.len() as u64, "save this project")?;
             }
             frame_store::write_manifest(dir, &json).map_err(|e| e.to_string())?;
-            frame_store::mark_kept(&src);
-            return Ok(());
+        } else {
+            // Nothing is written until the drive has room for the whole project, and the new
+            // save goes into a folder beside `dir` that is swapped in once complete: a save cut
+            // off half way (full disk, crash) never touches an earlier save of this project.
+            if let Some(free) = frame_store::free_space_bytes(dir) {
+                let need = frame_store::dir_size(&src);
+                bundle::check_space(free, need, "save this project")?;
+            }
+            let staging = bundle::reserve_folder(dir, "saving")?;
+            if let Err(e) = self.write_bundle(&project, start_qpc, &src, &staging) {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(e);
+            }
+            let media = source.and_then(|source| source.staged(&staging, dir));
+            bundle::swap_in(&staging, dir)?;
+            *saved = media;
         }
-        // Nothing is written until the drive has room for the whole project, and the new
-        // save goes into a folder beside `dir` that is swapped in once complete: a save cut
-        // off half way (full disk, crash) never touches an earlier save of this project.
-        if let Some(free) = frame_store::free_space_bytes(dir) {
-            let need = frame_store::dir_size(&src);
-            bundle::check_space(free, need, "save this project")?;
-        }
-        let staging = bundle::reserve_folder(dir, "saving")?;
-        if let Err(e) = self.write_bundle(&project, start_qpc, &src, &staging) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-        let media = source.and_then(|source| source.staged(&staging, dir));
-        bundle::swap_in(&staging, dir)?;
-        *saved = media;
+        // However it was saved, these edits need no recovery any more.
         frame_store::mark_kept(&src);
+        frame_store::clear_edited(&src);
+        let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
+        if edited.clip_rev == clip_rev {
+            edited.saved_edits = edits;
+            // A sample is a project like any other from now on.
+            edited.opened = true;
+        }
         Ok(())
     }
 
@@ -5033,11 +5229,11 @@ impl Session {
     /// The scratch dir an open copies into: the one the current clip isn't reading from,
     /// emptied. Opening never writes where the current clip lives, so a failed open leaves
     /// it playable.
-    fn scratch_for_open(&self) -> PathBuf {
+    fn scratch_for_open(&self) -> Result<PathBuf, String> {
         let current = self.current_dir();
         let target = frame_store::free_scratch_dir(current.as_deref());
-        let _ = std::fs::remove_dir_all(&target);
-        target
+        frame_store::empty_scratch(&target).map_err(|_| RECORDING_DRIVE_ERROR)?;
+        Ok(target)
     }
 
     /// Open a bundle whose frames are a compressed store (see [`Self::save_bundle`]): one
@@ -5061,7 +5257,7 @@ impl Session {
                 "Only {readable} of {total} frames could be read, the end is missing."
             ));
         }
-        let target = self.scratch_for_open();
+        let target = self.scratch_for_open()?;
         if let Some(free) = frame_store::free_space_bytes(&target) {
             let need = frame_store::dir_size(bundle_dir);
             bundle::check_space(free, need, "open this project")?;
@@ -5096,6 +5292,8 @@ impl Session {
         crate::camera::copy_track(&bundle_dir.join("camera"), target)?;
         let store = FrameStore::open(target)?;
         save_manifest(target, project).map_err(|_| RECORDING_DRIVE_ERROR)?;
+        // If this copy has to be recovered, its sound and zooms are laid out from here.
+        note_epoch(target, base).map_err(|_| RECORDING_DRIVE_ERROR)?;
         Ok(store)
     }
 
@@ -5115,7 +5313,7 @@ impl Session {
 
         // Decode into a scratch store, NOT a rotated recording session, so opening a bundle
         // never buries the last recording's recoverable take. One frame in memory at a time.
-        let target = self.scratch_for_open();
+        let target = self.scratch_for_open()?;
         let mut writer = FrameWriter::create(target.clone())?;
         let mut skipped = 0;
         for fi in &index {
@@ -5158,6 +5356,7 @@ impl Session {
             }
         };
         save_manifest(&target, &project).map_err(|_| RECORDING_DRIVE_ERROR)?;
+        note_epoch(&target, base).map_err(|_| RECORDING_DRIVE_ERROR)?;
         let mut summary = self.install_opened(project, store, target, base)?;
         if skipped > 0 {
             summary.warning = Some(format!("{skipped} unreadable frames were skipped."));
@@ -5185,6 +5384,7 @@ impl Session {
             warning: None,
         };
         self.install_edited(store, project, track, base, dir.clone());
+        self.edited.lock().unwrap_or_else(|e| e.into_inner()).opened = true;
         // The previous clip's file handles went with it: drop its scratch copy (gigabytes).
         if let Some(prev) = previous.filter(|p| *p != dir && frame_store::is_scratch(p)) {
             let _ = std::fs::remove_dir_all(prev);
@@ -5197,11 +5397,27 @@ impl Session {
     /// over the manifest, so a crash mid-write never leaves a torn one.
     pub fn persist_edits(&self) -> Result<(), String> {
         let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
-        let (project, dir) = {
+        let ((project, dir), unsaved) = {
             let edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
-            edited.backing()?
+            let unsaved = edited.opened && edited.edits != edited.saved_edits;
+            (edited.backing()?, unsaved)
         };
-        save_manifest(&dir, &project)
+        save_manifest(&dir, &project)?;
+        if unsaved {
+            frame_store::mark_edited(&dir);
+        }
+        Ok(())
+    }
+
+    /// The user chose not to save an opened project's edits: don't offer them again, not even
+    /// after a backup of them that is running now or still to come.
+    pub fn forget_edits(&self) {
+        let _storage = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        let mut edited = self.edited.lock().unwrap_or_else(|e| e.into_inner());
+        edited.saved_edits = edited.edits;
+        if let Some(dir) = &edited.dir {
+            frame_store::clear_edited(dir);
+        }
     }
 
     /// Whether a recoverable session (frames + manifest from a crash or accidental close)
@@ -5275,7 +5491,12 @@ impl Session {
         }
         if is_placeholder(&project) {
             let last = store.recs().last().ok_or("no recoverable session")?.qpc;
-            let duration = last.saturating_sub(start_qpc).max(0) as f64 / self.clock.freq() as f64;
+            // A still screen sends no frames, while the voice and the camera went on over it:
+            // the last picture stays up for as long as they did, as when a take is stopped.
+            let duration = (last.saturating_sub(start_qpc).max(0) as f64
+                / self.clock.freq() as f64)
+                .max(crate::audio::recorded_until(&dir, &project.audio))
+                .max(crate::camera::recorded_until(&dir, project.camera.as_ref()));
             project.cuts = pauses_to_cuts(&pauses, self.clock, start_qpc, duration);
             project.source.width = first.w;
             project.source.height = first.h;
@@ -5345,6 +5566,7 @@ impl Session {
         };
         let cur = edited.restore_edits(prev)?;
         edited.redo.push(cur);
+        edited.last_edit = None;
         Ok(true)
     }
 
@@ -5356,6 +5578,7 @@ impl Session {
         };
         let cur = edited.restore_edits(next)?;
         edited.undo.push((String::new(), cur));
+        edited.last_edit = None;
         Ok(true)
     }
 }
@@ -5888,14 +6111,19 @@ fn read_picture(path: &str) -> Result<Vec<u8>, String> {
 /// the user's sign-in, so a project file must not be able to cause it.
 fn is_network_path(path: &str) -> bool {
     let path = path.replace('/', "\\");
-    let Some(share) = path.strip_prefix(r"\\") else {
-        return false;
-    };
-    // \\?\C:\... and \\.\C:\... are this computer.
-    let device = share
-        .strip_prefix(r"?\")
-        .or_else(|| share.strip_prefix(r".\"));
-    !device.is_some_and(|rest| rest.as_bytes().get(1) == Some(&b':'))
+    // The ways into Windows' own names for things. Only a plain path on a drive behind one is
+    // this computer: a `..` in it could climb out to the share names beside the drives.
+    let device = [r"\\?\", r"\\.\", r"\??\"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix));
+    match device {
+        Some(rest) => {
+            let on_drive =
+                matches!(rest.as_bytes(), [d, b':', b'\\', ..] if d.is_ascii_alphabetic());
+            !on_drive || rest.split('\\').any(|part| part == "..")
+        }
+        None => path.starts_with(r"\\"),
+    }
 }
 
 /// Leave out pictures an opened project points at on the network. Returns the note for the
@@ -6045,7 +6273,15 @@ fn output_cues(project: &Project) -> Vec<vuoom_captions::Cue> {
         .map(|c| vuoom_captions::Cue {
             start: to_out(c.range.start),
             end: to_out(c.range.end),
-            text: c.text.trim().to_string(),
+            // A blank line inside a caption would end it there in an .srt file, and the rest
+            // of its words would be taken for the next one's number.
+            text: c
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
         })
         .filter(|c| c.end - c.start >= 0.05)
         .collect()
@@ -6514,10 +6750,22 @@ mod tests {
             "//server/share/a.png",
             r"\/server/a.png",
             r"\\?\UNC\server\a.png",
+            r"\??\UNC\server\share\a.png",
+            r"\\.\C:\..\UNC\server\share\a.png",
+            "//./C:/../UNC/server/share/a.png",
+            r"\\.\UNC\server\share\a.png",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\a.png",
         ] {
             assert!(is_network_path(path), "{path}");
         }
-        for path in [r"C:\a.png", "/Users/me/a.png", r"\\?\C:\a.png", "a.png"] {
+        for path in [
+            r"C:\a.png",
+            r"C:\pictures\..\a.png",
+            "/Users/me/a.png",
+            r"\\?\C:\a.png",
+            r"\\.\D:\a..b\c.png",
+            "a.png",
+        ] {
             assert!(!is_network_path(path), "{path}");
         }
         let mut project = Project::new(SourceInfo {
@@ -6619,6 +6867,127 @@ mod tests {
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"other");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_finished_export_is_kept_when_its_place_is_taken() {
+        let dir = test_dir("export-taken");
+        let out = dir.join("demo.mp4");
+        let go = AtomicBool::new(false);
+        let part = ExportPart::reserve(&out).unwrap();
+        std::fs::write(&part.0, b"first").unwrap();
+        assert_eq!(part.finish(&out, &go).unwrap(), out);
+
+        // A folder can't be replaced by a file on any system, like a video that is open in a
+        // player can't on Windows.
+        std::fs::remove_file(&out).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("keep"), b"").unwrap();
+        std::fs::write(dir.join("demo (2).mp4"), b"someone else's").unwrap();
+        let part = ExportPart::reserve(&out).unwrap();
+        std::fs::write(&part.0, b"second").unwrap();
+        let kept = part.finish(&out, &go).unwrap();
+        assert_eq!(kept, dir.join("demo (3).mp4"));
+        assert_eq!(std::fs::read(&kept).unwrap(), b"second");
+        assert_eq!(
+            std::fs::read(dir.join("demo (2).mp4")).unwrap(),
+            b"someone else's"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_hardware_encoders_own_failures_start_over() {
+        let failed = blame_hardware(true, "encode frame 90: device lost".into());
+        assert_eq!(
+            failed.strip_prefix(HARDWARE_FAILED),
+            Some("encode frame 90: device lost")
+        );
+        for (hardware, e) in [
+            (false, "encode frame 90: device lost"),
+            (true, "export cancelled"),
+            (
+                true,
+                "finish: There is not enough space on the disk. (0x80070070)",
+            ),
+        ] {
+            assert_eq!(blame_hardware(hardware, e.into()), e);
+        }
+    }
+
+    #[test]
+    fn stale_export_parts_are_told_from_the_users_files() {
+        let dir = test_dir("export-stale");
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
+        let put = |name: &str, aged: bool| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            if aged {
+                file.set_modified(old).unwrap();
+            }
+        };
+        put(".vuoom-export-1a2b.mp4", true);
+        put(".vuoom-export-ff00.gif", false);
+        put(".vuoom-export-notes.mp4", true);
+        put("demo.mp4", true);
+        remove_stale_parts(&dir.join("new.mp4"));
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".vuoom-export-ff00.gif",
+                ".vuoom-export-notes.mp4",
+                "demo.mp4"
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_quick_edits_of_one_kind_share_an_undo_step() {
+        let mut edited = Edited {
+            project: Some(Arc::new(test_project())),
+            ..Edited::default()
+        };
+        let blur = |e: &mut Edited, on: bool| {
+            e.edit("blur", |p| {
+                p.motion_blur = on;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let was = edited.project.as_ref().unwrap().motion_blur;
+        blur(&mut edited, !was);
+        blur(&mut edited, was);
+        assert_eq!(edited.undo.len(), 1, "one run");
+
+        // The same kind of edit after a pause is a new one.
+        edited.last_edit = Instant::now().checked_sub(MERGE_WITHIN);
+        blur(&mut edited, !was);
+        assert_eq!(edited.undo.len(), 2, "after a pause");
+
+        // And so is one right after an undo, which has no run to join.
+        edited.last_edit = None;
+        blur(&mut edited, was);
+        assert_eq!(edited.undo.len(), 3, "after an undo");
+    }
+
+    #[test]
+    fn setting_what_is_set_is_no_edit() {
+        let mut project = test_project();
+        project.events.push(InputEvent::KeyType { t: 1.0 });
+        let mut edited = Edited {
+            project: Some(Arc::new(project)),
+            redo: vec![test_project()],
+            ..Edited::default()
+        };
+        edited.edit("", |_| Ok(())).unwrap();
+        assert!(edited.undo.is_empty());
+        assert_eq!(edited.redo.len(), 1, "Redo is still there");
+        assert_eq!(edited.project.as_ref().unwrap().events.len(), 1);
     }
 
     #[test]
@@ -7691,7 +8060,7 @@ mod tests {
                      filename: &str,
                      frames_approx: f64,
                      check: &dyn Fn(&[u8]) -> bool,
-                     run: &dyn Fn(String) -> Result<(), String>| {
+                     run: &dyn Fn(String) -> Result<String, String>| {
             let out = dir.join(filename);
             let at = Instant::now();
             run(out.to_string_lossy().into_owned())
@@ -7737,6 +8106,31 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_quick_repeat_save_leaves_no_edits_to_recover() {
+        let dir = test_dir("repeat-save");
+        let to = dir.join("demo.vuoom");
+        let born = || std::fs::metadata(to.join("frames/frames.raw"))?.created();
+        let session = Session::new().unwrap();
+        session.load_sample().unwrap();
+        session.save_bundle(&to).unwrap();
+        let first = born().unwrap();
+        let marker = session.current_dir().unwrap().join("edited");
+
+        session.set_trim(1.0, 8.0).unwrap();
+        session.persist_edits().unwrap();
+        assert!(marker.exists(), "backed up, not saved");
+        session.save_bundle(&to).unwrap();
+        assert_eq!(born().unwrap(), first, "only the manifest is written again");
+        assert!(!marker.exists());
+        // Nor does a backup that runs after the save bring them back.
+        session.persist_edits().unwrap();
+        assert!(!marker.exists());
+        assert_eq!(bundle::read_manifest(&to).unwrap().trim.unwrap().end, 8.0);
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

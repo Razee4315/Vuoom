@@ -224,12 +224,11 @@ function handleMock(cmd: string, a: Record<string, unknown>): unknown {
       });
     }
     case "persist_edits":
+    case "forget_edits":
       return null;
     case "set_annotation_fades":
       m.setAnnFades(a.id as number, a.fadeIn as number, a.fadeOut as number);
       return null;
-    case "duplicate_annotation":
-      return m.duplicateAnn(a.id as number);
     case "paste_annotations":
       return m.pasteAnns(a.items as unknown as Parameters<typeof m.pasteAnns>[0], a.at as number);
     case "reorder_annotation":
@@ -481,7 +480,10 @@ function mockUpdateText(m: typeof mockEngine, a: Record<string, unknown>) {
 // Test hooks, for automated runs and agents driving the mock:
 //  - `&slow=cmd:ms,cmd2:ms` delays those commands, to reproduce races with a slow engine
 //    (e.g. `&slow=set_region:800` holds the record overlay in "Preparing…").
-//  - `window.__vuoomMockLog` lists every command called, in order, for a run to assert on.
+//  - `&fail=cmd:message,cmd2` makes those commands fail with that message (or "mock failure"),
+//    to see what the interface says. `window.__vuoomMockFail` is the same map, to change later.
+//  - `window.__vuoomMockLog` lists every command called, in order, for a run to assert on, and
+//    `window.__vuoomMockCalls` the last few hundred with what they were called with.
 const SLOW = new Map(
   (params.get("slow") ?? "")
     .split(",")
@@ -489,13 +491,32 @@ const SLOW = new Map(
     .filter(([cmd, ms]) => cmd && Number(ms) > 0)
     .map(([cmd, ms]) => [cmd, Number(ms)] as const),
 );
+const FAIL = new Map(
+  (params.get("fail") ?? "")
+    .split(",")
+    .filter(Boolean)
+    .map((pair) => {
+      const at = pair.indexOf(":");
+      return at < 0 ? ([pair, "mock failure"] as const) : ([pair.slice(0, at), pair.slice(at + 1)] as const);
+    }),
+);
+(window as unknown as { __vuoomMockFail: Map<string, string> }).__vuoomMockFail = FAIL;
+const CALLS: [string, Record<string, unknown>][] = [];
+(window as unknown as { __vuoomMockCalls: typeof CALLS }).__vuoomMockCalls = CALLS;
 const LOG: string[] = [];
 (window as unknown as { __vuoomMockLog: string[] }).__vuoomMockLog = LOG;
 function handleLogged(cmd: string, a: Record<string, unknown>): unknown {
   LOG.push(cmd);
+  CALLS.push([cmd, a]);
+  if (CALLS.length > 300) CALLS.shift();
+  // The engine rejects with a plain string, not an Error.
+  const run = () => {
+    if (FAIL.has(cmd)) return Promise.reject(FAIL.get(cmd));
+    mockEngine.tagOverride = typeof a.tag === "string" ? a.tag : undefined;
+    return handleMock(cmd, a);
+  };
   const ms = SLOW.get(cmd);
-  if (!ms) return handleMock(cmd, a);
-  return new Promise((done) => setTimeout(done, ms)).then(() => handleMock(cmd, a));
+  return ms ? new Promise((done) => setTimeout(done, ms)).then(run) : run();
 }
 
 export const mockBackend: MockBackend = { handle: handleLogged, listen, save, open };

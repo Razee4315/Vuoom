@@ -23,6 +23,7 @@ import "./styles/inspector.css";
 import "./styles/timeline.css";
 import "./styles/dialogs.css";
 import "./styles/motion.css";
+import { shortcutCode } from "./keys";
 import { mod } from "./platform";
 
 // Heavy non-home views and modal dialogs stay split out of the initial Home bundle so
@@ -82,12 +83,13 @@ export default function App() {
     if ("hotkeyCapture" in document.documentElement.dataset) return;
     // Each opens over the editor and closes itself, never on top of another dialog, a
     // recording being set up or a loading veil.
-    if (e.code === "KeyK" && !e.shiftKey) {
+    const code = shortcutCode(e);
+    if (code === "KeyK" && !e.shiftKey) {
       e.preventDefault();
       if (ed.showPalette() || !ed.keysTaken()) ed.setShowPalette(!ed.showPalette());
       return;
     }
-    if (e.code === "Comma" && !e.shiftKey) {
+    if (code === "Comma" && !e.shiftKey) {
       e.preventDefault();
       if (ed.settingsTab() !== null || !ed.keysTaken()) ed.setSettingsTab(ed.settingsTab() ? null : "general");
       return;
@@ -98,7 +100,7 @@ export default function App() {
       Digit3: () => layout.timelineOpen.set(!layout.timelineOpen()),
       Digit0: resetLayout,
     };
-    const fn = toggles[e.code];
+    const fn = toggles[code];
     if (fn) {
       e.preventDefault();
       fn();

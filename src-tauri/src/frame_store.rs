@@ -551,6 +551,59 @@ pub fn clear_kept(dir: &Path) {
     let _ = fs::remove_file(dir.join(KEPT_MARKER));
 }
 
+/// Marks a scratch folder whose project has edits that its own folder doesn't hold.
+const EDITED_MARKER: &str = "edited";
+
+/// The project copied into `dir` has edits that were backed up there but not saved.
+pub fn mark_edited(dir: &Path) {
+    let marker = dir.join(EDITED_MARKER);
+    if is_scratch(dir) && !marker.exists() {
+        let _ = fs::write(marker, b"");
+    }
+}
+
+/// Those edits were saved, or the user let go of them.
+pub fn clear_edited(dir: &Path) {
+    let _ = fs::remove_file(dir.join(EDITED_MARKER));
+}
+
+/// Clear the copies the last run made of opened projects (gigabytes). One with edits that
+/// were never saved, because Vuoom or the computer went down, is offered as a take to recover
+/// instead. Run at startup, when none can be in use.
+pub fn settle_scratch() {
+    for dir in scratch_dirs() {
+        // What can't be set aside is left where it is, to be tried again.
+        if let Err(e) = empty_scratch(&dir) {
+            tracing::error!("unsaved edits could not be set aside: {e}");
+        }
+    }
+}
+
+/// Empty a scratch folder that no clip reads from, after setting aside unsaved edits a crash
+/// left in it. If that fails they stay, and the folder can't be used.
+pub fn empty_scratch(dir: &Path) -> Result<(), String> {
+    if dir.join(EDITED_MARKER).is_file() && holds_frames(dir) {
+        let take = promote(dir, last_worked_on(dir))?;
+        clear_edited(&take);
+        // An earlier save doesn't hold these edits.
+        clear_kept(&take);
+    } else {
+        let _ = fs::remove_dir_all(dir);
+    }
+    Ok(())
+}
+
+/// A session id for when the edits in `dir` were last backed up, so that they take their
+/// place among the takes by age: a take that was being recorded at the crash is newer.
+fn last_worked_on(dir: &Path) -> Option<u128> {
+    let saved = fs::metadata(project_path(dir)).ok()?.modified().ok()?;
+    let mut id = saved.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    while recovery_root().join(id.to_string()).exists() {
+        id += 1;
+    }
+    Some(id)
+}
+
 /// A private sibling for writes that must leave the original intact on failure.
 pub(crate) struct Staging(pub PathBuf);
 
@@ -625,8 +678,13 @@ fn copy_folder(src: &Path, dst: &Path) -> io::Result<()> {
 /// Move a scratch or sample folder into the take rotation, where a crash can't lose it. The
 /// rename needs every file in it closed; otherwise the folder is copied.
 pub fn promote_to_session(dir: &Path) -> Result<PathBuf, String> {
+    promote(dir, None)
+}
+
+/// [`promote_to_session`] under a session id of its own, or as the newest one.
+fn promote(dir: &Path, id: Option<u128>) -> Result<PathBuf, String> {
     let root = recovery_root();
-    let dst = root.join(next_session_id().to_string());
+    let dst = root.join(id.unwrap_or_else(next_session_id).to_string());
     let promote = || -> io::Result<()> {
         fs::create_dir_all(&root)?;
         if dst.try_exists()? {
@@ -1881,6 +1939,56 @@ mod tests {
         new_session_dir(None);
         assert_eq!([1, 2, 3, 4].map(holds), [false, true, false, true]);
         assert_eq!(take_at_risk(None), Some(root.join("2")));
+    }
+
+    #[test]
+    fn unsaved_edits_of_an_opened_project_outlive_a_crash() {
+        let [first, second] = scratch_dirs();
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(raw_path(dir), b"pixels").unwrap();
+            mark_kept(dir);
+        }
+        // Only the second was edited after it was opened.
+        mark_edited(&second);
+        settle_scratch();
+        assert!(!first.exists() && !second.exists());
+        let takes = session_dirs();
+        assert_eq!(takes.len(), 1);
+        assert_eq!(fs::read(raw_path(&takes[0])).unwrap(), b"pixels");
+        assert!(!takes[0].join(EDITED_MARKER).exists());
+        assert!(!takes[0].join(KEPT_MARKER).exists(), "not saved anywhere");
+
+        // Saved, or let go of: nothing to bring back.
+        fs::create_dir_all(&first).unwrap();
+        fs::write(raw_path(&first), b"pixels").unwrap();
+        mark_edited(&first);
+        clear_edited(&first);
+        settle_scratch();
+        assert!(!first.exists());
+        assert_eq!(session_dirs().len(), 1);
+    }
+
+    #[test]
+    fn a_take_cut_off_by_a_crash_is_offered_before_older_edits() {
+        let [scratch, _] = scratch_dirs();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(raw_path(&scratch), b"project").unwrap();
+        write_manifest(&scratch, "edits").unwrap();
+        mark_edited(&scratch);
+        // Recorded a minute after the edits were backed up, and one from long before.
+        let minute = next_session_id() + 60_000;
+        for (id, frames) in [(1, "old"), (minute, "take")] {
+            let dir = recovery_root().join(id.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(raw_path(&dir), frames).unwrap();
+        }
+        settle_scratch();
+        let newest_first: Vec<_> = session_dirs()
+            .iter()
+            .map(|dir| fs::read_to_string(raw_path(dir)).unwrap())
+            .collect();
+        assert_eq!(newest_first, ["take", "project", "old"]);
     }
 
     #[test]

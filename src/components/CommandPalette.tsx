@@ -6,11 +6,12 @@ import { t } from "../i18n";
 import { Icon, type IconName } from "../icons";
 import { layout, prefs, resetLayout } from "../prefs";
 import { FPS_CHOICES } from "../recordOptions";
-import { TOOLS } from "../shortcuts";
+import { matchScore } from "../search";
+import { CROP_KEY, TOOLS } from "../shortcuts";
 import { applyTheme, THEMES } from "../themes";
 import type { Tool } from "../types";
 import { Kbd } from "../ui";
-import { requestInspectorPage } from "./inspectorNav";
+import { type InspectorPage, requestInspectorPage } from "./inspectorNav";
 
 interface Command {
   id: string;
@@ -18,6 +19,8 @@ interface Command {
   group: string;
   icon: IconName;
   kbd?: string;
+  /** Other names people have for it, which are searched too. */
+  words?: string;
   run: () => void;
   when?: () => boolean;
 }
@@ -35,23 +38,6 @@ const TOOL_ICON: Record<Tool, IconName> = {
   mask: "eyeOff",
 };
 
-/** Subsequence match; lower score is better, -1 means no match. */
-function score(text: string, q: string): number {
-  if (!q) return 0;
-  const lower = text.toLowerCase();
-  const direct = lower.indexOf(q);
-  if (direct >= 0) return direct;
-  let ti = 0;
-  let gaps = 0;
-  for (const ch of q) {
-    const at = lower.indexOf(ch, ti);
-    if (at < 0) return -1;
-    gaps += at - ti;
-    ti = at + 1;
-  }
-  // Scattered letters across the whole label are noise, not a match.
-  return gaps <= q.length * 2 ? 100 + gaps : -1;
-}
 
 export default function CommandPalette() {
   const ed = useEditor();
@@ -59,6 +45,10 @@ export default function CommandPalette() {
   const [activeId, setActiveId] = createSignal<string | null>(null);
   const close = () => ed.setShowPalette(false);
   const clip = () => ed.hasClip();
+  const openPage = (page: InspectorPage) => {
+    layout.inspectorOpen.set(true);
+    requestInspectorPage(page);
+  };
 
   const all: Command[] = [
     { id: "rec", label: t("New recording"), group: t("Record"), icon: "region", kbd: "Ctrl+Shift+R", run: () => void ed.startRecord() },
@@ -94,8 +84,10 @@ export default function CommandPalette() {
       when: clip,
     },
     { id: "zoom", label: t("Add zoom at playhead"), group: t("Edit"), icon: "zoomIn", run: () => void ed.addZoomAt(), when: clip },
-    { id: "speed", label: t("Add speed-up at playhead"), group: t("Edit"), icon: "speed", kbd: "X", run: () => void ed.addSpeedAtPlayhead(), when: clip },
-    { id: "cut", label: t("Cut at playhead"), group: t("Edit"), icon: "cut", kbd: "C", run: () => void ed.addCutAtPlayhead(), when: clip },
+    { id: "speed", label: t("Add speed-up at playhead"), group: t("Edit"), icon: "speed", kbd: "X", words: t("speed skim idle fast faster silence cut length duration"), run: () => void ed.addSpeedAtPlayhead(), when: clip },
+    { id: "cut", label: t("Cut at playhead"), group: t("Edit"), icon: "cut", kbd: "C", words: t("split trim remove delete part shorten"), run: () => void ed.addCutAtPlayhead(), when: clip },
+    { id: "trim-start", label: t("Trim start to playhead"), group: t("Edit"), icon: "cut", kbd: "I", run: () => void ed.commitTrim(ed.playhead(), ed.trim()?.end ?? ed.duration()), when: clip },
+    { id: "trim-end", label: t("Trim end to playhead"), group: t("Edit"), icon: "cut", kbd: "O", run: () => void ed.commitTrim(ed.trim()?.start ?? 0, ed.playhead()), when: clip },
     { id: "auto", label: t("Auto zooms from clicks"), group: t("Edit"), icon: "sparkle", run: () => void ed.planZoomAuto(), when: clip },
     { id: "skim", label: t("Toggle skim idle"), group: t("Edit"), icon: "speed", run: () => ed.toggleSkim(), when: clip },
     {
@@ -103,9 +95,9 @@ export default function CommandPalette() {
       label: t("Make captions from the narration"),
       group: t("Captions"),
       icon: "captions",
+      words: t("subtitles srt words speech transcribe text language"),
       run: () => {
-        layout.inspectorOpen.set(true);
-        requestInspectorPage("captions");
+        openPage("captions");
         void ed.captions.generate();
       },
       when: () => clip() && ed.audio.hasAudio(),
@@ -123,10 +115,16 @@ export default function CommandPalette() {
         group: t("Tools"),
         icon: TOOL_ICON[tool.id] ?? "cursor",
         kbd: tool.key,
+        words: tool.id === "mask" ? t("blur censor redact pixelate cover password private") : undefined,
         run: () => ed.setTool(tool.id),
         when: clip,
       }),
     ),
+    { id: "p-frame", label: t("Frame & background"), group: t("Clip"), icon: "frame", words: t("padding corners rounded radius shadow backdrop background wallpaper picture image photo color gradient border"), run: () => openPage("frame"), when: clip },
+    { id: "p-audio", label: t("Audio"), group: t("Clip"), icon: "waves", words: t("sound microphone mic system volume mute noise voice narration"), run: () => openPage("audio"), when: clip },
+    { id: "p-pointer", label: t("Pointer"), group: t("Clip"), icon: "cursor", words: t("cursor mouse arrow size smooth hide still color colour custom highlight halo picture image upload dot opacity transparent shadow"), run: () => openPage("pointer"), when: clip },
+    { id: "p-camera", label: t("Camera"), group: t("Clip"), icon: "camera", words: t("webcam face bubble corner mirror circle"), run: () => openPage("camera"), when: () => clip() && ed.cameraOverlay() !== null },
+    { id: "crop", label: t("Crop"), group: t("Clip"), icon: "crop", kbd: CROP_KEY.key, words: t("aspect ratio 16:9 square vertical portrait 9:16 reel shorts tiktok edges"), run: () => void ed.beginCropEdit(), when: clip },
     { id: "frame-none", label: t("Frame: none"), group: t("Clip"), icon: "frame", run: () => ed.applyFramePreset("none"), when: clip },
     { id: "frame-subtle", label: t("Frame: subtle"), group: t("Clip"), icon: "frame", run: () => ed.applyFramePreset("subtle"), when: clip },
     { id: "frame-studio", label: t("Frame: studio"), group: t("Clip"), icon: "frame", run: () => ed.applyFramePreset("studio"), when: clip },
@@ -165,11 +163,10 @@ export default function CommandPalette() {
   ];
 
   const results = createMemo(() => {
-    const query = q().trim().toLowerCase();
     return all
       .filter((c) => !c.when || c.when())
-      .map((c) => ({ c, s: Math.min(...[score(c.label, query), score(`${c.group} ${c.label}`, query)].filter((x) => x >= 0), Infinity) }))
-      .filter((r) => r.s !== Infinity)
+      .map((c) => ({ c, s: matchScore(c.label, c.group, c.words ?? "", q()) }))
+      .filter((r) => r.s >= 0)
       .sort((a, b) => a.s - b.s)
       .map((r) => r.c);
   });

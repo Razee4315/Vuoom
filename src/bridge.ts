@@ -99,19 +99,21 @@ export function check(): Promise<Update | null> {
   if (__STORE_BUILD__) return Promise.resolve(null);
   if (!isMock) return tauriCheck();
   // `&update=1` offers a fake release (its install "succeeds" and the mock relaunch does
-  // nothing); `&update=fail` offers one whose download fails. Without it: up to date.
+  // nothing); `&update=fail` offers one whose download fails; `&update=slow` takes three
+  // seconds, to do something else meanwhile. Without it: up to date.
   const want = new URLSearchParams(window.location.search).get("update");
   if (want === null) return Promise.resolve(null);
   const fake = {
     version: "9.9.9",
     body: "A mock release.",
-    downloadAndInstall: async (cb?: (ev: { event: string; data: Record<string, number> }) => void) => {
+    download: async (cb?: (ev: { event: string; data: Record<string, number> }) => void) => {
       cb?.({ event: "Started", data: { contentLength: 100 } });
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, want === "slow" ? 3000 : 300));
       if (want === "fail") throw new Error("mock: download failed");
       cb?.({ event: "Progress", data: { chunkLength: 100 } });
       cb?.({ event: "Finished", data: {} });
     },
+    install: async () => undefined,
   };
   return Promise.resolve(fake as unknown as Update);
 }

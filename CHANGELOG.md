@@ -7,7 +7,14 @@ All notable changes to Vuoom. Newest first. Full notes for every version are on
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from inside the app.
 
-## [Unreleased]
+## [2.9.1] - 2026-12-25
+
+### Changed
+- **Saving a project again is quick.** Only what you changed is written; the recording is copied again only if it is a different one or the saved copy was touched.
+- **Stepping backward through a 4K recording** is about ten times faster.
+- **Long recordings stay smooth.** The preview, clips with many cuts and speed changes, and dragging one caption among thousands no longer slow down with the length.
+- Noise removal skips a silent end instead of working through it, and the sample clip opens faster.
+- The preview comes back at once if its connection drops, instead of after a second.
 
 ### Fixed
 - **The 9:16, 1:1 and 4:5 recording shapes are those shapes.** On a landscape screen they gave a wide area instead, and dragging a fixed shape to the edge of the screen squashed it.
@@ -20,6 +27,7 @@ follow [Semantic Versioning](https://semver.org/). Vuoom updates itself from ins
 - Undo takes back what you did: drawing an arrow or moving a group is one step, two separate edits are two.
 - Moving a group or a pen line against the edge of the picture keeps its shape. Arrow keys and **Ctrl+D** act on the whole group, and a right click keeps it.
 - A click on a timeline block selects it, even if the hand isn't quite still.
+- **Blocks on a long timeline have their true width.** On a two-hour clip every caption was drawn about 13 seconds wide, so its right edge was out of reach under the next ones.
 - The timeline scrolls to what you just added or picked. A new cut, speed-up or caption could land out of sight, as if nothing had happened.
 - **Ctrl+K** finds things by everyday names, like "split", "blur" or "volume", and has trimming, cropping and the pages of the Video panel.
 - Text, arrows and captions added at the very end of a clip show up in the export.

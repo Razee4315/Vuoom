@@ -17,7 +17,9 @@ import Waveform from "./Waveform";
 export default function Timeline() {
   const ed = useEditor();
   const open = () => layout.timelineOpen();
-  const w = (s: number, e: number) => `${Math.max(ed.pct(e) - ed.pct(s), 0.18)}%`;
+  // No minimum here: .tl-seg has one in pixels. A share of the track grows with the clip, and
+  // on a two-hour one it stretched every caption over its neighbours at any zoom.
+  const w = (s: number, e: number) => `${ed.pct(e) - ed.pct(s)}%`;
   const outDur = () => ed.playbackMap().outDur;
   const trackPx = () => {
     const s = ed.tlScale();

@@ -5233,8 +5233,11 @@ export function createEditor() {
     cur: { start: number; end: number };
     moved: boolean;
   } | null>(null);
+  // Memoize the ID so the selector only scans its keys when a drag starts or ends.
+  // Only the active bar subscribes to the changing range on each pointer frame.
+  const isCaptionDragging = createSelector(createMemo(() => captionDrag()?.id));
   const captionGeom = (c: Caption) => {
-    const d = captionDrag();
+    const d = isCaptionDragging(c.id) ? captionDrag() : null;
     return d && d.id === c.id ? d.cur : { start: c.range.start, end: c.range.end };
   };
   const onCaptionDown = (c: Caption, force: "l" | "r" | "move") => (e: PointerEvent) => {

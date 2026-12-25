@@ -56,22 +56,46 @@ const FULL: f32 = 32_768.0;
 /// Returns an error if the track cannot safely be resampled in memory.
 pub fn clean(pcm: &Pcm, remove_noise: bool, even_volume: bool) -> Result<Pcm, String> {
     let mut x = mono_48k(pcm)?;
+    let len = x.len();
     if remove_noise {
-        x = try_denoise(&x)?;
+        x = denoise_pcm(&x)?;
     }
-    if even_volume {
+    if even_volume && !x.is_empty() {
+        // The gate uses the noise floor of the whole recording, including its pauses.
+        x.try_reserve_exact(len - x.len())
+            .map_err(|_| crate::wav::INVALID)?;
+        x.resize(len, 0.0);
         level(&mut x);
     }
     let mut samples = Vec::new();
     samples
-        .try_reserve_exact(x.len())
+        .try_reserve_exact(len)
         .map_err(|_| crate::wav::INVALID)?;
     samples.extend(x.iter().map(|s| s.round().clamp(-FULL, FULL - 1.0) as i16));
+    samples.resize(len, 0);
     Ok(Pcm {
         rate: RATE,
         channels: 1,
         samples,
     })
+}
+
+/// Return the prefix that can affect 16-bit PCM. Never skip an internal pause:
+/// RNNoise's state affects the next sound even when the intervening input is zero.
+fn denoise_pcm(input: &[f32]) -> Result<Vec<f32>, String> {
+    let Some(last) = input.iter().rposition(|&s| s != 0.0) else {
+        return Ok(Vec::new());
+    };
+    // Keep half a second of exact zeros for the high-pass filter and overlap-add
+    // to decay. The filter's poles have magnitude sqrt(0.996) per sample.
+    let end = ((last + 1).next_multiple_of(FRAME) + RATE as usize / 2).min(input.len());
+    let prefix = try_denoise(&input[..end])?;
+    // Require a full 10 ms below both the level meter floor and PCM resolution
+    // even at maximum boost. The public f32 API retains the entire filter tail.
+    if end < input.len() && !prefix[end - FRAME..].iter().all(|s| s.abs() < f32::EPSILON) {
+        return try_denoise(input);
+    }
+    Ok(prefix)
 }
 
 /// Mix down to mono and resample to [`RATE`] (linear interpolation, as the mixer does).
@@ -89,6 +113,10 @@ fn mono_48k(pcm: &Pcm) -> Result<Vec<f32>, String> {
     }
     let mut out = Vec::new();
     out.try_reserve_exact(n as usize).map_err(|_| INVALID)?;
+    if pcm.rate == RATE && pcm.channels == 1 {
+        out.extend(pcm.samples.iter().map(|&s| f32::from(s)));
+        return Ok(out);
+    }
     let ch = usize::from(pcm.channels);
     let sample = |j: usize| {
         let frame = &pcm.samples[j * ch..(j + 1) * ch];
@@ -341,6 +369,52 @@ mod tests {
         let tail = RATE as usize..2 * RATE as usize;
         let (before, after) = (block_db(&x[tail.clone()]), block_db(&y[tail]));
         assert!(after < before - 6.0, "{before} dB -> {after} dB");
+    }
+
+    #[test]
+    fn clean_preserves_silent_duration_including_partial_frames() {
+        for len in [0, 1, FRAME - 1, FRAME, RATE as usize + 1] {
+            let pcm = Pcm {
+                rate: RATE,
+                channels: 1,
+                samples: vec![0; len],
+            };
+            assert!(denoise_pcm(&mono_48k(&pcm).unwrap()).unwrap().is_empty());
+            for even_volume in [false, true] {
+                let out = clean(&pcm, true, even_volume).unwrap();
+                assert_eq!(out.samples, pcm.samples);
+            }
+        }
+    }
+
+    #[test]
+    fn clean_matches_full_denoise_across_pauses_and_filter_decay() {
+        let mut samples: Vec<i16> = syllables(0.15, -28.0)
+            .into_iter()
+            .map(|s| s as i16)
+            .collect();
+        samples.extend([i16::MIN, i16::MAX]);
+        samples.resize(samples.len() + RATE as usize / 2 + 13, 0);
+        samples.extend([1, -1, 1]);
+        samples.resize(samples.len() + RATE as usize / 2 + 3 * FRAME, 0);
+        let pcm = Pcm {
+            rate: RATE,
+            channels: 1,
+            samples,
+        };
+        let input = mono_48k(&pcm).unwrap();
+        let mut full = denoise(&input);
+        let prefix = denoise_pcm(&input).unwrap();
+        assert!(prefix.len() < full.len());
+        assert_eq!(prefix, full[..prefix.len()]);
+        for even_volume in [false, true] {
+            if even_volume {
+                level(&mut full);
+            }
+            let out = clean(&pcm, true, even_volume).unwrap();
+            let expected: Vec<i16> = full.iter().map(|s| s.round() as i16).collect();
+            assert_eq!(out.samples, expected);
+        }
     }
 
     #[test]

@@ -117,8 +117,8 @@ pub const KEY_EVERY: u32 = 30;
 /// what makes a delta cheap: one that didn't change costs nothing to store or decode, so a
 /// strip of a 4K frame (under 70 rows) confines a caret or a pointer to a sliver of the
 /// frame. Readers take the count from the payload, so stores cut differently still open.
-fn strip_count(h: u32) -> usize {
-    (h as usize / 64).clamp(1, 64)
+fn strip_count(h: u32, target_rows: u32) -> usize {
+    (h / target_rows.max(1)).clamp(1, 64) as usize
 }
 
 /// Byte ranges of each of `n` strips inside a tightly packed `w`×`h` BGRA frame.
@@ -227,12 +227,13 @@ fn encode_frame(
     cur: &[u8],
     prev: Option<&[u8]>,
     (w, h): (u32, u32),
+    target_rows: u32,
     band: Option<(u32, u32)>,
     strips: &mut Vec<StripScratch>,
     mut out: Vec<u8>,
 ) -> (Vec<u8>, bool) {
     use rayon::prelude::*;
-    let count = strip_count(h);
+    let count = strip_count(h, target_rows);
     strips.resize_with(count, StripScratch::default);
     let row = w as usize * 4;
     encode_pool().install(|| {
@@ -280,23 +281,21 @@ fn encode_frame(
     (out, false)
 }
 
-/// Decode a strip container into `out` (`w`×`h` BGRA). With `xor`, the decoded bytes are
-/// XORed into `out`, which must already hold the previous frame; a strip with an empty block
-/// is unchanged, so it is skipped without touching its bytes.
-fn decode_frame(payload: &[u8], w: u32, h: u32, out: &mut [u8], xor: bool) -> Result<(), String> {
-    let mut scratches = Vec::new();
-    decode_frame_with_scratches(payload, w, h, out, xor, &mut scratches)
+enum DecodeMode<'a> {
+    Anchor,
+    /// Apply a delta to the pixels already in `out`, reusing per-strip scratch space.
+    InPlace(&'a mut Vec<Vec<u8>>),
+    /// Decode the delta directly into `out` and XOR with a read-only cached successor.
+    Reverse(&'a [u8]),
 }
 
-/// Same as [`decode_frame`], reusing caller-owned per-strip scratch buffers when `xor` is
-/// set so sequential delta decoding performs zero per-strip heap allocations.
-fn decode_frame_with_scratches(
+/// Decode a strip container into `out` (`w`×`h` BGRA).
+fn decode_frame(
     payload: &[u8],
     w: u32,
     h: u32,
     out: &mut [u8],
-    xor: bool,
-    scratches: &mut Vec<Vec<u8>>,
+    mode: DecodeMode<'_>,
 ) -> Result<(), String> {
     use rayon::prelude::*;
     let n = *payload.first().ok_or("empty frame payload")? as usize;
@@ -322,7 +321,7 @@ fn decode_frame_with_scratches(
         rest = tail;
         consumed = r.end;
     }
-    if xor {
+    if let DecodeMode::InPlace(scratches) = mode {
         scratches.resize_with(n, Vec::new);
         slices
             .into_par_iter()
@@ -343,17 +342,26 @@ fn decode_frame_with_scratches(
                 Ok(())
             })
     } else {
-        slices
-            .into_par_iter()
-            .zip(blocks)
-            .try_for_each(|(dst, block)| -> Result<(), String> {
+        slices.into_par_iter().zip(blocks).zip(ranges).try_for_each(
+            |((dst, block), range)| -> Result<(), String> {
+                // An empty delta strip is identical in both frames.
+                if let DecodeMode::Reverse(next) = mode {
+                    if block.is_empty() {
+                        dst.copy_from_slice(&next[range]);
+                        return Ok(());
+                    }
+                }
                 let got = lz4_flex::block::decompress_into(block, dst)
                     .map_err(|e| format!("frame decode: {e}"))?;
                 if got != dst.len() {
                     return Err("frame decode: short strip".into());
                 }
+                if let DecodeMode::Reverse(next) = mode {
+                    xor_in_place(dst, &next[range]);
+                }
                 Ok(())
-            })
+            },
+        )
     }
 }
 
@@ -1094,6 +1102,15 @@ impl FrameWriter {
     /// Takes the frame by value so a distinct frame's buffer MOVES into the `prev` slot,
     /// cloning it would add a multi-MB memcpy per frame to the drain's hot path.
     pub fn push(&mut self, f: CapturedFrame) -> Result<(), String> {
+        self.push_with_strip_height(f, 64)
+    }
+
+    /// Choose finer strips for content where only a few rows change at a time.
+    pub fn push_with_strip_height(
+        &mut self,
+        f: CapturedFrame,
+        target_rows: u32,
+    ) -> Result<(), String> {
         let raw_len = frame_bytes(f.width, f.height)? as u64;
         let same_dims = self
             .prev
@@ -1142,8 +1159,15 @@ impl FrameWriter {
                 .packed_spare
                 .take()
                 .unwrap_or_else(|| self.disk.take_buf());
-            let (mut packed, all_unchanged) =
-                encode_frame(&f.bgra, prev_px, dims, band, &mut self.strips, out_buf);
+            let (mut packed, all_unchanged) = encode_frame(
+                &f.bgra,
+                prev_px,
+                dims,
+                target_rows,
+                band,
+                &mut self.strips,
+                out_buf,
+            );
             if all_unchanged {
                 if packed.capacity() <= MAX_RECYCLED_PACKED {
                     self.packed_spare = Some(packed);
@@ -1430,9 +1454,9 @@ impl FrameStore {
 
     /// Load frame `i` (cached for repeat hits).
     ///
-    /// Anchor records (raw / keyframe) decode on their own. Delta and duplicate records need
-    /// their predecessor, so this walks back to the nearest anchor (or to the cached frame,
-    /// whichever is closer) and replays forward. [`KEY_EVERY`] bounds that replay, and
+    /// Anchor records (raw / keyframe) decode on their own. A cached successor can undo
+    /// its delta in one step. Otherwise replay forward from the nearest anchor or cached
+    /// predecessor. [`KEY_EVERY`] bounds that replay, and
     /// sequential access (playback, export) costs exactly one delta per frame, or nothing at
     /// all for a duplicate.
     pub fn frame(&self, i: usize) -> Result<StoredFrame, String> {
@@ -1467,6 +1491,23 @@ impl FrameStore {
         }
         if is_stale() {
             return Ok(None);
+        }
+        // The next delta is (next XOR current), so XORing it with next restores current.
+        // If that later payload is unreadable, the earlier frame can still play normally.
+        if let Some((k, next)) = self.cached_successor(i, rs) {
+            let spare = rs.spare_frame.take();
+            let result = self.decode_direct(k, &mut rs.scratch, spare, Some(&next));
+            // Let insertion recycle even a successor too large to keep beside this frame.
+            drop(next);
+            if let Ok(buf) = result {
+                if is_stale() {
+                    rs.spare_frame = Some(buf);
+                    return Ok(None);
+                }
+                let frame = self.stored(i, Arc::new(buf));
+                rs.insert(self.index[i].offset, Arc::clone(&frame.bgra));
+                return Ok(Some(frame));
+            }
         }
         // Walk back to the nearest anchor or cached frame (whichever is closer).
         let mut start = self.links[i].distinct as usize;
@@ -1505,7 +1546,7 @@ impl FrameStore {
                 dst.extend_from_slice(&rs.cache[pos].1);
                 dst
             }
-            None => self.decode_anchor(start, &mut rs.scratch, spare)?,
+            None => self.decode_direct(start, &mut rs.scratch, spare, None)?,
         };
         for &k in rs.replay.iter().rev() {
             let rec = self.index[k];
@@ -1518,18 +1559,34 @@ impl FrameStore {
                 return Err("frame delta dimension mismatch".into());
             }
             read_payload_at(&self.file, &rec, &mut rs.scratch)?;
-            decode_frame_with_scratches(
+            decode_frame(
                 &rs.scratch,
                 rec.w,
                 rec.h,
                 &mut buf,
-                true,
-                &mut rs.decode_scratches,
+                DecodeMode::InPlace(&mut rs.decode_scratches),
             )?;
         }
         let frame = self.stored(i, Arc::new(buf));
         rs.insert(self.index[i].offset, Arc::clone(&frame.bgra));
         Ok(Some(frame))
+    }
+
+    fn cached_successor(&self, i: usize, rs: &mut ReadState) -> Option<(usize, Arc<Vec<u8>>)> {
+        // Decode anchors directly, even when a later frame is cached.
+        if self.links[i].distinct == self.links[i].anchor {
+            return None;
+        }
+        let mut next = i + 1;
+        // Offsets never decrease. Skip even a long static stretch without scanning it.
+        if self.index.get(next)?.flags == FLAG_DUP {
+            next += self.index[next..].partition_point(|r| r.offset == self.index[i].offset);
+        }
+        let delta = self.index.get(next)?;
+        if delta.flags & FLAG_DELTA == 0 {
+            return None;
+        }
+        Some((next, rs.get(delta.offset)?))
     }
 
     /// The index of the nearest anchor (keyframe) at or before `i`, without decoding pixels.
@@ -1546,17 +1603,18 @@ impl FrameStore {
             .anchor_index_near(i)
             .ok_or("frame store has no keyframe")?;
         let mut payload = Vec::new();
-        let bgra = self.decode_anchor(k, &mut payload, None)?;
+        let bgra = self.decode_direct(k, &mut payload, None, None)?;
         Ok(self.stored(k, Arc::new(bgra)))
     }
 
-    /// Decode an anchor record (raw or compressed keyframe) to BGRA using lock-free
-    /// positional I/O, optionally reusing `spare` to avoid a multi-MB allocation.
-    fn decode_anchor(
+    /// Decode one anchor, or undo one delta given its decoded pixels. Positional I/O
+    /// keeps thumbnail reads lock-free. Reuse `spare` to avoid a multi-MB allocation.
+    fn decode_direct(
         &self,
         k: usize,
         payload: &mut Vec<u8>,
         spare: Option<Vec<u8>>,
+        successor: Option<&[u8]>,
     ) -> Result<Vec<u8>, String> {
         let rec = self.index[k];
         let expected = frame_bytes(rec.w, rec.h)?;
@@ -1577,7 +1635,11 @@ impl FrameStore {
         let mut out = spare.unwrap_or_default();
         reserve(&mut out, expected)?;
         out.resize(expected, 0);
-        decode_frame(payload, rec.w, rec.h, &mut out, false)?;
+        if successor.is_some_and(|next| next.len() != expected) {
+            return Err("frame delta dimension mismatch".into());
+        }
+        let mode = successor.map_or(DecodeMode::Anchor, DecodeMode::Reverse);
+        decode_frame(payload, rec.w, rec.h, &mut out, mode)?;
         Ok(out)
     }
 }
@@ -2345,6 +2407,87 @@ mod tests {
     }
 
     #[test]
+    fn reverse_step_skips_duplicates_and_retries_after_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = FrameWriter::create(dir.path().to_owned()).unwrap();
+        let target = KEY_EVERY - 1;
+        for step in 0..=target {
+            writer
+                .push(screen(128, 256, step, i64::from(step)))
+                .unwrap();
+        }
+        for time in 100..200 {
+            writer.push(screen(128, 256, target, time)).unwrap();
+        }
+        writer.push(screen(128, 256, KEY_EVERY, 200)).unwrap();
+        writer.push(screen(128, 256, KEY_EVERY + 1, 201)).unwrap();
+        let store = writer.finish().unwrap();
+        let key = store.len() - 1;
+        assert_eq!(store.anchor_index_near(key), Some(key));
+        let anchor = store.frame(key).unwrap();
+        let next = store.frame(key - 1).unwrap();
+        assert!(*next.bgra == screen(128, 256, KEY_EVERY, 200).bgra);
+
+        let i = target as usize;
+        let calls = std::cell::Cell::new(0);
+        let stale = || {
+            calls.set(calls.get() + 1);
+            calls.get() >= 3
+        };
+        assert!(store.frame_cancellable(i, &stale).unwrap().is_none());
+        assert!(store
+            .read
+            .lock()
+            .unwrap()
+            .get(store.index[i].offset)
+            .is_none());
+
+        // Allow one delta after the two initial checks, never a full chain replay.
+        calls.set(0);
+        let prior = store
+            .frame_cancellable(i, &|| {
+                calls.set(calls.get() + 1);
+                calls.get() > 3
+            })
+            .unwrap()
+            .unwrap();
+        let dup = store.frame(key - 2).unwrap();
+        assert_eq!((prior.qpc, dup.qpc), (i64::from(target), 199));
+        assert!(Arc::ptr_eq(&prior.bgra, &dup.bgra));
+        assert_eq!(prior.pixels_id, dup.pixels_id);
+        assert!(*prior.bgra == screen(128, 256, target, 0).bgra);
+        assert!(*next.bgra == screen(128, 256, KEY_EVERY, 200).bgra);
+        assert!(*anchor.bgra == screen(128, 256, KEY_EVERY + 1, 201).bgra);
+    }
+
+    #[test]
+    fn corrupt_successor_does_not_cost_a_readable_predecessor() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = FrameWriter::create(dir.path().to_owned()).unwrap();
+        for step in 0..=5 {
+            writer
+                .push(screen(128, 256, step, i64::from(step)))
+                .unwrap();
+        }
+        let store = writer.finish().unwrap();
+        let held = store.frame(5).unwrap();
+        // Damage the next delta after it was cached. Undoing it must fall back to replay.
+        let mut raw = File::options()
+            .write(true)
+            .open(raw_path(dir.path()))
+            .unwrap();
+        raw.seek(SeekFrom::Start(store.index[5].offset)).unwrap();
+        raw.write_all(&[0]).unwrap();
+        let prior = store.frame_cancellable(4, &|| false).unwrap().unwrap();
+        assert_eq!(prior.qpc, 4);
+        assert!(*prior.bgra == screen(128, 256, 4, 4).bgra);
+        assert!(*held.bgra == screen(128, 256, 5, 5).bgra);
+        let reopened = FrameStore::open(dir.path()).unwrap();
+        assert!(reopened.frame(5).is_err());
+        assert!(*reopened.frame(4).unwrap().bgra == *prior.bgra);
+    }
+
+    #[test]
     fn a_duplicate_shares_its_originals_pixels() {
         let dir = tmp_dir("share");
         let mut w = FrameWriter::create(dir.clone()).unwrap();
@@ -2385,15 +2528,15 @@ mod tests {
             payload.extend_from_slice(b);
         }
         let mut out = vec![0u8; px.len()];
-        decode_frame(&payload, w, h, &mut out, false).unwrap();
+        decode_frame(&payload, w, h, &mut out, DecodeMode::Anchor).unwrap();
         assert!(out == px);
     }
 
     #[test]
     fn corrupt_strip_counts_are_refused() {
         let mut out = vec![0u8; 16];
-        assert!(decode_frame(&[0], 2, 2, &mut out, false).is_err());
-        assert!(decode_frame(&[200], 2, 2, &mut out, false).is_err());
+        assert!(decode_frame(&[0], 2, 2, &mut out, DecodeMode::Anchor).is_err());
+        assert!(decode_frame(&[200], 2, 2, &mut out, DecodeMode::Anchor).is_err());
     }
 
     #[test]

@@ -11,6 +11,7 @@
     "lint": "biome check src",
     "check:i18n": "node scripts/check-i18n.mjs",
     "check:tokens": "node scripts/check-tokens.mjs",
+    "test": "node --test \"tests/*.test.ts\"",
     "serve": "vite preview",
     "tauri": "tauri"
   },

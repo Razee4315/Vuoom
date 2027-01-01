@@ -914,8 +914,11 @@ pub fn set_capture_fps(engine: tauri::State<'_, Engine>, fps: u32) -> Result<(),
 pub fn set_project_name(
     engine: tauri::State<'_, Engine>,
     name: String,
+    quiet: Option<bool>,
 ) -> Result<Option<String>, String> {
-    engine.session()?.set_project_name(&name)
+    engine
+        .session()?
+        .set_project_name(&name, quiet.unwrap_or(false))
 }
 
 /// Update only the persisted display title in a closed `.vuoom` project bundle off the UI thread.
@@ -1414,7 +1417,7 @@ pub async fn export_gif(
     width: Option<u32>,
     quality: u8,
     dither: Option<bool>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let dither = dither.unwrap_or(true);
     let emitter = app.clone();
     run_blocking(app, "gif export", move |s| {
@@ -1426,6 +1429,7 @@ pub async fn export_gif(
 }
 
 /// Export the recording to an H.264 MP4 at `path`, emitting `export-progress` events.
+/// Returns where the file is: beside `path` under a free name if `path` couldn't be replaced.
 #[tauri::command]
 pub async fn export_mp4(
     app: AppHandle,
@@ -1434,7 +1438,7 @@ pub async fn export_mp4(
     width: Option<u32>,
     quality: u8,
     audio: Option<bool>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let audio = audio.unwrap_or(true);
     let emitter = app.clone();
     run_blocking(app, "mp4 export", move |s| {
@@ -1454,7 +1458,7 @@ pub async fn export_webp(
     width: Option<u32>,
     quality: u8,
     lossless: Option<bool>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let lossless = lossless.unwrap_or(false);
     let emitter = app.clone();
     run_blocking(app, "webp export", move |s| {
@@ -1817,6 +1821,7 @@ pub fn add_text(
 
 /// Add an arrow between normalized points from time `t`.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn add_arrow(
     engine: tauri::State<'_, Engine>,
     fx: f64,
@@ -1824,8 +1829,12 @@ pub fn add_arrow(
     tx: f64,
     ty: f64,
     t: f64,
+    color: Option<Color>,
+    thickness: Option<f32>,
 ) -> Result<u32, String> {
-    engine.session()?.add_arrow(fx, fy, tx, ty, t)
+    engine
+        .session()?
+        .add_arrow(fx, fy, tx, ty, t, color, thickness)
 }
 
 /// Add a pen stroke through normalized points, in `color` and `thickness` (a fraction of
@@ -2034,6 +2043,8 @@ pub fn set_background_custom(
     engine.session()?.set_background_custom(from, to, angle)
 }
 
+// `tag` on the edits below: everything one gesture changes shares it and is undone in one step.
+
 /// Move/edit a text label (omit a field to leave it unchanged).
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -2048,10 +2059,20 @@ pub fn update_text(
     italic: Option<bool>,
     background: Option<bool>,
     font: Option<String>,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine
-        .session()?
-        .update_text(id, x, y, text, font_size, bold, italic, background, font)
+    engine.session()?.update_text(
+        id,
+        x,
+        y,
+        text,
+        font_size,
+        bold,
+        italic,
+        background,
+        font,
+        tag.as_deref(),
+    )
 }
 
 /// Replace a pen stroke's path (moving or resizing it).
@@ -2060,8 +2081,9 @@ pub fn update_stroke(
     engine: tauri::State<'_, Engine>,
     id: u32,
     points: Vec<[f64; 2]>,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine.session()?.update_stroke(id, &points)
+    engine.session()?.update_stroke(id, &points, tag.as_deref())
 }
 
 /// Move an arrow's endpoints.
@@ -2073,8 +2095,11 @@ pub fn update_arrow(
     fy: f64,
     tx: f64,
     ty: f64,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine.session()?.update_arrow(id, fx, fy, tx, ty)
+    engine
+        .session()?
+        .update_arrow(id, fx, fy, tx, ty, tag.as_deref())
 }
 
 /// Move/resize a highlight box.
@@ -2086,8 +2111,9 @@ pub fn update_box(
     y: f64,
     w: f64,
     h: f64,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine.session()?.update_box(id, x, y, w, h)
+    engine.session()?.update_box(id, x, y, w, h, tag.as_deref())
 }
 
 /// Tint an annotation (text, arrow, or box) by id.
@@ -2098,8 +2124,11 @@ pub fn set_annotation_color(
     r: f64,
     g: f64,
     b: f64,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine.session()?.set_annotation_color(id, r, g, b)
+    engine
+        .session()?
+        .set_annotation_color(id, r, g, b, tag.as_deref())
 }
 
 /// Restyle an arrow or highlight: thickness, (for highlights) filled vs outlined, and a
@@ -2112,10 +2141,11 @@ pub fn set_annotation_style(
     filled: Option<bool>,
     radius: Option<f64>,
     curve: Option<f64>,
+    tag: Option<String>,
 ) -> Result<(), String> {
     engine
         .session()?
-        .set_annotation_style(id, thickness, filled, radius, curve)
+        .set_annotation_style(id, thickness, filled, radius, curve, tag.as_deref())
 }
 
 /// Choose whether the next recording goes on the end of the loaded clip.
@@ -2153,8 +2183,11 @@ pub fn set_annotation_opacity(
     engine: tauri::State<'_, Engine>,
     id: u32,
     a: f64,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine.session()?.set_annotation_opacity(id, a)
+    engine
+        .session()?
+        .set_annotation_opacity(id, a, tag.as_deref())
 }
 
 /// Switch a highlight between rectangle (`false`) and ellipse (`true`).
@@ -2183,6 +2216,16 @@ pub async fn persist_edits(app: AppHandle) -> Result<(), String> {
     run_blocking(app, "persist edits", |s| s.persist_edits()).await
 }
 
+/// The user leaves without saving an opened project's edits: they aren't offered again.
+#[tauri::command]
+pub async fn forget_edits(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, "forget edits", |s| {
+        s.forget_edits();
+        Ok(())
+    })
+    .await
+}
+
 /// Set an annotation's fade-in / fade-out lengths in seconds.
 #[tauri::command]
 pub fn set_annotation_fades(
@@ -2203,8 +2246,11 @@ pub fn update_annotation_range(
     id: u32,
     start: f64,
     end: f64,
+    tag: Option<String>,
 ) -> Result<(), String> {
-    engine.session()?.update_annotation_range(id, start, end)
+    engine
+        .session()?
+        .update_annotation_range(id, start, end, tag.as_deref())
 }
 
 /// Revert the most recent edit; returns whether anything was undone.
@@ -2217,12 +2263,6 @@ pub async fn undo(app: AppHandle) -> Result<bool, String> {
 #[tauri::command]
 pub async fn redo(app: AppHandle) -> Result<bool, String> {
     run_blocking(app, "redo", |s| s.redo()).await
-}
-
-/// Duplicate an annotation (same style/timing, nudged); returns the new id.
-#[tauri::command]
-pub fn duplicate_annotation(engine: tauri::State<'_, Engine>, id: u32) -> Result<u32, String> {
-    engine.session()?.duplicate_annotation(id)
 }
 
 /// Paste copied annotation snapshots at `at`: the set is re-anchored so its earliest item

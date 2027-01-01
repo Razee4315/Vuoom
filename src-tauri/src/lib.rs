@@ -323,7 +323,7 @@ pub fn run() {
         commands::update_annotation_range,
         commands::set_annotation_fades,
         commands::persist_edits,
-        commands::duplicate_annotation,
+        commands::forget_edits,
         commands::paste_annotations,
         commands::reorder_annotation,
         commands::delete_annotation,

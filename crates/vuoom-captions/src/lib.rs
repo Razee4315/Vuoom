@@ -12,7 +12,9 @@ pub mod srt;
 pub mod whisper;
 
 pub use cues::{group, Cue, Word};
-pub use whisper::{cpu_supported, to_16k_mono, transcribe, Transcript, CANCELLED, SAMPLE_RATE};
+pub use whisper::{
+    cpu_supported, to_16k_mono, transcribe, Transcript, CANCELLED, LOAD_FAILED, SAMPLE_RATE,
+};
 
 /// A speech model file and where to fetch it.
 #[derive(Debug, Clone, Copy)]

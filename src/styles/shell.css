@@ -47,6 +47,7 @@
     background: transparent;
     color: var(--text-2);
     font-size: var(--fs-md);
+    white-space: nowrap;
   }
   .tb-menu:hover,
   .tb-menu.on {
@@ -144,7 +145,7 @@
     align-items: center;
     gap: 8px;
     height: 28px;
-    width: clamp(140px, 16vw, 220px);
+    width: clamp(188px, 16vw, 220px);
     padding: 0 6px 0 10px;
     border-radius: var(--r);
     border: 1px solid var(--line-2);
@@ -157,7 +158,11 @@
   }
   .tb-search span {
     flex: 1;
+    min-width: 0;
+    overflow: hidden;
     text-align: left;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .tb-search:hover {
     border-color: var(--line-strong);

@@ -25,6 +25,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    # Telling the lock screen and permission prompts from the user's own desktop.
+    "Win32_System_StationsAndDesktops",
 ] }
 
 # ScreenCaptureKit (macOS 12.3+). The objc2 framework crates match the objc2 0.6 stack Tauri

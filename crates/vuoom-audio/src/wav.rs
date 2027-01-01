@@ -187,6 +187,25 @@ impl WavWriter {
     /// # Errors
     /// Returns a message if the final flush or header patch fails.
     pub fn finish(mut self) -> Result<u64, String> {
+        self.close()
+    }
+
+    /// [`Self::finish`] for a take: when it fails (the disk is full), what did reach the file
+    /// still plays, because a file without sizes in its header is read to its end. Returns
+    /// the frames that are there, and what went wrong.
+    #[must_use]
+    pub fn finish_or_keep(mut self) -> (u64, Option<String>) {
+        match self.close() {
+            Ok(frames) => (frames, None),
+            Err(e) => {
+                let len = self.out.get_ref().metadata().map_or(0, |m| m.len());
+                let block = u64::from(self.channels) * 2;
+                (len.saturating_sub(HEADER_LEN) / block, Some(e))
+            }
+        }
+    }
+
+    fn close(&mut self) -> Result<u64, String> {
         self.out.flush().map_err(|e| format!("audio flush: {e}"))?;
         let data_len = self.frames * u64::from(self.channels) * 2;
         let data_len = u32::try_from(data_len).unwrap_or(u32::MAX);
@@ -331,6 +350,16 @@ mod tests {
         assert_eq!(pcm.channels, 2);
         assert_eq!(pcm.samples, vec![1, -1, 2, -2, 0, 0, 0, 0, 0, 0]);
         assert_eq!(pcm.frames(), 5);
+    }
+
+    #[test]
+    fn a_finished_take_says_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.wav");
+        let mut w = WavWriter::create(&path, 48_000, 2).unwrap();
+        w.write(&[1, -1, 2, -2]).unwrap();
+        assert_eq!(w.finish_or_keep(), (2, None));
+        assert_eq!(read(&path).unwrap().frames(), 2);
     }
 
     #[test]

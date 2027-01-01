@@ -709,6 +709,7 @@
   }
   .welcome h2 {
     max-width: 420px;
+    text-wrap: balance;
     margin: 16px 0 6px;
     font-size: var(--fs-xl);
     font-weight: var(--fw-bold);

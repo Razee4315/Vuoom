@@ -28,18 +28,20 @@ These adapt the project's existing Tauri v2 CI/CD pipeline guide
   before the app crate will compile/check.
 
 ### `.github/workflows/release.yml`, Release
-- **Trigger:** **manual (`workflow_dispatch`) for now.** Vuoom is pre-implementation; we don't
-  want to publish the empty scaffold on every push. **Flip to auto-release** by uncommenting the
-  `push: branches: [main]` trigger once there's something worth shipping (target: **M4**).
-- **Job 1 (`ubuntu-latest`):** read version from `tauri.conf.json` (source of truth); if a tag
-  for it exists and there are new commits, auto-bump the patch and sync all three version
-  locations, commit `[skip ci]`, push.
-- **Job 2 (`windows-latest`):** `tauri-apps/tauri-action@v0` builds the frontend + Rust release
-  binary, bundles `.msi` + NSIS `.exe`, tags `v{version}`, and creates a **draft** GitHub Release
-  (signed installers + `latest.json` attached). It is **not** yet public: drafts are excluded from
-  `releases/latest`, the URL the auto-updater polls, so no user updates until a maintainer clicks
-  **Publish release** in GitHub → Releases. This is the manual ship gate, a single bad push to
-  `main` can't auto-update everyone.
+- **Trigger:** every push to `main` that touches more than the website, and by hand.
+- **Checks:** calls `ci.yml` first. Nothing is released from a commit that fails it.
+- **Version (`ubuntu-latest`):** reads the version from `tauri.conf.json` (source of truth); if a
+  tag for it exists and there are new commits, bumps the patch, syncs all three version
+  locations, commits `[skip ci]` and pushes.
+- **Build (Windows and macOS):** `tauri-apps/tauri-action` builds and signs the installers and
+  uploads them with `latest.json` to one **draft** release.
+- **Publish:** once both platforms are complete, the release is **published automatically** and
+  the auto-updater offers it to every user. There is no manual gate: what lands on `main` ships.
+
+### `.github/workflows/test-build.yml`, Test build
+- **Trigger:** pushes to `polish/**`, and by hand.
+- Builds the Windows and macOS installers as artifacts of the run. No tag, no release, no updater
+  files: this is the way to try something before it reaches `main`.
 
 ## Version sync (workspace-specific)
 

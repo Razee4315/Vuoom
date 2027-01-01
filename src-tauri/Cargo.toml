@@ -71,6 +71,9 @@ vuoom-captions.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 sha2 = "0.10"
+# Only for a timeout, so a download that hangs can still be cancelled. Already in the build
+# (tauri, vuoom-preview).
+tokio = { version = "1", features = ["time"] }
 
 # Win32 helpers: SetWindowDisplayAffinity (exclude overlays from screen capture),
 # hotkey polling. Pinned to the version windows-capture pulls in (0.62) so vuoom-input

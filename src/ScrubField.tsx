@@ -1,5 +1,6 @@
 import { createSignal, createEffect, on, onCleanup, Show, type JSX } from "solid-js";
 import { t } from "./i18n";
+import { parseTyped } from "./keys";
 
 /**
  * A numeric field you can **drag to scrub**, **click to type**, or **step with the
@@ -93,7 +94,7 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
   const shown = () => live() ?? props.value;
 
   const onPointerDown = (e: PointerEvent) => {
-    if (props.disabled || editing()) return;
+    if (props.disabled || editing() || e.button !== 0) return;
     e.preventDefault();
     clearSettle();
     try {
@@ -167,10 +168,8 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
     if (!editing()) return; // Enter or Esc already ended it; this is the blur that follows
     setEditing(false);
     if (refocus) queueMicrotask(() => scrubEl?.focus());
-    const cleaned = raw.replace(/[^0-9.+-]/g, "").trim();
-    if (cleaned === "") return;
-    const parsed = Number(cleaned);
-    if (!Number.isFinite(parsed)) return;
+    const parsed = parseTyped(raw);
+    if (parsed === null) return;
     props.onCommit(clamp(snap(parsed / scale()), props.min, props.max));
   };
 
@@ -225,7 +224,7 @@ export default function ScrubField(props: ScrubFieldProps): JSX.Element {
         return;
       default:
         // Typing a digit, sign or decimal point drops into edit mode seeded with it.
-        if (e.key.length === 1 && /[0-9.+-]/.test(e.key) && !e.ctrlKey && !e.metaKey) {
+        if (e.key.length === 1 && /[0-9.,+-]/.test(e.key) && !e.ctrlKey && !e.metaKey) {
           handled();
           beginEdit(e.key, true);
         }

@@ -100,6 +100,18 @@ fn outcome(source: &Source, frames: u64, failure: Option<String>) -> CaptureOutc
     CaptureOutcome { frames, warning }
 }
 
+/// Close a take's track, keeping whatever of it is on the disk: an hour of narration isn't
+/// lost because there was no room for its last second.
+#[cfg(any(windows, target_os = "macos", test))]
+fn finish_track(
+    source: &Source,
+    writer: crate::wav::WavWriter,
+    failure: Option<String>,
+) -> CaptureOutcome {
+    let (frames, unfinished) = writer.finish_or_keep();
+    outcome(source, frames, failure.or(unfinished))
+}
+
 /// A running capture. Dropping it stops the capture (and finalizes the file).
 pub struct Recorder {
     stop: Arc<AtomicBool>,
@@ -351,7 +363,7 @@ mod imp {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::Sender;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::core::{GUID, PCWSTR};
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
@@ -369,6 +381,8 @@ mod imp {
     };
 
     const LOST: &str = "the audio device was disconnected";
+    /// How often to look where the computer's sound plays now.
+    const FOLLOW: Duration = Duration::from_secs(1);
     const FORMAT_PCM: u16 = 1;
     const FORMAT_FLOAT: u16 = 3;
     const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -562,7 +576,17 @@ mod imp {
         Ok((rate, channels, kind))
     }
 
+    /// The device the computer's sound plays on right now.
+    fn default_output() -> Option<String> {
+        let en = enumerator().ok()?;
+        // SAFETY: a query on a live enumerator.
+        let device = unsafe { en.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+        device_id(&device)
+    }
+
     struct Stream {
+        /// The device it was opened on.
+        id: Option<String>,
         client: IAudioClient,
         capture: IAudioCaptureClient,
         rate: u32,
@@ -597,6 +621,7 @@ mod imp {
                 .map_err(|e| format!("audio capture: {e}"))?;
             client.Start().map_err(|e| format!("audio start: {e}"))?;
             Ok(Stream {
+                id: device_id(&device),
                 client,
                 capture,
                 rate,
@@ -616,7 +641,7 @@ mod imp {
         ready: &Sender<Result<(), String>>,
     ) -> Result<super::CaptureOutcome, String> {
         let _com = com();
-        let stream = match start_stream(source) {
+        let mut stream = match start_stream(source) {
             Ok(s) => s,
             Err(e) => {
                 let _ = ready.send(Err(e.clone()));
@@ -638,13 +663,42 @@ mod imp {
 
         let silent = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
         let bad_time = AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32;
-        let frame_bytes = stream.kind.bytes() * stream.channels;
         let mut first = true;
         let mut failure: Option<String> = None;
+        let mut looked = Instant::now();
+        // The device went away and nothing has taken its place yet.
+        let mut lost = false;
         'capture: loop {
             let stopping = stop.load(Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(10));
-            loop {
+            // The computer's sound moves when headphones are plugged in or taken off, and a
+            // stream stays where it was opened, hearing nothing: it is opened again there.
+            // The part in between is filled with silence by the first packet's time.
+            if *source == Source::System && !stopping && looked.elapsed() >= FOLLOW {
+                looked = Instant::now();
+                let now = default_output();
+                if now.is_some() && (lost || now != stream.id) {
+                    match start_stream(source) {
+                        // The file has one sample rate, and nothing here converts it.
+                        Ok(next) if next.rate == stream.rate => {
+                            tracing::info!("system sound moved to another device, following it");
+                            // SAFETY: stopping a started client.
+                            let _ = unsafe { stream.client.Stop() };
+                            stream = next;
+                            lost = false;
+                        }
+                        Ok(_) => {
+                            tracing::warn!("system sound moved to a device with another rate");
+                            failure = Some(LOST.into());
+                            // Once is enough: it stays where it is until the sound comes back.
+                            stream.id = now;
+                        }
+                        Err(e) => tracing::warn!("system sound could not be followed: {e}"),
+                    }
+                }
+            }
+            let frame_bytes = stream.kind.bytes() * stream.channels;
+            while !lost {
                 // SAFETY: the buffer is read within its reported length and released.
                 let packet = unsafe {
                     match stream.capture.GetNextPacketSize() {
@@ -652,9 +706,9 @@ mod imp {
                         Ok(_) => {}
                         Err(e) => {
                             // Device unplugged or invalidated: keep what was captured.
-                            tracing::warn!("audio capture ended: {e}");
-                            failure = Some(LOST.into());
-                            break 'capture;
+                            tracing::warn!("audio device lost: {e}");
+                            lost = true;
+                            break;
                         }
                     }
                     let mut data = std::ptr::null_mut();
@@ -668,9 +722,9 @@ mod imp {
                         None,
                         Some(std::ptr::addr_of_mut!(qpc)),
                     ) {
-                        tracing::warn!("audio capture ended: {e}");
-                        failure = Some(LOST.into());
-                        break 'capture;
+                        tracing::warn!("audio device lost: {e}");
+                        lost = true;
+                        break;
                     }
                     let len = frames as usize * frame_bytes;
                     let samples = if flags & silent != 0 || data.is_null() {
@@ -680,9 +734,9 @@ mod imp {
                         convert_masked(bytes, stream.kind, stream.channels, out_ch, stream.mask)
                     };
                     if let Err(e) = stream.capture.ReleaseBuffer(frames) {
-                        tracing::warn!("audio capture ended: {e}");
-                        failure = Some(LOST.into());
-                        break 'capture;
+                        tracing::warn!("audio device lost: {e}");
+                        lost = true;
+                        break;
                     }
                     (samples, flags & bad_time == 0, qpc)
                 };
@@ -710,6 +764,11 @@ mod imp {
                     }
                 }
             }
+            // A microphone that was unplugged is gone: keep what was captured.
+            if lost && (stopping || *source != Source::System) {
+                failure = Some(LOST.into());
+                break;
+            }
             if stopping {
                 break;
             }
@@ -717,7 +776,7 @@ mod imp {
         // SAFETY: stopping a started client.
         let _ = unsafe { stream.client.Stop() };
         match writer {
-            Some(w) => Ok(super::outcome(source, w.finish()?, failure)),
+            Some(w) => Ok(super::finish_track(source, w, failure)),
             None => Ok(super::CaptureOutcome::default()),
         }
     }

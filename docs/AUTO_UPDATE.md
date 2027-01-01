@@ -11,14 +11,17 @@ Clicking it downloads the signed installer, applies it, and relaunches.
   **public** signing key.
 - `bundle.createUpdaterArtifacts: true` makes the build emit signed updater artifacts
   (`*.sig`) alongside the installers.
-- The `Release` workflow (`.github/workflows/release.yml`) builds on every push to `main`,
-  signs the bundles, and uploads `latest.json` (the update manifest) to the release, but the
-  release is created as a **draft**. Drafts are excluded from `releases/latest`, so the
-  updater does **not** see it. A maintainer must open the draft in **GitHub → Releases** and
-  click **Publish release** to make it the latest release and ship the update to all users.
+- The `Release` workflow (`.github/workflows/release.yml`) runs on every push to `main` (not
+  for website-only changes). It runs the checks, builds and signs the bundles, uploads them
+  with `latest.json` (the update manifest) to a draft release, and then **publishes that
+  release by itself** once both platforms are complete. A push to `main` therefore ships an
+  update to all users. If a build or a check fails, the release stays a draft, which the
+  updater doesn't see.
+- To try something without shipping it, push a `polish/**` branch: `test-build.yml` builds the
+  installers as artifacts of its run and publishes nothing.
 - The desktop app registers `tauri-plugin-updater` + `tauri-plugin-process`; the frontend
-  (`src/App.tsx`) calls `check()` on startup and `downloadAndInstall()` + `relaunch()` when
-  the user clicks Update.
+  (`src/editor/createEditor.ts`) calls `check()` on startup. When the user clicks Update it
+  downloads the release, asks about unsaved work, and only then installs and restarts.
 
 ## One-time setup, add the signing secrets (required)
 

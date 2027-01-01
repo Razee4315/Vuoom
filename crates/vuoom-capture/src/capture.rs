@@ -171,6 +171,7 @@ pub struct CaptureHandle {
     /// full (the drain couldn't keep up). Read by the caller at stop time to warn the user
     /// that the take is choppy, see [`CaptureHandle::dropped`].
     dropped: Arc<AtomicU64>,
+    resized: Arc<AtomicBool>,
     backend: Backend,
     worker: std::thread::Thread,
     failure: Arc<std::sync::Mutex<Option<String>>>,
@@ -207,6 +208,12 @@ impl CaptureHandle {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Whether the recorded window changed its size. The frames keep the size it had first.
+    #[must_use]
+    pub fn resized(&self) -> bool {
+        self.resized.load(Ordering::Relaxed)
+    }
+
     /// Hand back the pixel buffer of a frame that is done with, for the capture to fill
     /// again. A frame is megabytes, and a fresh allocation that size is zeroed page by page
     /// by the OS on first touch; reusing one skips that for every frame. Buffers the capture
@@ -221,6 +228,9 @@ pub(crate) struct Output {
     pub tx: SyncSender<CapturedFrame>,
     /// Frames dropped because `tx` was full.
     pub dropped: Arc<AtomicU64>,
+    /// Set when the recorded window changes its size (Windows only).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub resized: Arc<AtomicBool>,
     /// Buffers of frames the consumer is done with (see [`CaptureHandle::recycle`]).
     pub recycle: Receiver<Vec<u8>>,
 }
@@ -274,6 +284,8 @@ pub fn spawn_capture(
     // the caller reads it back through the returned `CaptureHandle` to warn about a choppy take.
     let dropped = Arc::new(AtomicU64::new(0));
     let (stop_handle, dropped_handle) = (Arc::clone(&stop), Arc::clone(&dropped));
+    let resized = Arc::new(AtomicBool::new(false));
+    let resized_handle = Arc::clone(&resized);
     let (ready_tx, ready_rx) = channel();
     let (recycle_tx, recycle) = sync_channel(RECYCLE_CAP);
     let source = source.clone();
@@ -286,6 +298,7 @@ pub fn spawn_capture(
             Output {
                 tx,
                 dropped,
+                resized,
                 recycle,
             }
         };
@@ -309,6 +322,7 @@ pub fn spawn_capture(
     let handle = CaptureHandle {
         stop: stop_handle,
         dropped: dropped_handle,
+        resized: resized_handle,
         backend,
         worker: worker.thread().clone(),
         failure,

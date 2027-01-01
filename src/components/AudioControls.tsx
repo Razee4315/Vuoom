@@ -1,13 +1,14 @@
 // Recording audio controls shared by Home, the record HUD, Settings and the live panel:
 // the device list, the choice pushed to the engine, a live input meter, and the menu that
 // picks a microphone and system sound.
-import { createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { invoke } from "../bridge";
+import { friendlyError } from "../format";
 import { t } from "../i18n";
 import { Icon } from "../icons";
 import { prefs } from "../prefs";
 import type { AudioDevices } from "../types";
-import { Menu, type MenuItem } from "../ui";
+import { Menu, type MenuItem, toast } from "../ui";
 
 const NO_DEVICES: AudioDevices = { inputs: [], has_output: false };
 const [devices, setDevices] = createSignal<AudioDevices>(NO_DEVICES);
@@ -47,11 +48,19 @@ export function createAudioDevices() {
   return devices;
 }
 
+/** The microphone to open: the chosen one, or while that isn't plugged in the default one
+ *  (`null`), which is also what the menu shows then. */
+const wantedMic = (): string | null => {
+  const id = prefs.micDevice();
+  const known = devices().inputs;
+  return known.length > 0 && !known.some((d) => d.id === id) ? null : id;
+};
+
 /** Hand the current audio preferences to the engine for the next recording. */
 export function pushAudioChoice(): void {
   void invoke("set_capture_audio", {
     mic: prefs.recordMic(),
-    micDevice: prefs.micDevice(),
+    micDevice: wantedMic(),
     system: prefs.recordSystem(),
   }).catch(() => undefined);
 }
@@ -191,10 +200,17 @@ export function createLevels(active: () => boolean) {
 
 /** Run the engine's microphone check (a meter before recording) while `on()` is true. */
 export function useMicCheck(on: () => boolean): void {
+  const mic = createMemo(wantedMic);
   createEffect(() => {
     const active = on();
-    const device = prefs.micDevice();
-    void invoke("set_mic_check", { on: active, device }).catch(() => undefined);
+    const device = mic();
+    // The take has to use the microphone the meter shows: the list may have changed (one was
+    // plugged in or taken out) since the choice was handed over.
+    if (active) untrack(pushAudioChoice);
+    void invoke("set_mic_check", { on: active, device }).catch((e) => {
+      // Said while there is still time to do something about it, not after a silent take.
+      if (active) toast(friendlyError(`audio: ${String(e)}`), "error", 9000);
+    });
   });
   onCleanup(() => {
     void invoke("set_mic_check", { on: false, device: null }).catch(() => undefined);

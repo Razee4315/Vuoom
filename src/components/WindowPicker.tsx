@@ -144,6 +144,7 @@ export default function WindowPicker(props: {
       }}
       onPointerLeave={() => setActiveHwnd(null)}
       onPointerDown={(e) => {
+        if (e.button !== 0) return;
         const w = windowAt(e.clientX, e.clientY);
         if (w) props.onPick(w);
       }}

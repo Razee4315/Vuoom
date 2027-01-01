@@ -7,6 +7,8 @@ export const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 let openModalCount = 0;
+/** The dialogs that are open, the one on top last. */
+const dialogs: HTMLElement[] = [];
 
 function setAppInert(inert: boolean): void {
   const app = document.querySelector<HTMLElement>(".app");
@@ -75,9 +77,19 @@ export function dialogA11y(
       first.focus();
     }
   };
+  // A button that goes away while it has the focus (Clear, once it is confirmed) leaves the
+  // focus on the page, outside the dialog: Esc and Tab still belong to the one on top.
+  const onStrayKey = (e: KeyboardEvent) => {
+    const nowhere = e.target === document.body || e.target === document.documentElement;
+    if (nowhere && dialogs.at(-1) === el) onKey(e);
+  };
+  dialogs.push(el);
   el.addEventListener("keydown", onKey);
+  document.addEventListener("keydown", onStrayKey);
   onCleanup(() => {
+    dialogs.splice(dialogs.indexOf(el), 1);
     el.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onStrayKey);
     unlockInert();
     queueMicrotask(() => {
       if (openModalCount > 0) return;

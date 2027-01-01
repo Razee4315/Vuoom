@@ -4,6 +4,7 @@
 import { invoke } from "./bridge";
 import { t } from "./i18n";
 import { prefs } from "./prefs";
+import { shortcutCode } from "./keys";
 import { isMac } from "./platform";
 
 export const ZOOM_DEFAULT = isMac ? "Cmd+Shift+Z" : "Ctrl+Shift+Z";
@@ -41,7 +42,9 @@ export type ChordAttempt =
  *  hotkey can't take over typing or a shortcut every app uses. */
 export function chordFromEvent(e: KeyboardEvent): ChordAttempt {
   if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return { pending: true };
-  const key = keyName(e.code);
+  // Windows tells the engine which letter a key is, a Mac which place it has (see the engine's
+  // vuoom_input): the chord is written the way it will be recognized.
+  const key = keyName(isMac ? e.code : shortcutCode(e));
   if (!key) return { error: t("Use a letter, a digit or F1 to F12") };
   // On a Mac, Command is the main modifier and real Control is written out as "Control".
   const mods = (

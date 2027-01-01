@@ -70,7 +70,7 @@ vuoom-captions.workspace = true
 # stack the updater already brings in: reqwest on rustls, with ring as the crypto provider.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-sha2 = "0.10"
+sha2 = "0.11"
 # Only for a timeout, so a download that hangs can still be cancelled. Already in the build
 # (tauri, vuoom-preview).
 tokio = { version = "1", features = ["time"] }

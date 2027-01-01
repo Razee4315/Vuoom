@@ -707,7 +707,7 @@ export default function Timeline() {
                   <div class="tl-lane tl-captions">
                     <For each={ed.captions.list()}>
                       {(c) => {
-                        const g = () => ed.captionGeom(c);
+                        const g = createMemo(() => ed.captionGeom(c));
                         const gone = () => isSwallowed(g().start, g().end, ed.playbackMap().mergedCuts, ed.trim());
                         return (
                           <div

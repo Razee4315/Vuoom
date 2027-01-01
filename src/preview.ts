@@ -6,6 +6,7 @@
 import { isMock } from "./bridge";
 
 const META_LEN = 24;
+const RECONNECT_BACKOFF_MS = 1000;
 
 const BLIT_VS = `#version 300 es
 out vec2 v_uv;
@@ -163,10 +164,6 @@ export class PreviewClient implements PreviewSource {
     const gone = !this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING;
     if (gone || this.needsReopen) {
       this.needsReopen = false;
-      if (this.reconnectTimer !== undefined) {
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = undefined;
-      }
       this.open();
     } else {
       if (this.pending && !this.raf) this.scheduleDraw();
@@ -380,8 +377,13 @@ export class PreviewClient implements PreviewSource {
     if (!document.hidden) this.open();
   }
 
-  private open(): void {
+  private open(retrying = false): void {
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     this.closeSocket();
+    let firstFrameAt: number | undefined;
     const ws = new WebSocket(`ws://127.0.0.1:${this.port}/ws/${this.token}`);
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
@@ -394,12 +396,17 @@ export class PreviewClient implements PreviewSource {
       this.onReconnectCb?.();
     };
     ws.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) this.queue(ev.data);
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      firstFrameAt ??= performance.now();
+      this.queue(ev.data);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
       this.ws = null;
-      this.scheduleReconnect();
+      // Retry a working stream promptly. A reconnect can replay a frame and drop
+      // immediately, so require a stable connection before another prompt retry.
+      const stable = firstFrameAt !== undefined && (!retrying || performance.now() - firstFrameAt >= RECONNECT_BACKOFF_MS);
+      this.scheduleReconnect(stable ? 0 : RECONNECT_BACKOFF_MS);
     };
     ws.onerror = () => {
       try {
@@ -411,12 +418,12 @@ export class PreviewClient implements PreviewSource {
     this.ws = ws;
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(delay: number): void {
     if (this.closed || this.reconnectTimer !== undefined || !this.port || document.hidden) return;
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = undefined;
-      if (!this.closed && !document.hidden) this.open();
-    }, 1000);
+      if (!this.closed && !document.hidden) this.open(true);
+    }, delay);
   }
 
   private closeSocket(): void {

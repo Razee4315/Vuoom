@@ -2,7 +2,9 @@
 //! Vuoom's zooms seen) before recording anything. It goes through the same frame store, zoom
 //! planner and pointer as a real take, so nothing about it is special once loaded.
 
+use crate::frame_store::{FrameStore, FrameWriter};
 use glam::DVec2;
+use vuoom_capture::CapturedFrame;
 use vuoom_zoom::{InputEvent, MouseButton};
 
 pub const WIDTH: u32 = 1600;
@@ -16,6 +18,7 @@ const SIDEBAR: [u8; 3] = [240, 237, 235];
 const INK: [u8; 3] = [62, 54, 50];
 const SOFT: [u8; 3] = [200, 194, 190];
 const ACCENT: [u8; 3] = [77, 72, 229];
+const TEXT_HEIGHT: u32 = 12;
 
 /// Fill a rectangle of a BGRA image `WIDTH` wide with the BGR color `c`.
 fn rect(px: &mut [u8], (x, y, w, h): (u32, u32, u32, u32), c: [u8; 3]) {
@@ -35,42 +38,93 @@ fn text_line(px: &mut [u8], (x, y): (u32, u32), width: u32, seed: u32, c: [u8; 3
     while at < x + width {
         k = k.wrapping_mul(2_654_435_761).wrapping_add(13);
         let word = 26 + (k >> 27) * 5;
-        rect(px, (at, y, word.min(x + width - at), 12), c);
+        rect(px, (at, y, word.min(x + width - at), TEXT_HEIGHT), c);
         at += word + 12;
     }
 }
 
-/// The sample's picture at time `t` (seconds): a window that fills in as the take goes on.
-#[must_use]
-pub fn frame_into(t: f64, mut px: Vec<u8>) -> Vec<u8> {
+/// Advance the picture to `t` seconds and return the rows touched (bottom exclusive).
+/// With no earlier picture, paint the whole window.
+fn paint(px: &mut [u8], from: Option<f64>, t: f64) -> (u32, u32) {
+    let mut band = (HEIGHT, 0);
+    let mut changed = |y: u32, h: u32| {
+        band.0 = band.0.min(y);
+        band.1 = band.1.max(y + h);
+    };
+    if from.is_none() {
+        rect(px, (0, 0, WIDTH, HEIGHT), BACKDROP);
+        rect(px, (80, 60, 1440, 780), PANEL);
+        rect(px, (80, 60, 1440, 56), SIDEBAR);
+        rect(px, (80, 116, 300, 724), SIDEBAR);
+        changed(0, HEIGHT);
+    }
+    let selection = |time: f64| (time / 2.0) as usize % 5;
+    if from.map(selection) != Some(selection(t)) {
+        for (i, seed) in [3u32, 8, 21, 34, 55].iter().enumerate() {
+            let y = 150 + i as u32 * 54;
+            let color = if selection(t) == i { SOFT } else { SIDEBAR };
+            rect(px, (96, y - 14, 268, 40), color);
+            text_line(px, (116, y), 200, *seed, INK);
+            changed(y - 14, 40);
+        }
+    }
+    // Each line only grows, with the same word breaks on every repaint.
+    let typed = |time: f64| (time * 34.0) as u32;
+    let first = typed(from.unwrap_or_default()) / 24;
+    let chars = typed(t);
+    for line in first..chars.div_ceil(24).min(14) {
+        let width = (chars - line * 24).min(24) * 40;
+        let color = if line % 5 == 0 { ACCENT } else { INK };
+        let y = 170 + line * 40;
+        text_line(px, (430, y), width, line * 7 + 1, color);
+        changed(y, TEXT_HEIGHT);
+    }
+    let pressed = |time: f64| time >= 6.2;
+    if from.map(pressed) != Some(pressed(t)) {
+        let button = if pressed(t) { ACCENT } else { SOFT };
+        rect(px, (1240, 740, 220, 60), button);
+        text_line(px, (1280, 764), 140, 5, PANEL);
+        changed(740, 60);
+    }
+    band
+}
+
+fn frame_into(t: f64, mut px: Vec<u8>) -> Vec<u8> {
     px.resize(WIDTH as usize * HEIGHT as usize * 4, 0);
-    rect(&mut px, (0, 0, WIDTH, HEIGHT), BACKDROP);
-    rect(&mut px, (80, 60, 1440, 780), PANEL);
-    rect(&mut px, (80, 60, 1440, 56), SIDEBAR);
-    rect(&mut px, (80, 116, 300, 724), SIDEBAR);
-    for (i, seed) in [3u32, 8, 21, 34, 55].iter().enumerate() {
-        let y = 150 + i as u32 * 54;
-        let on = (t / 2.0) as usize % 5 == i;
-        if on {
-            rect(&mut px, (96, y - 14, 268, 40), SOFT);
-        }
-        text_line(&mut px, (116, y), 200, *seed, INK);
-    }
-    // Lines of the document appear one after another, as if typed.
-    let typed = (t * 34.0) as u32;
-    for line in 0..14u32 {
-        let width = typed.saturating_sub(line * 24).min(24) * 40;
-        if width > 0 {
-            let color = if line % 5 == 0 { ACCENT } else { INK };
-            text_line(&mut px, (430, 170 + line * 40), width, line * 7 + 1, color);
-        }
-    }
-    // A button that lights up once the pointer has pressed it.
-    let pressed = t >= 6.2;
-    let button = if pressed { ACCENT } else { SOFT };
-    rect(&mut px, (1240, 740, 220, 60), button);
-    text_line(&mut px, (1280, 764), 140, 5, PANEL);
+    paint(&mut px, None, t);
     px
+}
+
+/// Write the clip in order, keeping the window background in the writer's two buffers.
+pub fn write_frames(
+    mut writer: FrameWriter,
+    start_qpc: i64,
+    tick: f64,
+) -> Result<FrameStore, String> {
+    let time = |i: u32| f64::from(i) / f64::from(FPS);
+    for i in 0..SECONDS * FPS {
+        let (bgra, dirty) = if let Some(mut spare) = writer.take_spare() {
+            // The writer retained frame i-1 and returned i-2 (or i-1 for a duplicate).
+            // Repaint both steps so the buffer is current and the band covers every
+            // difference from the retained frame, including line and selection changes.
+            let band = paint(&mut spare, Some(time(i.saturating_sub(2))), time(i));
+            (spare, Some(band))
+        } else {
+            (frame_into(time(i), Vec::new()), None)
+        };
+        // Most deltas touch a single text line. Keep their strips close to that height.
+        writer.push_with_strip_height(
+            CapturedFrame {
+                width: WIDTH,
+                height: HEIGHT,
+                bgra,
+                qpc: start_qpc + (f64::from(i) * tick) as i64,
+                dirty,
+            },
+            TEXT_HEIGHT,
+        )?;
+    }
+    writer.finish()
 }
 
 /// A pointer glide from `a` to `b` between two times.
@@ -119,6 +173,25 @@ pub fn events() -> Vec<InputEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_store_matches_full_paints() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = FrameWriter::create(dir.path().to_owned()).unwrap();
+        let store = write_frames(writer, 100, 10.0).unwrap();
+        assert_eq!(store.len(), (SECONDS * FPS) as usize);
+        // Include line wraps, sidebar changes, the button press and the still tail.
+        for i in [
+            0, 1, 2, 21, 22, 23, 59, 60, 61, 185, 186, 187, 296, 297, 299,
+        ] {
+            let stored = store.frame(i).unwrap();
+            assert_eq!(stored.qpc, 100 + i as i64 * 10);
+            assert!(
+                *stored.bgra == frame(i as f64 / f64::from(FPS)),
+                "frame {i}"
+            );
+        }
+    }
 
     #[test]
     fn a_recycled_frame_is_fully_repainted() {

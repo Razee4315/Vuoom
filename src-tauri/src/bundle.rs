@@ -2,6 +2,8 @@
 //! behind, and turning a folder that can't be opened into a message a person can act on.
 //! Copying the frames, audio and camera track themselves lives in `session`.
 
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use vuoom_project::Project;
@@ -9,6 +11,168 @@ use vuoom_project::Project;
 /// What a project folder holds. A save swaps exactly these, the manifest last, so a folder
 /// with a `project.json` always has the frames it describes.
 const ENTRIES: [&str; 4] = ["frames", "audio", "camera", "project.json"];
+
+/// Size and mtime alone miss a replacement copied with its timestamps preserved.
+#[derive(PartialEq)]
+struct FileStamp {
+    bytes: u64,
+    modified: std::time::SystemTime,
+    volume: u64,
+    id: u64,
+    changed: i64,
+    nanos: i64,
+}
+
+fn stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    let (volume, id, changed, nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    #[cfg(windows)]
+    let (volume, id, changed, nanos) = {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_SHARE_READ,
+        };
+        // Windows can defer timestamp updates until the last writer closes.
+        let file = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(path)
+            .ok()?;
+        let handle = HANDLE(file.as_raw_handle());
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut basic = FILE_BASIC_INFO::default();
+        // SAFETY: file owns the live handle, and both outputs match the requested layouts.
+        unsafe {
+            GetFileInformationByHandle(handle, &mut info).ok()?;
+            GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                std::ptr::from_mut(&mut basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+            .ok()?;
+        }
+        let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            id,
+            basic.ChangeTime,
+            0,
+        )
+    };
+    if id == 0 || changed == 0 {
+        return None;
+    }
+    Some(FileStamp {
+        bytes: meta.len(),
+        modified: meta.modified().ok()?,
+        volume,
+        id,
+        changed,
+        nanos,
+    })
+}
+
+/// Inputs to the media copy, keyed by their relative path in the finished bundle.
+/// Take this snapshot *before* copying, so a later edit can't be mistaken for what was saved.
+#[derive(PartialEq)]
+pub struct MediaSource {
+    src: PathBuf,
+    clip_rev: u64,
+    start_qpc: i64,
+    files: BTreeMap<PathBuf, FileStamp>,
+}
+
+impl MediaSource {
+    pub fn capture(src: &Path, clip_rev: u64, start_qpc: i64, project: &Project) -> Option<Self> {
+        let mut files = BTreeMap::new();
+        for name in ["frames.raw", "index.bin"] {
+            files.insert(Path::new("frames").join(name), stamp(&src.join(name))?);
+        }
+        let mut optional = |folder: &str, name: &str| {
+            let path = src.join(name);
+            if path.try_exists().ok()? {
+                files.insert(Path::new(folder).join(name), stamp(&path)?);
+            }
+            Some(())
+        };
+        optional("camera", vuoom_camera::FILE_NAME)?;
+        for track in &project.audio {
+            optional("audio", track.kind.file_name())?;
+            if let Some(cleaned) = track.cleaned_file_name() {
+                optional("audio", &cleaned)?;
+            }
+        }
+        Some(Self {
+            src: src.to_owned(),
+            clip_rev,
+            start_qpc,
+            files,
+        })
+    }
+
+    /// Check the entire set copied by write_bundle, including newly added tracks.
+    fn saved_files(&self, dir: &Path) -> Option<BTreeMap<PathBuf, FileStamp>> {
+        let mut files = BTreeMap::new();
+        for folder in ["frames", "audio", "camera"] {
+            let path = dir.join(folder);
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_dir() => {}
+                _ => return None,
+            }
+            for entry in fs::read_dir(path).ok()? {
+                let entry = entry.ok()?;
+                let name = Path::new(folder).join(entry.file_name());
+                if !self.files.contains_key(&name) {
+                    return None;
+                }
+                files.insert(name, stamp(&entry.path())?);
+            }
+        }
+        (files.len() == self.files.len()).then_some(files)
+    }
+
+    /// The staged files move with their parent directories, keeping their identities.
+    pub fn staged(self, staging: &Path, dir: &Path) -> Option<SavedMedia> {
+        let files = self.saved_files(staging)?;
+        Some(SavedMedia {
+            source: self,
+            dir: dir.to_owned(),
+            files,
+        })
+    }
+}
+
+/// Only the last successful save in this session can be reused.
+pub struct SavedMedia {
+    source: MediaSource,
+    dir: PathBuf,
+    files: BTreeMap<PathBuf, FileStamp>,
+}
+
+impl SavedMedia {
+    pub fn matches(&self, dir: &Path, source: Option<&MediaSource>) -> bool {
+        self.dir == dir
+            && source == Some(&self.source)
+            && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(dir.join("project.json")).is_ok_and(|m| m.is_file())
+            && sibling(dir, "swap").is_ok_and(|marker| {
+                fs::symlink_metadata(marker)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+            && self.source.saved_files(dir).as_ref() == Some(&self.files)
+    }
+}
 
 /// Headroom kept free on top of what a save or open writes (the same drive holds the OS,
 /// the swap file and usually the recording store).
@@ -298,6 +462,68 @@ mod tests {
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn only_unchanged_media_from_this_clip_and_save_can_be_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("take");
+        let dir = root.path().join("demo.vuoom");
+        let staging = reserve_folder(&dir, "saving").unwrap();
+        let mut project = Project::new(SourceInfo {
+            path: String::new(),
+            width: 64,
+            height: 32,
+            fps: 30.0,
+            duration: 2.0,
+        });
+        project.audio.push(vuoom_project::AudioTrack::new(
+            vuoom_project::AudioKind::Mic,
+        ));
+        for name in ["frames.raw", "index.bin"] {
+            put(&src.join(name), "source");
+            put(&staging.join("frames").join(name), "saved");
+        }
+        put(&src.join("mic.wav"), "sound");
+        put(&staging.join("audio/mic.wav"), "sound");
+        put(&staging.join("project.json"), "before");
+        let capture = |project: &Project| MediaSource::capture(&src, 1, 42, project);
+        let saved = capture(&project).unwrap().staged(&staging, &dir).unwrap();
+        swap_in(&staging, &dir).unwrap();
+
+        project.display_name = Some("after".into());
+        let source = capture(&project);
+        assert!(saved.matches(&dir, source.as_ref()));
+        assert!(!saved.matches(&dir, None));
+        assert!(!saved.matches(&root.path().join("copy.vuoom"), source.as_ref()));
+        assert!(!saved.matches(&dir, MediaSource::capture(&src, 2, 42, &project).as_ref()));
+        assert!(!saved.matches(&dir, MediaSource::capture(&src, 1, 43, &project).as_ref()));
+
+        let marker = sibling(&dir, "swap").unwrap();
+        put(&marker, "pending");
+        assert!(!saved.matches(&dir, source.as_ref()));
+        fs::remove_file(marker).unwrap();
+        put(&src.join("mic.denoise.wav"), "clean");
+        project.audio[0].denoise = true;
+        assert!(!saved.matches(&dir, capture(&project).as_ref()));
+        project.audio[0].denoise = false;
+        put(&src.join(vuoom_camera::FILE_NAME), "camera");
+        assert!(!saved.matches(&dir, capture(&project).as_ref()));
+        fs::remove_file(src.join(vuoom_camera::FILE_NAME)).unwrap();
+        assert!(saved.matches(&dir, capture(&project).as_ref()));
+
+        // An external replacement can have the same size and last-write time.
+        let raw = dir.join("frames/frames.raw");
+        let modified = fs::metadata(&raw).unwrap().modified().unwrap();
+        fs::rename(&raw, root.path().join("original")).unwrap();
+        put(&raw, "other");
+        fs::File::options()
+            .write(true)
+            .open(raw)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(!saved.matches(&dir, source.as_ref()));
     }
 
     #[test]

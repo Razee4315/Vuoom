@@ -29,7 +29,7 @@ fn generate_token() -> String {
     let mut bytes = [0u8; 16];
     // The OS RNG is the same source the WS handshake itself relies on; a failure here means
     // the platform has no entropy source, in which case refusing to start is correct.
-    getrandom::getrandom(&mut bytes).expect("OS RNG unavailable for preview auth token");
+    getrandom::fill(&mut bytes).expect("OS RNG unavailable for preview auth token");
     let mut token = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         // char::from_digit is infallible for a radix-16 nibble (0..=15).

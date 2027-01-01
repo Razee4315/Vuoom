@@ -30,7 +30,7 @@ vuoom-input.workspace = true
 # Elsewhere than Windows: JPEG in pure Rust (MIT/Apache/Zlib), webcam through AVFoundation.
 [target.'cfg(not(windows))'.dependencies]
 jpeg-encoder = "0.7"
-zune-jpeg = "0.4"
+zune-jpeg = "0.5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 vuoom-input.workspace = true

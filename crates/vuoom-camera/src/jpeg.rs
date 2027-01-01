@@ -206,10 +206,11 @@ mod imp {
     }
 
     pub fn decode(jpeg: &[u8], limits: super::Limits) -> Result<(u32, u32, Vec<u8>), String> {
+        use zune_jpeg::zune_core::bytestream::ZCursor;
         use zune_jpeg::zune_core::colorspace::ColorSpace;
         use zune_jpeg::zune_core::options::DecoderOptions;
         let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
-        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(jpeg, options);
+        let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
         decoder
             .decode_headers()
             .map_err(|e| format!("jpeg decode: {e:?}"))?;
